@@ -1,0 +1,17 @@
+name: NiceGUI App
+version: "0.1.0"
+slug: nicegui-app
+description: "Python NiceGUI app accessible from Home Assistant"
+arch:
+  - amd64
+  - armv7
+  - arm64
+startup: application
+init: false
+webui: "http://[HOST]:[PORT:8124]"
+ports:
+  8124/tcp: 8124
+options:
+  port: 8124
+schema:
+  port: int
