@@ -6,7 +6,7 @@ USER root
 RUN \
   set -x \
   && apk add --no-cache python3 py3-pip \
-  && pip3 install --no-cache-dir nicegui
+  && pip3 install --no-cache-dir nicegui --break-system-packages
 
 # Copy your app code
 COPY app /app
