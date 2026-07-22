@@ -1,6 +1,6 @@
 name: NiceGUI App
 version: "0.1.0"
-slug: nicegui-app
+slug: nicegui_app
 description: "Python NiceGUI app accessible from Home Assistant"
 arch:
   - amd64
