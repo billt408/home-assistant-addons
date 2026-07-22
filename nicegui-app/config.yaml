@@ -5,7 +5,7 @@ description: "Python NiceGUI app accessible from Home Assistant"
 arch:
   - amd64
   - armv7
-  - arm64
+  - aarch64
 startup: application
 init: false
 webui: "http://[HOST]:[PORT:8124]"
