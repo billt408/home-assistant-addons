@@ -43,4 +43,4 @@ class MainWindow:
 
 
 MainWindow()
-ui.run()
+ui.run(host='0.0.0.0', port=8124)
