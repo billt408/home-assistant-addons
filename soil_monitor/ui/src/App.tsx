@@ -160,6 +160,23 @@ function formatClock(ts: number): string {
   });
 }
 
+function formatLiveDateTime(ms: number, timeZone?: string): string {
+  const opts: Intl.DateTimeFormatOptions = {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  };
+  try {
+    return new Date(ms).toLocaleString(undefined, timeZone ? { ...opts, timeZone } : opts);
+  } catch {
+    return new Date(ms).toLocaleString(undefined, opts);
+  }
+}
+
 function formatCooldownRemaining(seconds?: number): string {
   if (!seconds || seconds <= 0) return 'Ready';
   if (seconds < 60) return `${Math.ceil(seconds)}s left`;
@@ -195,6 +212,7 @@ export function App() {
   const [hiddenNodes, setHiddenNodes] = useState<Record<string, boolean>>({});
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   // Modals
@@ -261,6 +279,13 @@ export function App() {
     const timer = window.setInterval(fetchAll, Math.max(3, state?.poll_seconds || 5) * 1000);
     return () => window.clearInterval(timer);
   }, [fetchAll, state?.poll_seconds]);
+
+  useEffect(() => {
+    const clock = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(clock);
+  }, []);
+
+  const liveDateTime = formatLiveDateTime(nowMs, state?.timezone);
 
   const zones = useMemo(() => {
     const s = state?.sensors || [];
@@ -661,7 +686,10 @@ export function App() {
             </button>
           </nav>
 
-          <div className="flex items-center shrink-0">
+          <div className="flex items-center gap-4 shrink-0">
+            <span className="hidden lg:inline-block text-xs font-mono text-slate-600 tabular-nums whitespace-nowrap">
+              {liveDateTime}
+            </span>
             <button
               type="button"
               onClick={() => openAddSensor()}
@@ -695,6 +723,11 @@ export function App() {
               <strong className="font-mono text-slate-900">
                 {state?.app_version ? `v${state.app_version}` : '--'}
               </strong>
+            </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Now:{' '}
+              <strong className="font-mono text-slate-900 tabular-nums">{liveDateTime}</strong>
             </span>
             <span aria-hidden="true">·</span>
             <span>MQTT: <strong className="font-mono text-slate-900">{state?.topic_prefix || 'tumi'}/+/moisture</strong></span>

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import sqlite3
 import threading
 import time
@@ -330,6 +331,7 @@ class SoilStorage:
         limit_per_sensor: int = 720,
     ) -> dict[str, list[dict[str, Any]]]:
         cutoff = int(time.time() - max(1.0, float(hours)) * 3600)
+        limit = max(2, int(limit_per_sensor))
         with self._lock:
             if device_ids:
                 ids = [str(d).strip() for d in device_ids if str(d).strip()]
@@ -340,16 +342,42 @@ class SoilStorage:
                 ]
             out: dict[str, list[dict[str, Any]]] = {}
             for dev_id in ids:
-                rows = self._conn.execute(
-                    """
-                    SELECT ts, voltage, moisture_pct, level, rssi_dbm
-                    FROM readings
-                    WHERE device_id = ? AND ts >= ?
-                    ORDER BY ts ASC
-                    LIMIT ?;
-                    """,
-                    (dev_id, cutoff, int(limit_per_sensor)),
-                ).fetchall()
+                total = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM readings WHERE device_id = ? AND ts >= ?;",
+                        (dev_id, cutoff),
+                    ).fetchone()[0]
+                )
+                if total == 0:
+                    out[dev_id] = []
+                    continue
+                if total <= limit:
+                    rows = self._conn.execute(
+                        """
+                        SELECT ts, voltage, moisture_pct, level, rssi_dbm
+                        FROM readings
+                        WHERE device_id = ? AND ts >= ?
+                        ORDER BY ts ASC, id ASC;
+                        """,
+                        (dev_id, cutoff),
+                    ).fetchall()
+                else:
+                    step = max(2, math.ceil((total - 1) / (limit - 1)))
+                    rows = self._conn.execute(
+                        """
+                        SELECT ts, voltage, moisture_pct, level, rssi_dbm
+                        FROM (
+                            SELECT
+                                ts, voltage, moisture_pct, level, rssi_dbm, id,
+                                ROW_NUMBER() OVER (ORDER BY ts ASC, id ASC) AS rn
+                            FROM readings
+                            WHERE device_id = ? AND ts >= ?
+                        )
+                        WHERE rn = 1 OR rn = ? OR ((rn - 1) % ?) = 0
+                        ORDER BY ts ASC, id ASC;
+                        """,
+                        (dev_id, cutoff, total, step),
+                    ).fetchall()
                 out[dev_id] = [dict(r) for r in rows]
             return out
 
