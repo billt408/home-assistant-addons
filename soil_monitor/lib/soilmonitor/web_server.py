@@ -159,7 +159,25 @@ class SoilWebServer:
             logging.error("SAVE_SMS_ALERTS_ERROR detail=%s", exc)
             return web.json_response({"status": "error", "message": str(exc)}, status=500)
 
-    async def handle_test_sms_alert(self, _request: web.Request) -> web.Response:
+    async def handle_test_sms_alert(self, request: web.Request) -> web.Response:
+        recipients_override: Optional[list[str]] = None
+        try:
+            if request.can_read_body:
+                raw_body = (await request.text()).strip()
+                if raw_body:
+                    payload = json.loads(raw_body)
+                    if isinstance(payload, dict):
+                        if isinstance(payload.get("recipients"), list):
+                            recipients_override = [
+                                str(x).strip() for x in payload["recipients"] if str(x).strip()
+                            ]
+                        elif payload.get("recipient"):
+                            one = str(payload["recipient"]).strip()
+                            if one:
+                                recipients_override = [one]
+        except Exception:
+            recipients_override = None
+
         sensors = await asyncio.to_thread(self.coordinator.storage.list_sensors, True)
         first = sensors[0] if sensors else {}
         sample = {
@@ -179,7 +197,11 @@ class SoilWebServer:
         if self.coordinator.sms_worker is None:
             return web.json_response({"status": "error", "message": "SMS worker unavailable."}, status=500)
         try:
-            res = await self.coordinator.sms_worker.dispatch_message(sample, is_test=True)
+            res = await self.coordinator.sms_worker.dispatch_message(
+                sample,
+                is_test=True,
+                recipients_override=recipients_override,
+            )
             status_code = 200 if res.get("status") in ("ok", "partial") else 400
             return web.json_response(res, status=status_code)
         except Exception as exc:

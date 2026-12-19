@@ -216,8 +216,18 @@ class SmsAlerterWorker:
                 txt = await resp.text()
                 return {"sent": [], "errors": [f"Webhook HTTP {resp.status}: {txt[:160]}"]}
 
-    async def dispatch_message(self, outcome: dict[str, Any], *, is_test: bool = False) -> dict[str, Any]:
-        recipients = list(_cfg.SMS_RECIPIENTS)
+    async def dispatch_message(
+        self,
+        outcome: dict[str, Any],
+        *,
+        is_test: bool = False,
+        recipients_override: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
+        recipients = (
+            [str(r).strip() for r in recipients_override if str(r).strip()]
+            if recipients_override is not None
+            else list(_cfg.SMS_RECIPIENTS)
+        )
         if not recipients:
             raise ValueError("No recipient phone numbers configured in [sms_alerts] recipients.")
 

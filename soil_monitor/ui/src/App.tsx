@@ -197,6 +197,7 @@ export function App() {
     webhook_token: '',
   });
   const [newPhoneInput, setNewPhoneInput] = useState('');
+  const [sendTestOnAdd, setSendTestOnAdd] = useState(true);
   const [smsBusy, setSmsBusy] = useState(false);
   const [smsTestOutput, setSmsTestOutput] = useState<string | null>(null);
 
@@ -406,29 +407,26 @@ export function App() {
     }
   };
 
-  const handleAddPhoneNumber = () => {
-    const clean = newPhoneInput.trim();
-    if (!clean) return;
-    setSmsDraft((prev) => ({
-      ...prev,
-      recipients: prev.recipients.includes(clean) ? prev.recipients : [...prev.recipients, clean],
-    }));
-    setNewPhoneInput('');
-  };
-
-  const handleSaveSmsAlerts = async (e?: React.FormEvent) => {
+  const handleSaveSmsAlerts = async (
+    e?: React.FormEvent,
+    draftOverride?: SmsAlertsConfig
+  ) => {
     if (e) e.preventDefault();
+    const payload = draftOverride ?? smsDraft;
     setSmsBusy(true);
     setSmsTestOutput(null);
     try {
       const res = await fetch('api/sms-alerts', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(smsDraft),
+        body: JSON.stringify(payload),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.message || 'Save failed');
-      notify('ok', `Saved SMS alerts (${smsDraft.recipients.length} recipient${smsDraft.recipients.length === 1 ? '' : 's'})`);
+      notify(
+        'ok',
+        `Saved SMS alerts (${payload.recipients.length} recipient${payload.recipients.length === 1 ? '' : 's'})`
+      );
       fetchAll();
       return true;
     } catch (err) {
@@ -439,13 +437,22 @@ export function App() {
     }
   };
 
-  const handleSendTestSms = async () => {
-    const saved = await handleSaveSmsAlerts();
+  const handleSendTestSms = async (
+    targetRecipients?: string[],
+    draftOverride?: SmsAlertsConfig
+  ) => {
+    const saved = await handleSaveSmsAlerts(undefined, draftOverride);
     if (!saved) return;
     setSmsBusy(true);
     setSmsTestOutput(null);
     try {
-      const res = await fetch('api/sms-alerts/test', { method: 'POST' });
+      const res = await fetch('api/sms-alerts/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: targetRecipients?.length
+          ? JSON.stringify({ recipients: targetRecipients })
+          : undefined,
+      });
       const json = await res.json();
       if (!res.ok) {
         setSmsTestOutput(`ERROR: ${json.message || (json.errors || []).join('; ') || 'Send failed'}`);
@@ -457,6 +464,21 @@ export function App() {
       setSmsTestOutput(`ERROR: ${err instanceof Error ? err.message : 'Send failed'}`);
     } finally {
       setSmsBusy(false);
+    }
+  };
+
+  const handleAddPhoneNumber = async () => {
+    const clean = newPhoneInput.trim();
+    if (!clean) return;
+    const nextRecipients = smsDraft.recipients.includes(clean)
+      ? smsDraft.recipients
+      : [...smsDraft.recipients, clean];
+    const nextDraft = { ...smsDraft, recipients: nextRecipients };
+    setSmsDraft(nextDraft);
+    setNewPhoneInput('');
+
+    if (sendTestOnAdd) {
+      await handleSendTestSms([clean], nextDraft);
     }
   };
 
@@ -1332,34 +1354,53 @@ export function App() {
                 />
                 <button
                   type="button"
+                  disabled={smsBusy || !newPhoneInput.trim()}
                   onClick={handleAddPhoneNumber}
-                  className="px-3.5 py-1.5 font-medium text-white bg-cyan-700 rounded hover:bg-cyan-800 cursor-pointer whitespace-nowrap"
+                  className="px-3.5 py-1.5 font-medium text-white bg-cyan-700 rounded hover:bg-cyan-800 disabled:opacity-50 cursor-pointer whitespace-nowrap"
                 >
-                  Add Number
+                  {sendTestOnAdd ? 'Add & Send Test' : 'Add Number'}
                 </button>
               </div>
+              <label className="inline-flex items-center gap-2 text-slate-600 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={sendTestOnAdd}
+                  onChange={(e) => setSendTestOnAdd(e.target.checked)}
+                />
+                <span>Automatically save and send a test text to the new number when added</span>
+              </label>
               {smsDraft.recipients.length === 0 ? (
                 <div className="p-2.5 rounded border border-dashed border-slate-200 text-slate-500">
-                  No phone numbers added yet. Enter a number above and click Add Number.
+                  No phone numbers added yet. Enter a number above and click {sendTestOnAdd ? 'Add & Send Test' : 'Add Number'}.
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100 border border-slate-200 rounded-md">
                   {smsDraft.recipients.map((num) => (
                     <div key={num} className="px-3 py-2 flex items-center justify-between gap-2 bg-white">
                       <span className="font-mono text-slate-900">{num}</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setSmsDraft((p) => ({
-                            ...p,
-                            recipients: p.recipients.filter((x) => x !== num),
-                          }))
-                        }
-                        className="text-rose-600 hover:text-rose-800 inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        Remove
-                      </button>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          disabled={smsBusy}
+                          onClick={() => handleSendTestSms([num])}
+                          className="text-cyan-700 hover:text-cyan-900 font-medium disabled:opacity-50 cursor-pointer"
+                        >
+                          Send Test
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setSmsDraft((p) => ({
+                              ...p,
+                              recipients: p.recipients.filter((x) => x !== num),
+                            }))
+                          }
+                          className="text-rose-600 hover:text-rose-800 inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Remove
+                        </button>
+                      </div>
                     </div>
                   ))}
                 </div>
@@ -1544,10 +1585,10 @@ State: DRY | Chip: XIAO ESP32-S3 | RSSI: -58 dBm`}
               <button
                 type="button"
                 disabled={smsBusy || smsDraft.recipients.length === 0}
-                onClick={handleSendTestSms}
+                onClick={() => handleSendTestSms()}
                 className="px-3.5 py-1.5 text-xs font-medium text-cyan-800 bg-cyan-50 border border-cyan-300 rounded-md hover:bg-cyan-100 disabled:opacity-50 cursor-pointer"
               >
-                Save &amp; Send Test Text
+                Save &amp; Send Test to All
               </button>
               <div className="flex items-center gap-2">
                 <button
