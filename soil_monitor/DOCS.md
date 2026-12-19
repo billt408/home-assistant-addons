@@ -21,6 +21,7 @@ Multi-sensor soil moisture collector, SQLite WAL time-series engine, and React +
 
 ## Dry-Soil SMS Text Alerts (`[sms_alerts]`)
 
-- Open **SMS Alerts** (or **Text Alerts**) in the dashboard toolbar to add/remove recipient phone numbers, choose a provider (`twilio`, `email_sms`, or `webhook`), set repeat `cooldown_hours` and recovery `hysteresis_pct`, and click **Save & Send Test Text**.
+- Open **SMS Alerts** (or **Text Alerts**) in the dashboard toolbar to add/remove recipient phone numbers, choose a provider (`twilio`, `email_sms`, or `webhook`), set repeat `cooldown_hours` and recovery `hysteresis_pct`, and click **Save & Send Test to All**.
+- For **Email-to-SMS (`email_sms`)**, recipients must be carrier SMS gateway addresses (e.g., `4085551234@vtext.com`, `4085551234@txt.att.net`, `4085551234@tmomail.net`, `4085551234@msg.fi.google.com`) or email addresses. The SMTP client tries your configured port (`587` STARTTLS) and automatically falls back to **IPv4** and **port `465` (`SMTP_SSL`)** if a container IPv6 route or router firewall resets port `587`. Gmail accounts require a 16-character Google App Password.
 - Recipient numbers and provider settings persist in the `[sms_alerts]` section of `/data/parms.ini`, with `twilio_auth_token`, `smtp_password`, and `webhook_token` masked as `<REDACTED>`.
 - Every text includes: Zone/Location, Sensor Name & ID, local Date/Time, Moisture %, Dry Alert threshold, Raw Voltage & calibration span, State (`DRY`), Chip, and Wi-Fi RSSI.

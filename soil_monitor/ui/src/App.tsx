@@ -430,7 +430,9 @@ export function App() {
       fetchAll();
       return true;
     } catch (err) {
-      notify('err', err instanceof Error ? err.message : 'Could not save SMS settings');
+      const msg = err instanceof Error ? err.message : 'Could not save SMS settings';
+      notify('err', msg);
+      setSmsTestOutput(`ERROR: ${msg}`);
       return false;
     } finally {
       setSmsBusy(false);
@@ -467,9 +469,35 @@ export function App() {
     }
   };
 
+  const handleAppendCarrierGateway = (domain: string) => {
+    const raw = newPhoneInput.trim();
+    if (!raw) {
+      if (smsDraft.smtp_username.includes('@')) {
+        setNewPhoneInput(smsDraft.smtp_username.trim());
+      }
+      return;
+    }
+    const localPart = raw.includes('@') ? raw.split('@')[0] : raw;
+    let digits = localPart.replace(/\D/g, '');
+    if (digits.length === 11 && digits.startsWith('1')) {
+      digits = digits.slice(1);
+    }
+    if (digits.length === 10) {
+      setNewPhoneInput(`${digits}@${domain}`);
+    } else if (/^[^\s@]+$/.test(localPart)) {
+      setNewPhoneInput(`${localPart}@${domain}`);
+    }
+  };
+
   const handleAddPhoneNumber = async () => {
     const clean = newPhoneInput.trim();
     if (!clean) return;
+    if (smsDraft.provider === 'email_sms' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+      setSmsTestOutput(
+        `ERROR: Email-to-SMS requires a carrier email address (like 4085551234@vtext.com) or an email address — click a carrier button below to convert a 10-digit number.`
+      );
+      return;
+    }
     const nextRecipients = smsDraft.recipients.includes(clean)
       ? smsDraft.recipients
       : [...smsDraft.recipients, clean];
@@ -1349,7 +1377,7 @@ export function App() {
                       handleAddPhoneNumber();
                     }
                   }}
-                  placeholder={smsDraft.provider === 'email_sms' ? '4085551234@vtext.com or +14085551234' : '+14085551234'}
+                  placeholder={smsDraft.provider === 'email_sms' ? '4085551234@vtext.com or you@gmail.com' : '+14085551234'}
                   className="flex-1 rounded border border-slate-300 px-3 py-1.5 font-mono"
                 />
                 <button
@@ -1361,6 +1389,35 @@ export function App() {
                   {sendTestOnAdd ? 'Add & Send Test' : 'Add Number'}
                 </button>
               </div>
+              {smsDraft.provider === 'email_sms' && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
+                  <span>Carrier gateway:</span>
+                  {[
+                    { domain: 'vtext.com', label: 'Verizon' },
+                    { domain: 'txt.att.net', label: 'AT&T' },
+                    { domain: 'tmomail.net', label: 'T-Mobile' },
+                    { domain: 'msg.fi.google.com', label: 'Google Fi' },
+                  ].map((c) => (
+                    <button
+                      key={c.domain}
+                      type="button"
+                      onClick={() => handleAppendCarrierGateway(c.domain)}
+                      className="px-2 py-0.5 rounded border border-slate-200 bg-slate-50 hover:bg-slate-100 font-mono text-slate-700 cursor-pointer"
+                    >
+                      @{c.domain} ({c.label})
+                    </button>
+                  ))}
+                  {smsDraft.smtp_username.includes('@') && (
+                    <button
+                      type="button"
+                      onClick={() => setNewPhoneInput(smsDraft.smtp_username.trim())}
+                      className="px-2 py-0.5 rounded border border-cyan-200 bg-cyan-50 hover:bg-cyan-100 font-mono text-cyan-800 cursor-pointer"
+                    >
+                      Use {smsDraft.smtp_username.trim()}
+                    </button>
+                  )}
+                </div>
+              )}
               <label className="inline-flex items-center gap-2 text-slate-600 cursor-pointer select-none">
                 <input
                   type="checkbox"
@@ -1504,6 +1561,9 @@ export function App() {
                       placeholder="<REDACTED>"
                       className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono bg-white"
                     />
+                  </div>
+                  <div className="sm:col-span-2 text-[11px] text-slate-500">
+                    Tries port 587 (STARTTLS) with automatic port 465 (SSL) &amp; IPv4 fallback · Gmail requires a 16-char Google App Password.
                   </div>
                 </div>
               )}

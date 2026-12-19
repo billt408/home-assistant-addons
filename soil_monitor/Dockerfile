@@ -15,6 +15,8 @@ FROM ghcr.io/home-assistant/${BUILD_ARCH}-base-python:3.12-alpine3.20
 
 WORKDIR /app
 
+RUN apk add --no-cache ca-certificates
+
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 

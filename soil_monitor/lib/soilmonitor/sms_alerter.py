@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import smtplib
+import socket
 import ssl
 import time
 from datetime import datetime
@@ -14,6 +16,45 @@ from typing import Any, Optional
 import aiohttp
 
 from lib.soilmonitor import config as _cfg
+
+_EMAIL_ADDR_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+
+
+class _IPv4SMTP(smtplib.SMTP):
+    """SMTP client forcing IPv4 socket connection while keeping hostname for TLS SNI."""
+
+    def _get_socket(self, host: str, port: int, timeout: float):  # type: ignore[override]
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        if not infos:
+            return socket.create_connection((host, port), timeout, self.source_address)
+        last_exc: Optional[OSError] = None
+        for _fam, _type, _proto, _canon, sockaddr in infos:
+            try:
+                return socket.create_connection(sockaddr, timeout, self.source_address)
+            except OSError as exc:
+                last_exc = exc
+        raise last_exc or OSError(f"No reachable IPv4 address for {host}:{port}")
+
+
+class _IPv4SMTP_SSL(smtplib.SMTP_SSL):
+    """SMTP_SSL client forcing IPv4 socket connection while keeping hostname for TLS SNI."""
+
+    def _get_socket(self, host: str, port: int, timeout: float):  # type: ignore[override]
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        if not infos:
+            new_socket = socket.create_connection((host, port), timeout, self.source_address)
+        else:
+            new_socket = None
+            last_exc: Optional[OSError] = None
+            for _fam, _type, _proto, _canon, sockaddr in infos:
+                try:
+                    new_socket = socket.create_connection(sockaddr, timeout, self.source_address)
+                    break
+                except OSError as exc:
+                    last_exc = exc
+            if new_socket is None:
+                raise last_exc or OSError(f"No reachable IPv4 address for {host}:{port}")
+        return self.context.wrap_socket(new_socket, server_hostname=self._host)
 
 
 def format_dry_alert_message(outcome: dict[str, Any], *, is_test: bool = False) -> str:
@@ -143,6 +184,75 @@ class SmsAlerterWorker:
                     errors.append(f"{number}: {exc}")
         return {"sent": sent, "errors": errors}
 
+    def _open_smtp_with_fallback(
+        self,
+        host: str,
+        port: int,
+        user: str,
+        password: str,
+        ctx: ssl.SSLContext,
+    ) -> tuple[smtplib.SMTP, int, str]:
+        """Connect, upgrade TLS, and authenticate with IPv4 & Port 465 SSL fallbacks."""
+        attempts: list[tuple[int, bool, bool, str]] = [
+            (port, port == 465, False, f"{port}/{'SSL' if port == 465 else 'STARTTLS'}"),
+            (port, port == 465, True, f"{port}/{'SSL' if port == 465 else 'STARTTLS'}-IPv4"),
+        ]
+        if port != 465:
+            attempts.append((465, True, False, "465/SSL-fallback"))
+            attempts.append((465, True, True, "465/SSL-IPv4-fallback"))
+        else:
+            attempts.append((587, False, True, "587/STARTTLS-IPv4-fallback"))
+
+        failures: list[str] = []
+        for try_port, use_ssl, ipv4_only, label in attempts:
+            server: Optional[smtplib.SMTP] = None
+            stage = "connect"
+            try:
+                if use_ssl:
+                    cls = _IPv4SMTP_SSL if ipv4_only else smtplib.SMTP_SSL
+                    server = cls(host, try_port, local_hostname="soilmonitor.local", timeout=15, context=ctx)
+                    stage = "ehlo"
+                    server.ehlo()
+                else:
+                    cls = _IPv4SMTP if ipv4_only else smtplib.SMTP
+                    server = cls(host, try_port, local_hostname="soilmonitor.local", timeout=15)
+                    stage = "ehlo"
+                    server.ehlo()
+                    stage = "starttls"
+                    server.starttls(context=ctx)
+                    stage = "ehlo-tls"
+                    server.ehlo()
+
+                stage = "login"
+                server.login(user, password)
+                logging.info("SMTP_CONNECTED host=%s mode=%s", host, label)
+                return server, try_port, label
+            except smtplib.SMTPAuthenticationError as exc:
+                if server is not None:
+                    try:
+                        server.close()
+                    except Exception:
+                        pass
+                err_txt = exc.smtp_error.decode("utf-8", errors="replace") if isinstance(exc.smtp_error, bytes) else str(exc.smtp_error or exc)
+                raise ValueError(
+                    f"SMTP login rejected for {user} on {host}:{try_port} ({err_txt[:140]}). "
+                    "For Gmail, turn on 2-Step Verification and use a 16-character Google App Password."
+                ) from exc
+            except Exception as exc:
+                if server is not None:
+                    try:
+                        server.close()
+                    except Exception:
+                        pass
+                failures.append(f"{label}@{stage}: {exc}")
+                logging.warning("SMTP_CONNECT_RETRY host=%s mode=%s stage=%s detail=%s", host, label, stage, exc)
+
+        summary = "; ".join(failures[:3])
+        raise ConnectionError(
+            f"Could not connect to SMTP server {host} ({summary}). "
+            "Check outbound ports 587/465 on your firewall/ISP or switch to Twilio / Webhook."
+        )
+
     def _send_via_email_sms_sync(self, recipients: list[str], subject: str, body: str) -> dict[str, Any]:
         host = _cfg.SMS_SMTP_HOST.strip()
         port = int(_cfg.SMS_SMTP_PORT or 587)
@@ -151,19 +261,30 @@ class SmsAlerterWorker:
         if not host or not user or not password:
             raise ValueError("Email-to-SMS requires smtp_host, smtp_username, and smtp_password.")
 
-        sent: list[str] = []
+        if "gmail" in host.lower() or "googlemail" in host.lower():
+            password = password.replace(" ", "")
+
+        valid_recipients: list[str] = []
         errors: list[str] = []
+        for addr in recipients:
+            clean = str(addr).strip()
+            if _EMAIL_ADDR_RE.match(clean):
+                valid_recipients.append(clean)
+            else:
+                errors.append(
+                    f"{clean}: Not an Email-to-SMS address — enter a carrier SMS email "
+                    "(e.g. 4085551234@vtext.com, 4085551234@txt.att.net, 4085551234@tmomail.net) "
+                    "or a normal email address."
+                )
+
+        if not valid_recipients:
+            return {"sent": [], "errors": errors}
+
+        sent: list[str] = []
         ctx = ssl.create_default_context()
-        if port == 465:
-            server = smtplib.SMTP_SSL(host, port, timeout=15, context=ctx)
-        else:
-            server = smtplib.SMTP(host, port, timeout=15)
-            server.ehlo()
-            server.starttls(context=ctx)
-            server.ehlo()
+        server, _used_port, _mode = self._open_smtp_with_fallback(host, port, user, password, ctx)
         try:
-            server.login(user, password)
-            for addr in recipients:
+            for addr in valid_recipients:
                 try:
                     msg = EmailMessage()
                     msg["From"] = user
@@ -178,7 +299,10 @@ class SmsAlerterWorker:
             try:
                 server.quit()
             except Exception:
-                pass
+                try:
+                    server.close()
+                except Exception:
+                    pass
         return {"sent": sent, "errors": errors}
 
     async def _send_via_webhook(self, recipients: list[str], body: str, outcome: dict[str, Any]) -> dict[str, Any]:
