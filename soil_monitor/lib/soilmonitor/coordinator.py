@@ -81,7 +81,14 @@ class SoilCoordinator:
                 def _write_batch() -> list[dict[str, Any]]:
                     results = []
                     for msg in batch:
-                        res = self.storage.ingest_reading(**msg)
+                        payload = dict(msg)
+                        kind = payload.pop("kind", "moisture")
+                        if kind == "battery":
+                            res = self.storage.ingest_battery_reading(**payload)
+                            res["kind"] = "battery"
+                        else:
+                            res = self.storage.ingest_reading(**payload)
+                            res["kind"] = "moisture"
                         results.append(res)
                     return results
 
@@ -89,7 +96,7 @@ class SoilCoordinator:
                 for res in outcomes:
                     self.messages_ingested += 1
                     self.last_mqtt_ingest_ts = max(self.last_mqtt_ingest_ts or 0, int(res.get("ts") or 0))
-                    if self.sms_worker is not None:
+                    if self.sms_worker is not None and res.get("kind") != "battery":
                         try:
                             await self.sms_worker.evaluate_reading(res)
                         except Exception as sms_exc:

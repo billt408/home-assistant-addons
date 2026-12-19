@@ -25,26 +25,44 @@ class MqttIngestorWorker:
         self.coordinator = coordinator
 
     @staticmethod
-    def parse_moisture_payload(topic: str, raw_text: str) -> Optional[dict]:
-        """Validate & normalize uniform tumi/<device_id>/moisture JSON payload."""
+    def _parse_float(raw: object) -> Optional[float]:
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return val if val == val else None
+
+    @classmethod
+    def parse_moisture_payload(cls, topic: str, raw_text: str) -> Optional[dict]:
+        """Validate & normalize tumi/<device_id>/moisture or tumi/<device_id>/battery payloads."""
+        parts = [p for p in str(topic or "").split("/") if p]
+        topic_dev = parts[1] if len(parts) >= 2 else ""
+        topic_kind = parts[-1].lower() if parts else "moisture"
+
+        data: object
         try:
             data = json.loads(raw_text)
         except Exception:
-            return None
-        if not isinstance(data, dict):
-            return None
+            if topic_kind == "battery":
+                num = cls._parse_float(str(raw_text).strip())
+                if num is not None and topic_dev:
+                    data = {"device_id": topic_dev, "battery_pct": num}
+                else:
+                    return None
+            else:
+                return None
 
-        parts = [p for p in str(topic or "").split("/") if p]
-        topic_dev = parts[1] if len(parts) >= 3 else ""
-        device_id = str(data.get("device_id") or topic_dev).strip()
+        if not isinstance(data, dict):
+            if topic_kind == "battery" and isinstance(data, (int, float)) and topic_dev:
+                data = {"device_id": topic_dev, "battery_pct": float(data)}
+            else:
+                return None
+
+        device_id = str(data.get("device_id") or data.get("node_id") or topic_dev).strip()
         if not device_id:
             return None
-
-        raw_v = data.get("voltage")
-        try:
-            voltage = round(float(raw_v), 4) if raw_v is not None else None
-        except (TypeError, ValueError):
-            voltage = None
 
         raw_rssi = data.get("rssi_dbm")
         try:
@@ -58,13 +76,67 @@ class MqttIngestorWorker:
         except (TypeError, ValueError):
             ts = int(time.time())
 
+        raw_bat_pct = (
+            data.get("battery_pct")
+            if data.get("battery_pct") is not None
+            else data.get("battery")
+            if data.get("battery") is not None
+            else data.get("battery_percent")
+            if data.get("battery_percent") is not None
+            else data.get("batt_pct")
+            if data.get("batt_pct") is not None
+            else data.get("soc")
+        )
+        bat_pct = cls._parse_float(raw_bat_pct)
+        if bat_pct is None and topic_kind == "battery":
+            bat_pct = cls._parse_float(data.get("pct") if data.get("pct") is not None else data.get("percentage"))
+        if bat_pct is not None:
+            bat_pct = round(max(0.0, min(100.0, bat_pct)), 1)
+
+        raw_bat_v = (
+            data.get("battery_v")
+            if data.get("battery_v") is not None
+            else data.get("vbat")
+            if data.get("vbat") is not None
+            else data.get("battery_voltage")
+        )
+        if raw_bat_v is None and topic_kind == "battery":
+            raw_bat_v = data.get("voltage")
+        bat_v = cls._parse_float(raw_bat_v)
+        if bat_v is not None:
+            bat_v = round(bat_v, 4)
+
+        if topic_kind == "battery":
+            if bat_pct is None and bat_v is None:
+                return None
+            return {
+                "kind": "battery",
+                "device_id": device_id,
+                "chip": str(data.get("chip") or "XIAO ESP32-S3").strip(),
+                "battery_pct": bat_pct,
+                "battery_v": bat_v,
+                "source": str(data.get("source") or "mqtt_battery").strip(),
+                "rssi_dbm": rssi_dbm,
+                "ts": ts,
+                "topic": topic,
+                "raw_payload": raw_text,
+            }
+
+        raw_v = data.get("voltage") if data.get("voltage") is not None else data.get("voltage_v")
+        voltage = cls._parse_float(raw_v)
+        if voltage is not None:
+            voltage = round(voltage, 4)
+
         return {
+            "kind": "moisture",
             "device_id": device_id,
             "chip": str(data.get("chip") or "XIAO ESP32-S3").strip(),
             "voltage": voltage,
             "level": str(data.get("level") or "unknown").strip().lower(),
             "source": str(data.get("source") or "mqtt").strip(),
             "rssi_dbm": rssi_dbm,
+            "battery_pct": bat_pct,
+            "battery_v": bat_v,
             "ts": ts,
             "topic": topic,
             "raw_payload": raw_text,
@@ -81,7 +153,8 @@ class MqttIngestorWorker:
             await asyncio.Event().wait()
             return
 
-        topic_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/moisture"
+        moisture_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/moisture"
+        battery_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/battery"
         backoff = 2.0
         while True:
             try:
@@ -96,10 +169,16 @@ class MqttIngestorWorker:
                     client_kwargs["password"] = _cfg.MQTT_PASSWORD
 
                 async with aiomqtt.Client(**client_kwargs) as client:
-                    await client.subscribe(topic_filter, qos=0)
+                    await client.subscribe([(moisture_filter, 0), (battery_filter, 0)])
                     self.coordinator.set_connected(self.provider, True)
                     backoff = 2.0
-                    logging.info("MQTT_SUBSCRIBED host=%s port=%d topic=%s", _cfg.MQTT_HOST, _cfg.MQTT_PORT, topic_filter)
+                    logging.info(
+                        "MQTT_SUBSCRIBED host=%s port=%d topics=%s,%s",
+                        _cfg.MQTT_HOST,
+                        _cfg.MQTT_PORT,
+                        moisture_filter,
+                        battery_filter,
+                    )
 
                     async for message in client.messages:
                         try:

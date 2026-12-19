@@ -40,6 +40,9 @@ export interface SensorRow {
   last_rssi_dbm: number | null;
   is_stale: boolean;
   age_seconds: number | null;
+  last_battery_ts?: number | null;
+  last_battery_pct?: number | null;
+  last_battery_v?: number | null;
   last_dry_sms_ts?: number | null;
   sms_armed?: boolean;
   sms_cooldown_remaining_s?: number;
@@ -52,6 +55,8 @@ export interface UnregisteredNode {
   last_voltage: number | null;
   last_level: string | null;
   last_rssi_dbm: number | null;
+  last_battery_pct?: number | null;
+  last_battery_v?: number | null;
   topic: string | null;
   last_seen_ts: number;
   message_count: number;
@@ -63,6 +68,12 @@ export interface HistoryPoint {
   moisture_pct: number | null;
   level: string;
   rssi_dbm: number | null;
+}
+
+export interface BatteryPoint {
+  ts: number;
+  battery_pct: number | null;
+  battery_v: number | null;
 }
 
 export interface WorkerHealth {
@@ -205,12 +216,17 @@ function levelTextClass(level: string | null, stale: boolean): string {
 export function App() {
   const [state, setState] = useState<DashboardState | null>(null);
   const [history, setHistory] = useState<Record<string, HistoryPoint[]>>({});
+  const [batteryHistory, setBatteryHistory] = useState<Record<string, BatteryPoint[]>>({});
   const [hours, setHours] = useState<number>(24);
+  const [batteryHours, setBatteryHours] = useState<number>(24);
   const [metric, setMetric] = useState<'moisture_pct' | 'voltage'>('moisture_pct');
+  const [batteryMetric, setBatteryMetric] = useState<'battery_pct' | 'battery_v'>('battery_pct');
   const [zoneFilter, setZoneFilter] = useState<string>('ALL');
   const [searchText, setSearchText] = useState<string>('');
   const [hiddenNodes, setHiddenNodes] = useState<Record<string, boolean>>({});
+  const [hiddenBatteryNodes, setHiddenBatteryNodes] = useState<Record<string, boolean>>({});
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [batteryHoverIdx, setBatteryHoverIdx] = useState<number | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -256,9 +272,10 @@ export function App() {
 
   const fetchAll = useCallback(async () => {
     try {
-      const [stRes, hRes] = await Promise.all([
+      const [stRes, hRes, bRes] = await Promise.all([
         fetch('api/state'),
         fetch(`api/history?hours=${hours}`),
+        fetch(`api/battery-history?hours=${batteryHours}`),
       ]);
       if (!stRes.ok) throw new Error(`HTTP ${stRes.status}`);
       const stJson: DashboardState = await stRes.json();
@@ -267,12 +284,16 @@ export function App() {
         const hJson = await hRes.json();
         setHistory(hJson.series || {});
       }
+      if (bRes.ok) {
+        const bJson = await bRes.json();
+        setBatteryHistory(bJson.series || {});
+      }
     } catch (err) {
       notify('err', `Backend sync failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
     } finally {
       setLoading(false);
     }
-  }, [hours, notify]);
+  }, [hours, batteryHours, notify]);
 
   useEffect(() => {
     fetchAll();
@@ -644,6 +665,68 @@ export function App() {
   const hoverTs =
     hoverIdx !== null && chartModel.uniqueSortedTs[hoverIdx] !== undefined
       ? chartModel.uniqueSortedTs[hoverIdx]
+      : null;
+
+  // Build separate Battery % SVG chart geometry
+  const batteryChartModel = useMemo(() => {
+    const visibleSensors = (state?.sensors || []).filter((s) => !hiddenBatteryNodes[s.device_id]);
+    const seriesList = visibleSensors
+      .map((s, idx) => ({
+        sensor: s,
+        color: CHART_PALETTE[idx % CHART_PALETTE.length],
+        points: (batteryHistory[s.device_id] || []).filter((p) =>
+          batteryMetric === 'battery_pct' ? p.battery_pct !== null : p.battery_v !== null
+        ),
+      }))
+      .filter((entry) => entry.points.length > 0);
+
+    const allTs = seriesList.flatMap((e) => e.points.map((p) => p.ts));
+    const minTs = allTs.length ? Math.min(...allTs) : Math.floor(Date.now() / 1000) - batteryHours * 3600;
+    const maxTs = allTs.length ? Math.max(...allTs) : Math.floor(Date.now() / 1000);
+    const tsSpan = Math.max(60, maxTs - minTs);
+
+    const yMin = batteryMetric === 'battery_pct' ? 0 : 3.2;
+    const yMax = batteryMetric === 'battery_pct' ? 100 : 4.3;
+    const width = 920;
+    const height = 250;
+    const padL = 46;
+    const padR = 16;
+    const padT = 18;
+    const padB = 34;
+    const plotW = width - padL - padR;
+    const plotH = height - padT - padB;
+
+    const toX = (ts: number) => padL + ((ts - minTs) / tsSpan) * plotW;
+    const toY = (val: number) => {
+      const clamped = Math.max(yMin, Math.min(yMax, val));
+      return padT + plotH - ((clamped - yMin) / (yMax - yMin)) * plotH;
+    };
+
+    const uniqueSortedTs = Array.from(new Set(allTs)).sort((a, b) => a - b);
+
+    return {
+      width,
+      height,
+      padL,
+      padR,
+      padT,
+      padB,
+      plotW,
+      plotH,
+      minTs,
+      maxTs,
+      yMin,
+      yMax,
+      seriesList,
+      uniqueSortedTs,
+      toX,
+      toY,
+    };
+  }, [state?.sensors, hiddenBatteryNodes, batteryHistory, batteryMetric, batteryHours]);
+
+  const batteryHoverTs =
+    batteryHoverIdx !== null && batteryChartModel.uniqueSortedTs[batteryHoverIdx] !== undefined
+      ? batteryChartModel.uniqueSortedTs[batteryHoverIdx]
       : null;
 
   return (
@@ -1082,6 +1165,216 @@ export function App() {
           )}
         </section>
 
+        {/* Separate Battery Power Remaining (%) Chart */}
+        <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">
+                Battery Power Remaining (%)
+              </h2>
+              <p className="text-xs text-slate-500">
+                Tracks LiPo % remaining &amp; cell voltage published to <span className="font-mono">{state?.topic_prefix || 'tumi'}/+/battery</span> or moisture payloads.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+                {[6, 24, 168, 720].map((h) => (
+                  <button
+                    key={h}
+                    type="button"
+                    onClick={() => setBatteryHours(h)}
+                    className={`px-2.5 py-1 text-xs rounded transition-colors cursor-pointer whitespace-nowrap ${
+                      batteryHours === h ? 'bg-white text-slate-900 font-medium shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {h < 48 ? `${h}h` : `${Math.round(h / 24)}d`}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+                <button
+                  type="button"
+                  onClick={() => setBatteryMetric('battery_pct')}
+                  className={`px-2.5 py-1 text-xs rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    batteryMetric === 'battery_pct' ? 'bg-white text-slate-900 font-medium shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Battery %
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBatteryMetric('battery_v')}
+                  className={`px-2.5 py-1 text-xs rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    batteryMetric === 'battery_v' ? 'bg-white text-slate-900 font-medium shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Voltage (V)
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {batteryChartModel.seriesList.length === 0 ? (
+            <div className="h-[200px] flex flex-col items-center justify-center border border-dashed border-slate-200 rounded-md text-center px-6">
+              <p className="text-sm font-medium text-slate-700">No battery telemetry recorded in this window</p>
+              <p className="text-xs text-slate-500 mt-1">
+                Publish <span className="font-mono">battery_pct</span> / <span className="font-mono">battery_v</span> to{' '}
+                <span className="font-mono">{state?.topic_prefix || 'tumi'}/+/battery</span> (or include in moisture JSON) or click Test Reading above.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="overflow-x-auto">
+                <svg
+                  viewBox={`0 0 ${batteryChartModel.width} ${batteryChartModel.height}`}
+                  className="w-full h-[250px] select-none"
+                  onMouseLeave={() => setBatteryHoverIdx(null)}
+                  onMouseMove={(e) => {
+                    if (!batteryChartModel.uniqueSortedTs.length) return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const relX = ((e.clientX - rect.left) / rect.width) * batteryChartModel.width;
+                    const targetTs =
+                      batteryChartModel.minTs +
+                      ((relX - batteryChartModel.padL) / batteryChartModel.plotW) *
+                        Math.max(60, batteryChartModel.maxTs - batteryChartModel.minTs);
+                    let bestIdx = 0;
+                    let bestDiff = Infinity;
+                    batteryChartModel.uniqueSortedTs.forEach((t, i) => {
+                      const d = Math.abs(t - targetTs);
+                      if (d < bestDiff) {
+                        bestDiff = d;
+                        bestIdx = i;
+                      }
+                    });
+                    setBatteryHoverIdx(bestIdx);
+                  }}
+                >
+                  {batteryMetric === 'battery_pct' && (
+                    <>
+                      <rect
+                        x={batteryChartModel.padL}
+                        y={batteryChartModel.toY(20)}
+                        width={batteryChartModel.plotW}
+                        height={batteryChartModel.toY(0) - batteryChartModel.toY(20)}
+                        fill="#fef2f2"
+                      />
+                      <rect
+                        x={batteryChartModel.padL}
+                        y={batteryChartModel.toY(100)}
+                        width={batteryChartModel.plotW}
+                        height={batteryChartModel.toY(80) - batteryChartModel.toY(100)}
+                        fill="#ecfeff"
+                      />
+                    </>
+                  )}
+
+                  {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
+                    const val = batteryChartModel.yMin + frac * (batteryChartModel.yMax - batteryChartModel.yMin);
+                    const y = batteryChartModel.toY(val);
+                    return (
+                      <g key={frac}>
+                        <line
+                          x1={batteryChartModel.padL}
+                          x2={batteryChartModel.width - batteryChartModel.padR}
+                          y1={y}
+                          y2={y}
+                          stroke="#e2e8f0"
+                          strokeDasharray="3 3"
+                        />
+                        <text
+                          x={batteryChartModel.padL - 8}
+                          y={y + 4}
+                          textAnchor="end"
+                          className="fill-slate-500 text-[10px] font-mono"
+                        >
+                          {batteryMetric === 'battery_pct' ? `${Math.round(val)}%` : `${val.toFixed(1)}V`}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {batteryChartModel.seriesList.map(({ sensor, color, points }) => {
+                    const pathData = points
+                      .map((p, idx) => {
+                        const val = batteryMetric === 'battery_pct' ? p.battery_pct! : p.battery_v!;
+                        return `${idx === 0 ? 'M' : 'L'} ${batteryChartModel.toX(p.ts).toFixed(1)} ${batteryChartModel.toY(val).toFixed(1)}`;
+                      })
+                      .join(' ');
+                    return (
+                      <g key={sensor.device_id}>
+                        <path
+                          d={pathData}
+                          fill="none"
+                          stroke={color}
+                          strokeWidth="2"
+                          strokeLinejoin="round"
+                        />
+                      </g>
+                    );
+                  })}
+
+                  {batteryHoverTs !== null && (
+                    <line
+                      x1={batteryChartModel.toX(batteryHoverTs)}
+                      x2={batteryChartModel.toX(batteryHoverTs)}
+                      y1={batteryChartModel.padT}
+                      y2={batteryChartModel.height - batteryChartModel.padB}
+                      stroke="#64748b"
+                      strokeDasharray="4 4"
+                    />
+                  )}
+
+                  <text x={batteryChartModel.padL} y={batteryChartModel.height - 8} className="fill-slate-500 text-[10px] font-mono">
+                    {formatClock(batteryChartModel.minTs)}
+                  </text>
+                  <text
+                    x={batteryChartModel.width - batteryChartModel.padR}
+                    y={batteryChartModel.height - 8}
+                    textAnchor="end"
+                    className="fill-slate-500 text-[10px] font-mono"
+                  >
+                    {formatClock(batteryChartModel.maxTs)}
+                  </text>
+                </svg>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  {(state?.sensors || []).map((s, idx) => {
+                    const hidden = !!hiddenBatteryNodes[s.device_id];
+                    const color = CHART_PALETTE[idx % CHART_PALETTE.length];
+                    return (
+                      <button
+                        key={s.device_id}
+                        type="button"
+                        onClick={() => setHiddenBatteryNodes((prev) => ({ ...prev, [s.device_id]: !prev[s.device_id] }))}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-xs cursor-pointer transition-opacity ${
+                          hidden ? 'opacity-45 bg-slate-50 border-slate-200' : 'bg-white border-slate-300'
+                        }`}
+                      >
+                        <span className="w-2.5 h-2.5 rounded-xs shrink-0" style={{ backgroundColor: color }} />
+                        <span className="font-medium text-slate-800">{s.friendly_name}</span>
+                        <span className="font-mono text-slate-500">
+                          {s.last_battery_pct !== null && s.last_battery_pct !== undefined
+                            ? `${s.last_battery_pct.toFixed(0)}%`
+                            : '--'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {batteryHoverTs !== null && (
+                  <span className="font-mono text-slate-600 tabular-nums">
+                    Cursor: {formatClock(batteryHoverTs)}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+
         {/* Yard Sensor Fleet Table + CRUD */}
         <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
           <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
@@ -1138,6 +1431,7 @@ export function App() {
                     <th className="py-2.5 px-4 font-semibold">Node / Zone</th>
                     <th className="py-2.5 px-4 font-semibold text-right">Moisture</th>
                     <th className="py-2.5 px-4 font-semibold text-right">Voltage</th>
+                    <th className="py-2.5 px-4 font-semibold text-right">Battery</th>
                     <th className="py-2.5 px-4 font-semibold">State</th>
                     <th className="py-2.5 px-4 font-semibold text-right">Drying Rate</th>
                     <th className="py-2.5 px-4 font-semibold text-right">Wi-Fi RSSI</th>
@@ -1150,6 +1444,15 @@ export function App() {
                   {filteredSensors.map((s) => {
                     const cooldownLeft = s.sms_cooldown_remaining_s ?? 0;
                     const needsReset = cooldownLeft > 0 || s.sms_armed === false;
+                    const batPct = s.last_battery_pct;
+                    const batTone =
+                      batPct === null || batPct === undefined
+                        ? 'text-slate-400'
+                        : batPct < 20
+                        ? 'text-rose-700 font-semibold'
+                        : batPct < 35
+                        ? 'text-amber-700 font-semibold'
+                        : 'text-emerald-700 font-semibold';
                     return (
                       <tr key={s.device_id} className={`hover:bg-slate-50/75 ${!s.active ? 'opacity-55' : ''}`}>
                         <td className="py-2.5 px-4">
@@ -1163,6 +1466,14 @@ export function App() {
                         </td>
                         <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
                           {s.last_voltage !== null ? `${s.last_voltage.toFixed(3)} V` : '--'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums">
+                          <div className={batTone}>
+                            {batPct !== null && batPct !== undefined ? `${batPct.toFixed(0)}%` : '--'}
+                          </div>
+                          {s.last_battery_v !== null && s.last_battery_v !== undefined && (
+                            <div className="text-[10px] text-slate-500">{s.last_battery_v.toFixed(2)}V</div>
+                          )}
                         </td>
                         <td className={`py-2.5 px-4 uppercase tracking-wide text-[11px] ${levelTextClass(s.last_level, s.is_stale)}`}>
                           {s.is_stale ? 'STALE' : s.last_level || 'WAIT'}

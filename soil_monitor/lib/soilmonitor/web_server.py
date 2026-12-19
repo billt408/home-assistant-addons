@@ -48,6 +48,7 @@ class SoilWebServer:
         app.router.add_get("/api/health", self.handle_health)
         app.router.add_get("/api/state", self.handle_state)
         app.router.add_get("/api/history", self.handle_history)
+        app.router.add_get("/api/battery-history", self.handle_battery_history)
         app.router.add_get("/api/sensors", self.handle_list_sensors)
         app.router.add_post("/api/sensors", self.handle_upsert_sensor)
         app.router.add_put("/api/sensors/{device_id}", self.handle_upsert_sensor)
@@ -80,6 +81,16 @@ class SoilWebServer:
         raw_ids = request.query.get("device_ids", "")
         ids = [d.strip() for d in raw_ids.split(",") if d.strip()] if raw_ids else None
         hist = await asyncio.to_thread(self.coordinator.storage.query_history, device_ids=ids, hours=hours)
+        return web.json_response({"hours": hours, "series": hist})
+
+    async def handle_battery_history(self, request: web.Request) -> web.Response:
+        try:
+            hours = float(request.query.get("hours", "24"))
+        except ValueError:
+            hours = 24.0
+        raw_ids = request.query.get("device_ids", "")
+        ids = [d.strip() for d in raw_ids.split(",") if d.strip()] if raw_ids else None
+        hist = await asyncio.to_thread(self.coordinator.storage.query_battery_history, device_ids=ids, hours=hours)
         return web.json_response({"hours": hours, "series": hist})
 
     async def handle_list_sensors(self, _request: web.Request) -> web.Response:
@@ -257,16 +268,21 @@ class SoilWebServer:
             payload = {}
         dev_id = str((payload or {}).get("device_id") or "moisture1").strip()
         voltage = float((payload or {}).get("voltage") or round(random.uniform(1.15, 2.25), 3))
+        bat_pct = float((payload or {}).get("battery_pct") or round(random.uniform(74.0, 96.0), 1))
+        bat_v = float((payload or {}).get("battery_v") or round(3.30 + (bat_pct / 100.0) * 0.90, 3))
         msg = {
+            "kind": "moisture",
             "device_id": dev_id,
             "chip": str((payload or {}).get("chip") or "XIAO ESP32-S3"),
             "voltage": voltage,
+            "battery_pct": bat_pct,
+            "battery_v": bat_v,
             "level": "moist",
             "source": f"{dev_id.replace('-', '_')}_soil_moisture_raw",
             "rssi_dbm": int((payload or {}).get("rssi_dbm") or random.randint(-76, -48)),
             "ts": int(time.time()),
             "topic": f"{_cfg.MQTT_TOPIC_PREFIX}/{dev_id}/moisture",
-            "raw_payload": json.dumps({"device_id": dev_id, "voltage": voltage}),
+            "raw_payload": json.dumps({"device_id": dev_id, "voltage": voltage, "battery_pct": bat_pct, "battery_v": bat_v}),
         }
         await self.coordinator.enqueue_mqtt_reading(msg)
         return web.json_response({"status": "ok", "queued": msg})

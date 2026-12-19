@@ -38,6 +38,22 @@ def classify_level(voltage: Optional[float], moisture_pct: Optional[float], dry_
     return "wet"
 
 
+def clamp_battery_pct(
+    battery_pct: Optional[float],
+    battery_v: Optional[float],
+    full_v: float = 4.20,
+    empty_v: float = 3.30,
+) -> Optional[float]:
+    if battery_pct is not None:
+        return round(max(0.0, min(100.0, float(battery_pct))), 1)
+    if battery_v is not None:
+        v = float(battery_v)
+        if 2.0 <= v <= 5.0 and full_v > empty_v:
+            pct = ((v - empty_v) / (full_v - empty_v)) * 100.0
+            return round(max(0.0, min(100.0, pct)), 1)
+    return None
+
+
 class SoilStorage:
     """Thread-safe SQLite WAL backend supporting 12-50+ ESP32 yard nodes."""
 
@@ -104,18 +120,42 @@ class SoilStorage:
             cur.execute("CREATE INDEX IF NOT EXISTS idx_readings_dev_ts ON readings(device_id, ts);")
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS battery_readings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id TEXT NOT NULL,
+                    ts INTEGER NOT NULL,
+                    battery_pct REAL,
+                    battery_v REAL,
+                    source TEXT,
+                    raw_payload TEXT
+                );
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_battery_dev_ts ON battery_readings(device_id, ts);")
+            cur.execute(
+                """
                 CREATE TABLE IF NOT EXISTS discovered_unregistered (
                     device_id TEXT PRIMARY KEY,
                     chip TEXT,
                     last_voltage REAL,
                     last_level TEXT,
                     last_rssi_dbm INTEGER,
+                    last_battery_pct REAL,
+                    last_battery_v REAL,
                     topic TEXT,
                     last_seen_ts INTEGER NOT NULL,
                     message_count INTEGER NOT NULL DEFAULT 1
                 );
                 """
             )
+            unreg_cols = {
+                r["name"]
+                for r in cur.execute("PRAGMA table_info(discovered_unregistered);").fetchall()
+            }
+            if "last_battery_pct" not in unreg_cols:
+                cur.execute("ALTER TABLE discovered_unregistered ADD COLUMN last_battery_pct REAL;")
+            if "last_battery_v" not in unreg_cols:
+                cur.execute("ALTER TABLE discovered_unregistered ADD COLUMN last_battery_v REAL;")
             self._conn.commit()
 
     def close(self) -> None:
@@ -136,12 +176,21 @@ class SoilStorage:
                     r.moisture_pct AS last_moisture_pct,
                     r.level AS last_level,
                     r.rssi_dbm AS last_rssi_dbm,
-                    r.source AS last_source
+                    r.source AS last_source,
+                    b.ts AS last_battery_ts,
+                    b.battery_pct AS last_battery_pct,
+                    b.battery_v AS last_battery_v
                 FROM sensors s
                 LEFT JOIN readings r ON r.id = (
                     SELECT id FROM readings r2
                     WHERE r2.device_id = s.device_id
                     ORDER BY r2.ts DESC, r2.id DESC
+                    LIMIT 1
+                )
+                LEFT JOIN battery_readings b ON b.id = (
+                    SELECT id FROM battery_readings b2
+                    WHERE b2.device_id = s.device_id
+                    ORDER BY b2.ts DESC, b2.id DESC
                     LIMIT 1
                 )
             """
@@ -238,11 +287,14 @@ class SoilStorage:
         source: str,
         rssi_dbm: Optional[int],
         ts: Optional[int],
+        battery_pct: Optional[float] = None,
+        battery_v: Optional[float] = None,
         topic: str = "",
         raw_payload: str = "",
     ) -> dict[str, Any]:
         clean_id = str(device_id or "").strip()
         eff_ts = int(ts) if ts and int(ts) > 1_600_000_000 else int(time.time())
+        eff_bat_pct = clamp_battery_pct(battery_pct, battery_v)
         with self._lock:
             sensor = self._conn.execute(
                 "SELECT * FROM sensors WHERE device_id = ?", (clean_id,)
@@ -252,18 +304,20 @@ class SoilStorage:
                     """
                     INSERT INTO discovered_unregistered (
                         device_id, chip, last_voltage, last_level, last_rssi_dbm,
-                        topic, last_seen_ts, message_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+                        last_battery_pct, last_battery_v, topic, last_seen_ts, message_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                     ON CONFLICT(device_id) DO UPDATE SET
                         chip = excluded.chip,
-                        last_voltage = excluded.last_voltage,
+                        last_voltage = COALESCE(excluded.last_voltage, discovered_unregistered.last_voltage),
                         last_level = excluded.last_level,
-                        last_rssi_dbm = excluded.last_rssi_dbm,
+                        last_rssi_dbm = COALESCE(excluded.last_rssi_dbm, discovered_unregistered.last_rssi_dbm),
+                        last_battery_pct = COALESCE(excluded.last_battery_pct, discovered_unregistered.last_battery_pct),
+                        last_battery_v = COALESCE(excluded.last_battery_v, discovered_unregistered.last_battery_v),
                         topic = excluded.topic,
                         last_seen_ts = excluded.last_seen_ts,
                         message_count = discovered_unregistered.message_count + 1;
                     """,
-                    (clean_id, chip, voltage, level, rssi_dbm, topic, eff_ts),
+                    (clean_id, chip, voltage, level, rssi_dbm, eff_bat_pct, battery_v, topic, eff_ts),
                 )
                 self._conn.commit()
                 return {"registered": False, "device_id": clean_id, "ts": eff_ts}
@@ -278,6 +332,15 @@ class SoilStorage:
                 """,
                 (clean_id, eff_ts, voltage, pct, eff_level, rssi_dbm, chip, source, raw_payload[:1000]),
             )
+            if eff_bat_pct is not None or battery_v is not None:
+                self._conn.execute(
+                    """
+                    INSERT INTO battery_readings (
+                        device_id, ts, battery_pct, battery_v, source, raw_payload
+                    ) VALUES (?, ?, ?, ?, ?, ?);
+                    """,
+                    (clean_id, eff_ts, eff_bat_pct, battery_v, source, raw_payload[:1000]),
+                )
             self._conn.commit()
             return {
                 "registered": True,
@@ -296,6 +359,69 @@ class SoilStorage:
                 "moisture_pct": pct,
                 "level": eff_level,
                 "rssi_dbm": rssi_dbm,
+                "battery_pct": eff_bat_pct,
+                "battery_v": battery_v,
+            }
+
+    def ingest_battery_reading(
+        self,
+        *,
+        device_id: str,
+        battery_pct: Optional[float] = None,
+        battery_v: Optional[float] = None,
+        chip: str = "XIAO ESP32-S3",
+        source: str = "mqtt_battery",
+        rssi_dbm: Optional[int] = None,
+        ts: Optional[int] = None,
+        topic: str = "",
+        raw_payload: str = "",
+    ) -> dict[str, Any]:
+        clean_id = str(device_id or "").strip()
+        eff_ts = int(ts) if ts and int(ts) > 1_600_000_000 else int(time.time())
+        eff_bat_pct = clamp_battery_pct(battery_pct, battery_v)
+        if eff_bat_pct is None and battery_v is None:
+            return {"registered": False, "device_id": clean_id, "ts": eff_ts, "recorded": False}
+        with self._lock:
+            sensor = self._conn.execute(
+                "SELECT * FROM sensors WHERE device_id = ?", (clean_id,)
+            ).fetchone()
+            if sensor is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO discovered_unregistered (
+                        device_id, chip, last_voltage, last_level, last_rssi_dbm,
+                        last_battery_pct, last_battery_v, topic, last_seen_ts, message_count
+                    ) VALUES (?, ?, NULL, 'battery', ?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(device_id) DO UPDATE SET
+                        chip = excluded.chip,
+                        last_rssi_dbm = COALESCE(excluded.last_rssi_dbm, discovered_unregistered.last_rssi_dbm),
+                        last_battery_pct = COALESCE(excluded.last_battery_pct, discovered_unregistered.last_battery_pct),
+                        last_battery_v = COALESCE(excluded.last_battery_v, discovered_unregistered.last_battery_v),
+                        topic = excluded.topic,
+                        last_seen_ts = excluded.last_seen_ts,
+                        message_count = discovered_unregistered.message_count + 1;
+                    """,
+                    (clean_id, chip, rssi_dbm, eff_bat_pct, battery_v, topic, eff_ts),
+                )
+                self._conn.commit()
+                return {"registered": False, "device_id": clean_id, "ts": eff_ts, "recorded": False}
+
+            self._conn.execute(
+                """
+                INSERT INTO battery_readings (
+                    device_id, ts, battery_pct, battery_v, source, raw_payload
+                ) VALUES (?, ?, ?, ?, ?, ?);
+                """,
+                (clean_id, eff_ts, eff_bat_pct, battery_v, source, raw_payload[:1000]),
+            )
+            self._conn.commit()
+            return {
+                "registered": True,
+                "device_id": clean_id,
+                "ts": eff_ts,
+                "battery_pct": eff_bat_pct,
+                "battery_v": battery_v,
+                "recorded": True,
             }
 
     def update_sensor_sms_state(
@@ -381,17 +507,77 @@ class SoilStorage:
                 out[dev_id] = [dict(r) for r in rows]
             return out
 
+    def query_battery_history(
+        self,
+        *,
+        device_ids: Optional[list[str]] = None,
+        hours: float = 24.0,
+        limit_per_sensor: int = 720,
+    ) -> dict[str, list[dict[str, Any]]]:
+        cutoff = int(time.time() - max(1.0, float(hours)) * 3600)
+        limit = max(2, int(limit_per_sensor))
+        with self._lock:
+            if device_ids:
+                ids = [str(d).strip() for d in device_ids if str(d).strip()]
+            else:
+                ids = [
+                    r["device_id"]
+                    for r in self._conn.execute("SELECT device_id FROM sensors WHERE active = 1").fetchall()
+                ]
+            out: dict[str, list[dict[str, Any]]] = {}
+            for dev_id in ids:
+                total = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM battery_readings WHERE device_id = ? AND ts >= ?;",
+                        (dev_id, cutoff),
+                    ).fetchone()[0]
+                )
+                if total == 0:
+                    out[dev_id] = []
+                    continue
+                if total <= limit:
+                    rows = self._conn.execute(
+                        """
+                        SELECT ts, battery_pct, battery_v
+                        FROM battery_readings
+                        WHERE device_id = ? AND ts >= ?
+                        ORDER BY ts ASC, id ASC;
+                        """,
+                        (dev_id, cutoff),
+                    ).fetchall()
+                else:
+                    step = max(2, math.ceil((total - 1) / (limit - 1)))
+                    rows = self._conn.execute(
+                        """
+                        SELECT ts, battery_pct, battery_v
+                        FROM (
+                            SELECT
+                                ts, battery_pct, battery_v, id,
+                                ROW_NUMBER() OVER (ORDER BY ts ASC, id ASC) AS rn
+                            FROM battery_readings
+                            WHERE device_id = ? AND ts >= ?
+                        )
+                        WHERE rn = 1 OR rn = ? OR ((rn - 1) % ?) = 0
+                        ORDER BY ts ASC, id ASC;
+                        """,
+                        (dev_id, cutoff, total, step),
+                    ).fetchall()
+                out[dev_id] = [dict(r) for r in rows]
+            return out
+
     def prune_old_readings(self, retention_days: int) -> int:
         cutoff = int(time.time() - max(7, int(retention_days)) * 86400)
         with self._lock:
-            cur = self._conn.execute("DELETE FROM readings WHERE ts < ?", (cutoff,))
+            cur1 = self._conn.execute("DELETE FROM readings WHERE ts < ?", (cutoff,))
+            cur2 = self._conn.execute("DELETE FROM battery_readings WHERE ts < ?", (cutoff,))
             self._conn.commit()
-            return int(cur.rowcount or 0)
+            return int((cur1.rowcount or 0) + (cur2.rowcount or 0))
 
     def db_stats(self) -> dict[str, Any]:
         with self._lock:
             s_cnt = self._conn.execute("SELECT COUNT(*) FROM sensors").fetchone()[0]
             r_cnt = self._conn.execute("SELECT COUNT(*) FROM readings").fetchone()[0]
+            b_cnt = self._conn.execute("SELECT COUNT(*) FROM battery_readings").fetchone()[0]
             u_cnt = self._conn.execute("SELECT COUNT(*) FROM discovered_unregistered").fetchone()[0]
         try:
             size_kb = round(self.db_path.stat().st_size / 1024.0, 1)
@@ -400,6 +586,7 @@ class SoilStorage:
         return {
             "sensors_count": int(s_cnt),
             "readings_count": int(r_cnt),
+            "battery_readings_count": int(b_cnt),
             "unregistered_count": int(u_cnt),
             "db_size_kb": size_kb,
             "checked_at_utc": datetime.now(timezone.utc).isoformat(),
