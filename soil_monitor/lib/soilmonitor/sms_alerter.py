@@ -104,6 +104,20 @@ class SmsAlerterWorker:
         self.last_error: Optional[str] = None
         self.alerts_sent_count = 0
 
+    def is_within_send_window(self, ts: Optional[int] = None) -> bool:
+        """Check whether ts falls inside configured send_window (default 09:00-19:00 PST)."""
+        try:
+            _, start_m, end_m = _cfg.normalize_send_window(_cfg.SMS_SEND_WINDOW)
+        except ValueError:
+            start_m, end_m = 540, 1140
+        if start_m == end_m:
+            return True
+        now_dt = datetime.fromtimestamp(int(ts or time.time()), tz=_cfg.SMS_SEND_WINDOW_TZ)
+        cur_m = now_dt.hour * 60 + now_dt.minute
+        if start_m < end_m:
+            return start_m <= cur_m < end_m
+        return cur_m >= start_m or cur_m < end_m
+
     def status_snapshot(self) -> dict[str, Any]:
         return {
             "enabled": bool(_cfg.SMS_ENABLED),
@@ -112,6 +126,9 @@ class SmsAlerterWorker:
             "recipients": list(_cfg.SMS_RECIPIENTS),
             "cooldown_hours": _cfg.SMS_COOLDOWN_HOURS,
             "hysteresis_pct": _cfg.SMS_HYSTERESIS_PCT,
+            "send_window": _cfg.SMS_SEND_WINDOW,
+            "send_window_timezone": _cfg.SMS_SEND_WINDOW_TZ_NAME,
+            "in_send_window": self.is_within_send_window(),
             "alerts_sent_count": self.alerts_sent_count,
             "last_alert_ts": self.last_alert_ts,
             "last_alert_summary": self.last_alert_summary,
@@ -144,8 +161,16 @@ class SmsAlerterWorker:
                 )
             return
 
-        # Below or equal to dry alert threshold -> check enabled, armed or cooldown elapsed
+        # Below or equal to dry alert threshold -> hold silently outside send_window so it fires when window opens
         if float(pct) <= dry_thresh and _cfg.SMS_ENABLED and _cfg.SMS_RECIPIENTS:
+            if not self.is_within_send_window(now_ts):
+                logging.debug(
+                    "SMS_OUTSIDE_SEND_WINDOW device=%s window=%s tz=%s",
+                    dev_id,
+                    _cfg.SMS_SEND_WINDOW,
+                    _cfg.SMS_SEND_WINDOW_TZ_NAME,
+                )
+                return
             cooldown_elapsed = (now_ts - last_sms_ts) >= cooldown_s
             if armed or cooldown_elapsed:
                 await asyncio.to_thread(
@@ -224,7 +249,22 @@ class SmsAlerterWorker:
                     server.ehlo()
 
                 stage = "login"
-                server.login(user, password)
+                # Authenticate with a single advertised mechanism (PLAIN, or LOGIN if PLAIN absent).
+                # Standard smtplib.login() retries AUTH LOGIN after a 535 on AUTH PLAIN, which causes
+                # smtp.gmail.com to drop the socket ("Connection unexpectedly closed") and hide 535 BadCredentials.
+                advertised = set((server.esmtp_features.get("auth") or "").upper().split())
+                server.user, server.password = user, password
+                if "PLAIN" in advertised:
+                    code, resp = server.auth("PLAIN", server.auth_plain, initial_response_ok=True)
+                    if code not in (235, 503):
+                        raise smtplib.SMTPAuthenticationError(code, resp)
+                elif "LOGIN" in advertised:
+                    code, resp = server.auth("LOGIN", server.auth_login, initial_response_ok=True)
+                    if code not in (235, 503):
+                        raise smtplib.SMTPAuthenticationError(code, resp)
+                else:
+                    server.login(user, password)
+
                 logging.info("SMTP_CONNECTED host=%s mode=%s", host, label)
                 return server, try_port, label
             except smtplib.SMTPAuthenticationError as exc:
@@ -235,8 +275,8 @@ class SmsAlerterWorker:
                         pass
                 err_txt = exc.smtp_error.decode("utf-8", errors="replace") if isinstance(exc.smtp_error, bytes) else str(exc.smtp_error or exc)
                 raise ValueError(
-                    f"SMTP login rejected for {user} on {host}:{try_port} ({err_txt[:140]}). "
-                    "For Gmail, turn on 2-Step Verification and use a 16-character Google App Password."
+                    f"SMTP login rejected for {user} on {host}:{try_port} ({err_txt[:160]}). "
+                    "Re-enter your 16-character Google App Password (myaccount.google.com/apppasswords — not your regular Gmail password)."
                 ) from exc
             except Exception as exc:
                 if server is not None:

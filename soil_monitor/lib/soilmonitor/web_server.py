@@ -51,6 +51,7 @@ class SoilWebServer:
         app.router.add_get("/api/sensors", self.handle_list_sensors)
         app.router.add_post("/api/sensors", self.handle_upsert_sensor)
         app.router.add_put("/api/sensors/{device_id}", self.handle_upsert_sensor)
+        app.router.add_post("/api/sensors/{device_id}/sms-cooldown/reset", self.handle_reset_sensor_sms_cooldown)
         app.router.add_delete("/api/sensors/{device_id}", self.handle_delete_sensor)
         app.router.add_get("/api/parms", self.handle_get_parms)
         app.router.add_post("/api/parms", self.handle_save_parms)
@@ -103,6 +104,26 @@ class SoilWebServer:
         except Exception as exc:
             logging.error("UPSERT_SENSOR_ERROR detail=%s", exc)
             return web.json_response({"status": "error", "message": "Failed to save sensor."}, status=500)
+
+    async def handle_reset_sensor_sms_cooldown(self, request: web.Request) -> web.Response:
+        device_id = request.match_info.get("device_id", "").strip()
+        sensor = await asyncio.to_thread(self.coordinator.storage.get_sensor, device_id)
+        if sensor is None:
+            return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
+        await asyncio.to_thread(
+            self.coordinator.storage.update_sensor_sms_state,
+            device_id,
+            sms_armed=True,
+        )
+        logging.info("SMS_COOLDOWN_RESET device=%s", device_id)
+        return web.json_response(
+            {
+                "status": "ok",
+                "device_id": device_id,
+                "sms_armed": True,
+                "sms_cooldown_remaining_s": 0,
+            }
+        )
 
     async def handle_delete_sensor(self, request: web.Request) -> web.Response:
         device_id = request.match_info.get("device_id", "")

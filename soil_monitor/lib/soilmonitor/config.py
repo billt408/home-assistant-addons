@@ -14,7 +14,7 @@ import shutil
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-APP_VERSION = "0.1.28"
+APP_VERSION = "0.1.31"
 APP_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = Path(os.getenv("SOIL_DATA_DIR", str(APP_ROOT / "data"))).expanduser()
 PARMS_TEMPLATE_PATH = APP_ROOT / "lib" / "parms.ini"
@@ -61,6 +61,9 @@ SMS_PROVIDER = "twilio"
 SMS_RECIPIENTS: list[str] = []
 SMS_COOLDOWN_HOURS = 12.0
 SMS_HYSTERESIS_PCT = 5.0
+SMS_SEND_WINDOW = "09:00-19:00"
+SMS_SEND_WINDOW_TZ_NAME = "America/Los_Angeles"
+SMS_SEND_WINDOW_TZ = ZoneInfo(SMS_SEND_WINDOW_TZ_NAME)
 SMS_TWILIO_ACCOUNT_SID = ""
 SMS_TWILIO_AUTH_TOKEN = ""
 SMS_TWILIO_FROM_NUMBER = ""
@@ -112,6 +115,18 @@ def ensure_parms_file() -> Path:
                 if idx != -1:
                     sep = "\n\n" if not cur_text.endswith("\n\n") else ""
                     PARMS_PATH.write_text(cur_text.rstrip() + sep + tpl_text[idx:], encoding="utf-8")
+            elif "send_window" not in cur_text.lower():
+                lines = cur_text.splitlines(keepends=True)
+                out_lines: list[str] = []
+                inserted = False
+                for line in lines:
+                    out_lines.append(line)
+                    if not inserted and line.strip().lower().startswith("[sms_alerts]"):
+                        out_lines.append("send_window = 09:00-19:00            ; Allowed time window (HH:MM-HH:MM) for sending dry alerts (default 9am-7pm)\n")
+                        out_lines.append("send_window_timezone = America/Los_Angeles ; Timezone for send_window (PST / America/Los_Angeles)\n")
+                        inserted = True
+                if inserted:
+                    PARMS_PATH.write_text("".join(out_lines), encoding="utf-8")
         except OSError:
             pass
     return PARMS_PATH
@@ -258,8 +273,43 @@ def _parse_recipients(raw: str) -> list[str]:
     return items
 
 
+def _parse_hhmm_token(tok: str) -> int:
+    clean = str(tok or "").strip().lower().replace(" ", "")
+    ampm = None
+    if clean.endswith("am") or clean.endswith("pm"):
+        ampm = clean[-2:]
+        clean = clean[:-2]
+    if ":" in clean:
+        h_s, m_s = clean.split(":", 1)
+        h, m = int(h_s), int(m_s)
+    else:
+        h, m = int(clean), 0
+    if ampm == "am":
+        if h == 12:
+            h = 0
+    elif ampm == "pm":
+        if h < 12:
+            h += 12
+    if not (0 <= h <= 23 and 0 <= m <= 59):
+        raise ValueError(f"Invalid time value: {tok}")
+    return h * 60 + m
+
+
+def normalize_send_window(raw: str) -> tuple[str, int, int]:
+    """Parse '09:00-19:00' or '9am-7pm' into ('HH:MM-HH:MM', start_min, end_min)."""
+    txt = str(raw or "").strip() or "09:00-19:00"
+    if "-" not in txt:
+        raise ValueError("send_window must be formatted as HH:MM-HH:MM (e.g. 09:00-19:00)")
+    left, right = txt.split("-", 1)
+    start_m = _parse_hhmm_token(left)
+    end_m = _parse_hhmm_token(right)
+    norm = f"{start_m // 60:02d}:{start_m % 60:02d}-{end_m // 60:02d}:{end_m % 60:02d}"
+    return norm, start_m, end_m
+
+
 def _apply_sms_from_parser(parser: configparser.ConfigParser) -> None:
     global SMS_ENABLED, SMS_PROVIDER, SMS_RECIPIENTS, SMS_COOLDOWN_HOURS, SMS_HYSTERESIS_PCT
+    global SMS_SEND_WINDOW, SMS_SEND_WINDOW_TZ_NAME, SMS_SEND_WINDOW_TZ
     global SMS_TWILIO_ACCOUNT_SID, SMS_TWILIO_AUTH_TOKEN, SMS_TWILIO_FROM_NUMBER
     global SMS_SMTP_HOST, SMS_SMTP_PORT, SMS_SMTP_USERNAME, SMS_SMTP_PASSWORD
     global SMS_WEBHOOK_URL, SMS_WEBHOOK_TOKEN
@@ -275,6 +325,13 @@ def _apply_sms_from_parser(parser: configparser.ConfigParser) -> None:
     SMS_RECIPIENTS = _parse_recipients(_sget("recipients", ""))
     SMS_COOLDOWN_HOURS = _as_float(_sget("cooldown_hours", "12.0"), 12.0, 0.25, 168.0)
     SMS_HYSTERESIS_PCT = _as_float(_sget("hysteresis_pct", "5.0"), 5.0, 0.0, 30.0)
+    try:
+        SMS_SEND_WINDOW, _, _ = normalize_send_window(_sget("send_window", "09:00-19:00"))
+    except ValueError:
+        SMS_SEND_WINDOW = "09:00-19:00"
+    SMS_SEND_WINDOW_TZ_NAME, SMS_SEND_WINDOW_TZ = resolve_zoneinfo(
+        _sget("send_window_timezone", "America/Los_Angeles")
+    )
     SMS_TWILIO_ACCOUNT_SID = _sget("twilio_account_sid", "")
     SMS_TWILIO_AUTH_TOKEN = _sget("twilio_auth_token", "")
     SMS_TWILIO_FROM_NUMBER = _sget("twilio_from_number", "")

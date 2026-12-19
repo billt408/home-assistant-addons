@@ -40,6 +40,9 @@ export interface SensorRow {
   last_rssi_dbm: number | null;
   is_stale: boolean;
   age_seconds: number | null;
+  last_dry_sms_ts?: number | null;
+  sms_armed?: boolean;
+  sms_cooldown_remaining_s?: number;
   analytics?: SensorAnalytics;
 }
 
@@ -91,7 +94,12 @@ export interface DashboardState {
     provider: string;
     recipient_count: number;
     recipients: string[];
+    cooldown_hours?: number;
+    send_window?: string;
+    send_window_timezone?: string;
+    in_send_window?: boolean;
     alerts_sent_count: number;
+    last_alert_ts?: number | null;
     last_alert_summary?: string | null;
     last_error?: string | null;
   } | null;
@@ -111,6 +119,8 @@ export interface SmsAlertsConfig {
   recipients: string[];
   cooldown_hours: number;
   hysteresis_pct: number;
+  send_window: string;
+  send_window_timezone: string;
   twilio_account_sid: string;
   twilio_auth_token: string;
   twilio_from_number: string;
@@ -150,6 +160,23 @@ function formatClock(ts: number): string {
   });
 }
 
+function formatCooldownRemaining(seconds?: number): string {
+  if (!seconds || seconds <= 0) return 'Ready';
+  if (seconds < 60) return `${Math.ceil(seconds)}s left`;
+  const totalMins = Math.ceil(seconds / 60);
+  if (totalMins < 60) return `${totalMins}m left`;
+  const hrs = Math.floor(seconds / 3600);
+  const mins = Math.floor((seconds % 3600) / 60);
+  return mins > 0 ? `${hrs}h ${mins}m left` : `${hrs}h left`;
+}
+
+function splitSendWindow(win?: string): [string, string] {
+  const parts = String(win || '09:00-19:00').split('-');
+  const norm = (v: string | undefined, fb: string) =>
+    v && /^\d{2}:\d{2}$/.test(v.trim()) ? v.trim() : fb;
+  return [norm(parts[0], '09:00'), norm(parts[1], '19:00')];
+}
+
 function levelTextClass(level: string | null, stale: boolean): string {
   if (stale) return 'text-amber-700 font-semibold';
   if (level === 'fault' || level === 'dry') return 'text-rose-700 font-semibold';
@@ -186,6 +213,8 @@ export function App() {
     recipients: [],
     cooldown_hours: 12,
     hysteresis_pct: 5,
+    send_window: '09:00-19:00',
+    send_window_timezone: 'America/Los_Angeles',
     twilio_account_sid: '',
     twilio_auth_token: '',
     twilio_from_number: '',
@@ -199,6 +228,7 @@ export function App() {
   const [newPhoneInput, setNewPhoneInput] = useState('');
   const [sendTestOnAdd, setSendTestOnAdd] = useState(true);
   const [smsBusy, setSmsBusy] = useState(false);
+  const [resettingCooldownId, setResettingCooldownId] = useState<string | null>(null);
   const [smsTestOutput, setSmsTestOutput] = useState<string | null>(null);
 
   const notify = useCallback((kind: 'ok' | 'err', text: string) => {
@@ -309,6 +339,23 @@ export function App() {
     }
   };
 
+  const handleResetSensorCooldown = async (deviceId: string) => {
+    setResettingCooldownId(deviceId);
+    try {
+      const res = await fetch(`api/sensors/${encodeURIComponent(deviceId)}/sms-cooldown/reset`, {
+        method: 'POST',
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.message || 'Cooldown reset failed');
+      notify('ok', `SMS cooldown reset for ${deviceId}`);
+      fetchAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Could not reset cooldown');
+    } finally {
+      setResettingCooldownId(null);
+    }
+  };
+
   const handleOpenParms = async () => {
     try {
       const res = await fetch('api/parms');
@@ -391,6 +438,8 @@ export function App() {
         recipients: Array.isArray(json.recipients) ? json.recipients : [],
         cooldown_hours: Number(json.cooldown_hours ?? 12),
         hysteresis_pct: Number(json.hysteresis_pct ?? 5),
+        send_window: json.send_window || '09:00-19:00',
+        send_window_timezone: json.send_window_timezone || 'America/Los_Angeles',
         twilio_account_sid: json.twilio_account_sid || '',
         twilio_auth_token: json.twilio_auth_token || '',
         twilio_from_number: json.twilio_from_number || '',
@@ -656,9 +705,19 @@ export function App() {
             <span aria-hidden="true">·</span>
             <span>
               SMS:{' '}
-              <strong className={`font-mono ${state?.sms_alerts?.enabled ? 'text-emerald-700' : 'text-slate-500'}`}>
+              <strong
+                className={`font-mono ${
+                  !state?.sms_alerts?.enabled
+                    ? 'text-slate-500'
+                    : state?.sms_alerts?.in_send_window === false
+                    ? 'text-amber-700'
+                    : 'text-emerald-700'
+                }`}
+              >
                 {state?.sms_alerts?.enabled
-                  ? `Active (${state.sms_alerts.recipient_count} num)`
+                  ? `Active (${state.sms_alerts.recipient_count} num${
+                      state.sms_alerts.in_send_window === false ? ' · Quiet' : ''
+                    })`
                   : `Off (${state?.sms_alerts?.recipient_count ?? 0} num)`}
               </strong>
             </span>
@@ -1043,56 +1102,93 @@ export function App() {
                     <th className="py-2.5 px-4 font-semibold text-right">Drying Rate</th>
                     <th className="py-2.5 px-4 font-semibold text-right">Wi-Fi RSSI</th>
                     <th className="py-2.5 px-4 font-semibold text-right">Last Seen</th>
+                    <th className="py-2.5 px-4 font-semibold">Last SMS / Cooldown</th>
                     <th className="py-2.5 px-4 font-semibold text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {filteredSensors.map((s) => (
-                    <tr key={s.device_id} className={`hover:bg-slate-50/75 ${!s.active ? 'opacity-55' : ''}`}>
-                      <td className="py-2.5 px-4">
-                        <div className="font-medium text-slate-900">{s.friendly_name}</div>
-                        <div className="text-[11px] text-slate-500 font-mono">
-                          {s.device_id} · {s.zone} · {s.chip}
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
-                        {s.last_moisture_pct !== null ? `${s.last_moisture_pct.toFixed(1)}%` : '--'}
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
-                        {s.last_voltage !== null ? `${s.last_voltage.toFixed(3)} V` : '--'}
-                      </td>
-                      <td className={`py-2.5 px-4 uppercase tracking-wide text-[11px] ${levelTextClass(s.last_level, s.is_stale)}`}>
-                        {s.is_stale ? 'STALE' : s.last_level || 'WAIT'}
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
-                        {s.analytics?.drying_rate_pct_per_hr !== null && s.analytics?.drying_rate_pct_per_hr !== undefined
-                          ? `${s.analytics.drying_rate_pct_per_hr > 0 ? '+' : ''}${s.analytics.drying_rate_pct_per_hr.toFixed(2)}%/h`
-                          : '--'}
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
-                        {s.last_rssi_dbm !== null ? `${s.last_rssi_dbm} dBm` : '--'}
-                      </td>
-                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
-                        {formatRelativeAge(s.age_seconds)}
-                      </td>
-                      <td className="py-2.5 px-4 text-right space-x-2 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => openAddSensor(s)}
-                          className="text-cyan-700 hover:text-cyan-900 font-medium cursor-pointer"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteSensor(s.device_id)}
-                          className="text-rose-600 hover:text-rose-800 font-medium cursor-pointer inline-flex items-center gap-1"
-                        >
-                          <Trash2 className="w-3 h-3" />
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
+                  {filteredSensors.map((s) => {
+                    const cooldownLeft = s.sms_cooldown_remaining_s ?? 0;
+                    const needsReset = cooldownLeft > 0 || s.sms_armed === false;
+                    return (
+                      <tr key={s.device_id} className={`hover:bg-slate-50/75 ${!s.active ? 'opacity-55' : ''}`}>
+                        <td className="py-2.5 px-4">
+                          <div className="font-medium text-slate-900">{s.friendly_name}</div>
+                          <div className="text-[11px] text-slate-500 font-mono">
+                            {s.device_id} · {s.zone} · {s.chip}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
+                          {s.last_moisture_pct !== null ? `${s.last_moisture_pct.toFixed(1)}%` : '--'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
+                          {s.last_voltage !== null ? `${s.last_voltage.toFixed(3)} V` : '--'}
+                        </td>
+                        <td className={`py-2.5 px-4 uppercase tracking-wide text-[11px] ${levelTextClass(s.last_level, s.is_stale)}`}>
+                          {s.is_stale ? 'STALE' : s.last_level || 'WAIT'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
+                          {s.analytics?.drying_rate_pct_per_hr !== null && s.analytics?.drying_rate_pct_per_hr !== undefined
+                            ? `${s.analytics.drying_rate_pct_per_hr > 0 ? '+' : ''}${s.analytics.drying_rate_pct_per_hr.toFixed(2)}%/h`
+                            : '--'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
+                          {s.last_rssi_dbm !== null ? `${s.last_rssi_dbm} dBm` : '--'}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
+                          {formatRelativeAge(s.age_seconds)}
+                        </td>
+                        <td className="py-2.5 px-4 whitespace-nowrap">
+                          <div className="font-mono tabular-nums text-slate-700 text-[11px]">
+                            {s.last_dry_sms_ts ? formatClock(s.last_dry_sms_ts) : 'Never'}
+                          </div>
+                          <div className="flex items-center gap-2 mt-0.5 text-[11px]">
+                            <span
+                              className={`font-mono tabular-nums ${
+                                cooldownLeft > 0
+                                  ? 'text-amber-700 font-semibold'
+                                  : s.sms_armed === false
+                                  ? 'text-slate-600'
+                                  : 'text-emerald-700'
+                              }`}
+                            >
+                              {cooldownLeft > 0
+                                ? formatCooldownRemaining(cooldownLeft)
+                                : s.sms_armed === false
+                                ? 'Needs recovery'
+                                : 'Ready'}
+                            </span>
+                            {needsReset && (
+                              <button
+                                type="button"
+                                disabled={resettingCooldownId === s.device_id}
+                                onClick={() => handleResetSensorCooldown(s.device_id)}
+                                className="px-1.5 py-0.5 text-[10px] font-medium text-amber-800 bg-amber-50 border border-amber-300 rounded hover:bg-amber-100 disabled:opacity-50 cursor-pointer"
+                              >
+                                {resettingCooldownId === s.device_id ? '...' : 'Reset'}
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-4 text-right space-x-2 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => openAddSensor(s)}
+                            className="text-cyan-700 hover:text-cyan-900 font-medium cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSensor(s.device_id)}
+                            className="text-rose-600 hover:text-rose-800 font-medium cursor-pointer inline-flex items-center gap-1"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1553,17 +1649,22 @@ export function App() {
                     />
                   </div>
                   <div>
-                    <label className="block font-medium text-slate-700 mb-1">App Password</label>
+                    <label className="block font-medium text-slate-700 mb-1">
+                      App Password{' '}
+                      {smsDraft.smtp_password === '<REDACTED>' && (
+                        <span className="font-normal text-slate-500">(saved — overwrite to replace)</span>
+                      )}
+                    </label>
                     <input
                       type="password"
                       value={smsDraft.smtp_password}
                       onChange={(e) => setSmsDraft((p) => ({ ...p, smtp_password: e.target.value }))}
-                      placeholder="<REDACTED>"
+                      placeholder="16-char Google App Password"
                       className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono bg-white"
                     />
                   </div>
                   <div className="sm:col-span-2 text-[11px] text-slate-500">
-                    Tries port 587 (STARTTLS) with automatic port 465 (SSL) &amp; IPv4 fallback · Gmail requires a 16-char Google App Password.
+                    Tries port 587 (STARTTLS) with automatic port 465 (SSL) &amp; IPv4 fallback · Gmail requires 2-Step Verification + a 16-char App Password (myaccount.google.com/apppasswords).
                   </div>
                 </div>
               )}
@@ -1613,6 +1714,125 @@ export function App() {
                     className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono"
                   />
                 </div>
+              </div>
+
+              {/* Allowed Send Window */}
+              <div className="p-3 rounded border border-slate-200 bg-slate-50/70 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-800">Allowed Send Window (Quiet Hours)</span>
+                  {state?.sms_alerts && state.sms_alerts.in_send_window !== undefined && (
+                    <span
+                      className={`font-mono text-[11px] font-semibold ${
+                        state.sms_alerts.in_send_window ? 'text-emerald-700' : 'text-amber-700'
+                      }`}
+                    >
+                      {state.sms_alerts.in_send_window ? 'Allowed Now' : 'Quiet Hours (paused until window opens)'}
+                    </span>
+                  )}
+                </div>
+                {(() => {
+                  const [winStart, winEnd] = splitSendWindow(smsDraft.send_window);
+                  return (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="block font-medium text-slate-700 mb-1">Start Time</label>
+                        <input
+                          type="time"
+                          value={winStart}
+                          onChange={(e) =>
+                            setSmsDraft((p) => ({
+                              ...p,
+                              send_window: `${e.target.value || '09:00'}-${winEnd}`,
+                            }))
+                          }
+                          className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-medium text-slate-700 mb-1">End Time</label>
+                        <input
+                          type="time"
+                          value={winEnd}
+                          onChange={(e) =>
+                            setSmsDraft((p) => ({
+                              ...p,
+                              send_window: `${winStart}-${e.target.value || '19:00'}`,
+                            }))
+                          }
+                          className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block font-medium text-slate-700 mb-1">Timezone</label>
+                        <select
+                          value={smsDraft.send_window_timezone}
+                          onChange={(e) => setSmsDraft((p) => ({ ...p, send_window_timezone: e.target.value }))}
+                          className="w-full rounded border border-slate-300 px-2.5 py-1.5 bg-white"
+                        >
+                          <option value="America/Los_Angeles">Pacific (PST/PDT)</option>
+                          <option value="America/Denver">Mountain (MST/MDT)</option>
+                          <option value="America/Chicago">Central (CST/CDT)</option>
+                          <option value="America/New_York">Eastern (EST/EDT)</option>
+                          <option value="UTC">UTC</option>
+                        </select>
+                      </div>
+                    </div>
+                  );
+                })()}
+                <div className="text-[11px] text-slate-500">
+                  Automatic dry-soil texts/emails only send inside this window (default 9:00 AM – 7:00 PM PST). Alerts triggered during quiet hours hold without burning cooldown and send once the window opens. Manual Test buttons always send anytime.
+                </div>
+              </div>
+            </div>
+
+            {/* Per-Sensor Last SMS & Cooldown Controls */}
+            <div className="space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-slate-800">Sensor Alert Cooldowns</span>
+                <span className="text-[11px] font-mono text-slate-500">
+                  Last SMS Sent:{' '}
+                  <strong className="text-slate-700">
+                    {state?.sms_alerts?.last_alert_ts ? formatClock(state.sms_alerts.last_alert_ts) : 'Never'}
+                  </strong>
+                </span>
+              </div>
+              <div className="divide-y divide-slate-100 border border-slate-200 rounded-md max-h-40 overflow-y-auto">
+                {(state?.sensors || []).length === 0 ? (
+                  <div className="p-2.5 text-slate-500">No sensors registered yet.</div>
+                ) : (
+                  (state?.sensors || []).map((s) => {
+                    const cooldownLeft = s.sms_cooldown_remaining_s ?? 0;
+                    const needsReset = cooldownLeft > 0 || s.sms_armed === false;
+                    return (
+                      <div key={s.device_id} className="px-3 py-2 flex items-center justify-between gap-2 bg-white">
+                        <div>
+                          <div className="font-medium text-slate-900">
+                            {s.friendly_name}{' '}
+                            <span className="font-mono text-[11px] text-slate-500">({s.device_id})</span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 font-mono">
+                            Last SMS: {s.last_dry_sms_ts ? formatClock(s.last_dry_sms_ts) : 'Never'} ·{' '}
+                            <span className={cooldownLeft > 0 ? 'text-amber-700 font-semibold' : 'text-emerald-700'}>
+                              {cooldownLeft > 0
+                                ? formatCooldownRemaining(cooldownLeft)
+                                : s.sms_armed === false
+                                ? 'Needs hysteresis recovery'
+                                : 'Ready'}
+                            </span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={!needsReset || resettingCooldownId === s.device_id}
+                          onClick={() => handleResetSensorCooldown(s.device_id)}
+                          className="px-2.5 py-1 text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-300 rounded hover:bg-amber-100 disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                        >
+                          {resettingCooldownId === s.device_id ? 'Resetting...' : 'Reset Cooldown'}
+                        </button>
+                      </div>
+                    );
+                  })
+                )}
               </div>
             </div>
 

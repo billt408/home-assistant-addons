@@ -185,6 +185,7 @@ class SoilCoordinator:
             asyncio.to_thread(self.storage.db_stats),
         )
         now_ts = int(time.time())
+        cooldown_s = max(900, int(round(float(_cfg.SMS_COOLDOWN_HOURS) * 3600.0)))
         enriched_sensors: list[dict[str, Any]] = []
         for s in sensors:
             dev_id = s["device_id"]
@@ -192,10 +193,19 @@ class SoilCoordinator:
             sleep_s = max(60, int(s.get("sleep_minutes") or 30) * 60)
             max_age_s = sleep_s * float(_cfg.STALE_MULTIPLIER) + float(_cfg.STALE_GRACE_SECONDS)
             is_stale = bool(s.get("active")) and (last_ts is None or (now_ts - int(last_ts)) > max_age_s)
+            last_sms_ts = int(s.get("last_dry_sms_ts") or 0)
+            sms_armed = bool(s.get("sms_armed") if s.get("sms_armed") is not None else 1)
+            if sms_armed or last_sms_ts <= 0:
+                cooldown_left_s = 0
+            else:
+                cooldown_left_s = max(0, (last_sms_ts + cooldown_s) - now_ts)
             row = dict(s)
             row["active"] = bool(s.get("active"))
             row["is_stale"] = is_stale
             row["age_seconds"] = (now_ts - int(last_ts)) if last_ts else None
+            row["last_dry_sms_ts"] = last_sms_ts if last_sms_ts > 0 else None
+            row["sms_armed"] = sms_armed
+            row["sms_cooldown_remaining_s"] = cooldown_left_s
             row["analytics"] = self.analytics_by_sensor.get(dev_id, {})
             enriched_sensors.append(row)
 
