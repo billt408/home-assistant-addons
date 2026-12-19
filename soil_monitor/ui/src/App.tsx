@@ -3,6 +3,7 @@ import {
   Activity,
   BookOpen,
   FileCode2,
+  MessageSquare,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -85,6 +86,15 @@ export interface DashboardState {
     restart_required?: boolean;
     restarting?: boolean;
   };
+  sms_alerts?: {
+    enabled: boolean;
+    provider: string;
+    recipient_count: number;
+    recipients: string[];
+    alerts_sent_count: number;
+    last_alert_summary?: string | null;
+    last_error?: string | null;
+  } | null;
   db_stats: {
     sensors_count: number;
     readings_count: number;
@@ -93,6 +103,23 @@ export interface DashboardState {
   };
   sensors: SensorRow[];
   unregistered: UnregisteredNode[];
+}
+
+export interface SmsAlertsConfig {
+  enabled: boolean;
+  provider: 'twilio' | 'email_sms' | 'webhook';
+  recipients: string[];
+  cooldown_hours: number;
+  hysteresis_pct: number;
+  twilio_account_sid: string;
+  twilio_auth_token: string;
+  twilio_from_number: string;
+  smtp_host: string;
+  smtp_port: number;
+  smtp_username: string;
+  smtp_password: string;
+  webhook_url: string;
+  webhook_token: string;
 }
 
 const CHART_PALETTE = [
@@ -152,6 +179,26 @@ export function App() {
   const [parmsError, setParmsError] = useState<string | null>(null);
   const [docsModalOpen, setDocsModalOpen] = useState(false);
   const [docsContent, setDocsContent] = useState('');
+  const [smsModalOpen, setSmsModalOpen] = useState(false);
+  const [smsDraft, setSmsDraft] = useState<SmsAlertsConfig>({
+    enabled: false,
+    provider: 'twilio',
+    recipients: [],
+    cooldown_hours: 12,
+    hysteresis_pct: 5,
+    twilio_account_sid: '',
+    twilio_auth_token: '',
+    twilio_from_number: '',
+    smtp_host: 'smtp.gmail.com',
+    smtp_port: 587,
+    smtp_username: '',
+    smtp_password: '',
+    webhook_url: '',
+    webhook_token: '',
+  });
+  const [newPhoneInput, setNewPhoneInput] = useState('');
+  const [smsBusy, setSmsBusy] = useState(false);
+  const [smsTestOutput, setSmsTestOutput] = useState<string | null>(null);
 
   const notify = useCallback((kind: 'ok' | 'err', text: string) => {
     setToast({ kind, text });
@@ -331,6 +378,88 @@ export function App() {
     }
   };
 
+  const handleOpenSmsAlerts = async () => {
+    setSmsTestOutput(null);
+    try {
+      const res = await fetch('api/sms-alerts');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      setSmsDraft({
+        enabled: !!json.enabled,
+        provider: json.provider || 'twilio',
+        recipients: Array.isArray(json.recipients) ? json.recipients : [],
+        cooldown_hours: Number(json.cooldown_hours ?? 12),
+        hysteresis_pct: Number(json.hysteresis_pct ?? 5),
+        twilio_account_sid: json.twilio_account_sid || '',
+        twilio_auth_token: json.twilio_auth_token || '',
+        twilio_from_number: json.twilio_from_number || '',
+        smtp_host: json.smtp_host || 'smtp.gmail.com',
+        smtp_port: Number(json.smtp_port ?? 587),
+        smtp_username: json.smtp_username || '',
+        smtp_password: json.smtp_password || '',
+        webhook_url: json.webhook_url || '',
+        webhook_token: json.webhook_token || '',
+      });
+      setSmsModalOpen(true);
+    } catch {
+      notify('err', 'Could not load SMS alert settings');
+    }
+  };
+
+  const handleAddPhoneNumber = () => {
+    const clean = newPhoneInput.trim();
+    if (!clean) return;
+    setSmsDraft((prev) => ({
+      ...prev,
+      recipients: prev.recipients.includes(clean) ? prev.recipients : [...prev.recipients, clean],
+    }));
+    setNewPhoneInput('');
+  };
+
+  const handleSaveSmsAlerts = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setSmsBusy(true);
+    setSmsTestOutput(null);
+    try {
+      const res = await fetch('api/sms-alerts', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(smsDraft),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.message || 'Save failed');
+      notify('ok', `Saved SMS alerts (${smsDraft.recipients.length} recipient${smsDraft.recipients.length === 1 ? '' : 's'})`);
+      fetchAll();
+      return true;
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Could not save SMS settings');
+      return false;
+    } finally {
+      setSmsBusy(false);
+    }
+  };
+
+  const handleSendTestSms = async () => {
+    const saved = await handleSaveSmsAlerts();
+    if (!saved) return;
+    setSmsBusy(true);
+    setSmsTestOutput(null);
+    try {
+      const res = await fetch('api/sms-alerts/test', { method: 'POST' });
+      const json = await res.json();
+      if (!res.ok) {
+        setSmsTestOutput(`ERROR: ${json.message || (json.errors || []).join('; ') || 'Send failed'}`);
+        return;
+      }
+      setSmsTestOutput(`Sent test alert to ${(json.sent || []).join(', ')}`);
+      fetchAll();
+    } catch (err) {
+      setSmsTestOutput(`ERROR: ${err instanceof Error ? err.message : 'Send failed'}`);
+    } finally {
+      setSmsBusy(false);
+    }
+  };
+
   // Build aligned SVG chart geometry
   const chartModel = useMemo(() => {
     const visibleSensors = (state?.sensors || []).filter((s) => !hiddenNodes[s.device_id]);
@@ -405,6 +534,13 @@ export function App() {
           <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
             <button
               type="button"
+              onClick={handleOpenSmsAlerts}
+              className="py-1 border-b-2 border-transparent hover:text-slate-900 hover:border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              SMS Alerts
+            </button>
+            <button
+              type="button"
               onClick={handleOpenParms}
               className="py-1 border-b-2 border-transparent hover:text-slate-900 hover:border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
@@ -467,6 +603,15 @@ export function App() {
                 {state?.parms_status?.restart_required ? 'Restart Required' : 'In Sync'}
               </strong>
             </span>
+            <span aria-hidden="true">·</span>
+            <span>
+              SMS:{' '}
+              <strong className={`font-mono ${state?.sms_alerts?.enabled ? 'text-emerald-700' : 'text-slate-500'}`}>
+                {state?.sms_alerts?.enabled
+                  ? `Active (${state.sms_alerts.recipient_count} num)`
+                  : `Off (${state?.sms_alerts?.recipient_count ?? 0} num)`}
+              </strong>
+            </span>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -480,6 +625,14 @@ export function App() {
                 Apply Restart
               </button>
             )}
+            <button
+              type="button"
+              onClick={handleOpenSmsAlerts}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              Text Alerts
+            </button>
             <button
               type="button"
               onClick={handleSimulateTick}
@@ -1121,6 +1274,299 @@ export function App() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Friendly Dry-Soil SMS Alerts Modal */}
+      {smsModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveSmsAlerts}
+            className="bg-white border border-slate-200 rounded-lg max-w-2xl w-full p-5 space-y-4 shadow-xl max-h-[92vh] overflow-y-auto"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                  <MessageSquare className="w-4 h-4 text-cyan-700" />
+                  Dry-Soil Text Message Alerts ([sms_alerts])
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Saves recipients cleanly into /data/parms.ini [sms_alerts] and takes effect immediately.
+                </p>
+              </div>
+              <button type="button" onClick={() => setSmsModalOpen(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <label className="flex items-center justify-between p-3 rounded-md border border-slate-200 bg-slate-50 text-xs cursor-pointer">
+              <div>
+                <div className="font-semibold text-slate-900">Enable Dry-Territory SMS Alerts</div>
+                <div className="text-slate-500">Sends a text whenever an active sensor drops to or below its Dry Alert %.</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={smsDraft.enabled}
+                onChange={(e) => setSmsDraft((p) => ({ ...p, enabled: e.target.checked }))}
+                className="w-4 h-4"
+              />
+            </label>
+
+            {/* Phone Numbers Builder */}
+            <div className="space-y-2 text-xs">
+              <label className="block font-semibold text-slate-800">
+                Recipient Phone Numbers ({smsDraft.recipients.length})
+              </label>
+              <div className="flex gap-2">
+                <input
+                  value={newPhoneInput}
+                  onChange={(e) => setNewPhoneInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddPhoneNumber();
+                    }
+                  }}
+                  placeholder={smsDraft.provider === 'email_sms' ? '4085551234@vtext.com or +14085551234' : '+14085551234'}
+                  className="flex-1 rounded border border-slate-300 px-3 py-1.5 font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddPhoneNumber}
+                  className="px-3.5 py-1.5 font-medium text-white bg-cyan-700 rounded hover:bg-cyan-800 cursor-pointer whitespace-nowrap"
+                >
+                  Add Number
+                </button>
+              </div>
+              {smsDraft.recipients.length === 0 ? (
+                <div className="p-2.5 rounded border border-dashed border-slate-200 text-slate-500">
+                  No phone numbers added yet. Enter a number above and click Add Number.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 border border-slate-200 rounded-md">
+                  {smsDraft.recipients.map((num) => (
+                    <div key={num} className="px-3 py-2 flex items-center justify-between gap-2 bg-white">
+                      <span className="font-mono text-slate-900">{num}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSmsDraft((p) => ({
+                            ...p,
+                            recipients: p.recipients.filter((x) => x !== num),
+                          }))
+                        }
+                        className="text-rose-600 hover:text-rose-800 inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Remove
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Provider Tabs */}
+            <div className="space-y-3 text-xs">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <span className="font-semibold text-slate-800">SMS Delivery Provider</span>
+                <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+                  {(
+                    [
+                      { id: 'twilio', label: 'Twilio SMS API' },
+                      { id: 'email_sms', label: 'Email-to-SMS (SMTP)' },
+                      { id: 'webhook', label: 'Webhook' },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setSmsDraft((p) => ({ ...p, provider: opt.id }))}
+                      className={`px-2.5 py-1 rounded cursor-pointer transition-colors ${
+                        smsDraft.provider === opt.id ? 'bg-white font-medium text-slate-900 shadow-xs' : 'text-slate-600'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {smsDraft.provider === 'twilio' && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3 rounded border border-slate-200 bg-slate-50/70">
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Account SID</label>
+                    <input
+                      value={smsDraft.twilio_account_sid}
+                      onChange={(e) => setSmsDraft((p) => ({ ...p, twilio_account_sid: e.target.value }))}
+                      placeholder="ACxxxxxxxx..."
+                      className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Auth Token</label>
+                    <input
+                      type="password"
+                      value={smsDraft.twilio_auth_token}
+                      onChange={(e) => setSmsDraft((p) => ({ ...p, twilio_auth_token: e.target.value }))}
+                      placeholder="<REDACTED>"
+                      className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">From Number</label>
+                    <input
+                      value={smsDraft.twilio_from_number}
+                      onChange={(e) => setSmsDraft((p) => ({ ...p, twilio_from_number: e.target.value }))}
+                      placeholder="+14085550000"
+                      className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono bg-white"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {smsDraft.provider === 'email_sms' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded border border-slate-200 bg-slate-50/70">
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">SMTP Host</label>
+                    <input
+                      value={smsDraft.smtp_host}
+                      onChange={(e) => setSmsDraft((p) => ({ ...p, smtp_host: e.target.value }))}
+                      placeholder="smtp.gmail.com"
+                      className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">SMTP Port</label>
+                    <input
+                      type="number"
+                      value={smsDraft.smtp_port}
+                      onChange={(e) => setSmsDraft((p) => ({ ...p, smtp_port: parseInt(e.target.value, 10) || 587 }))}
+                      className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">SMTP Username / Email</label>
+                    <input
+                      value={smsDraft.smtp_username}
+                      onChange={(e) => setSmsDraft((p) => ({ ...p, smtp_username: e.target.value }))}
+                      placeholder="you@gmail.com"
+                      className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">App Password</label>
+                    <input
+                      type="password"
+                      value={smsDraft.smtp_password}
+                      onChange={(e) => setSmsDraft((p) => ({ ...p, smtp_password: e.target.value }))}
+                      placeholder="<REDACTED>"
+                      className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono bg-white"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {smsDraft.provider === 'webhook' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded border border-slate-200 bg-slate-50/70">
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Webhook HTTPS URL</label>
+                    <input
+                      value={smsDraft.webhook_url}
+                      onChange={(e) => setSmsDraft((p) => ({ ...p, webhook_url: e.target.value }))}
+                      placeholder="https://textbelt.com/text or HA webhook"
+                      className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Optional Bearer Token</label>
+                    <input
+                      type="password"
+                      value={smsDraft.webhook_token}
+                      onChange={(e) => setSmsDraft((p) => ({ ...p, webhook_token: e.target.value }))}
+                      placeholder="<REDACTED>"
+                      className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono bg-white"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Repeat Cooldown (hours)</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={smsDraft.cooldown_hours}
+                    onChange={(e) => setSmsDraft((p) => ({ ...p, cooldown_hours: parseFloat(e.target.value) || 12 }))}
+                    className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Recovery Hysteresis (%)</label>
+                  <input
+                    type="number"
+                    step="1"
+                    value={smsDraft.hysteresis_pct}
+                    onChange={(e) => setSmsDraft((p) => ({ ...p, hysteresis_pct: parseFloat(e.target.value) || 5 }))}
+                    className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Live SMS Payload Preview */}
+            <div className="space-y-1.5 text-xs">
+              <div className="font-semibold text-slate-800">Text Message Payload Preview</div>
+              <pre className="p-3 rounded bg-slate-950 text-slate-100 font-mono text-[11px] leading-relaxed overflow-x-auto">
+{`[${state?.site_name || 'Yard Soil Monitor'}] DRY SOIL ALERT
+Location: Raised Beds - Front Tomato Bed (moisture1)
+Date/Time: 2026-12-19 09:55:10 PST
+Moisture: 24.3% (Threshold <= 28.0%)
+Voltage: 2.110 V (Dry=2.45V / Wet=1.05V)
+State: DRY | Chip: XIAO ESP32-S3 | RSSI: -58 dBm`}
+              </pre>
+            </div>
+
+            {smsTestOutput && (
+              <div
+                className={`p-2.5 rounded border text-xs font-mono ${
+                  smsTestOutput.startsWith('ERROR:')
+                    ? 'bg-rose-50 border-rose-200 text-rose-900'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                }`}
+              >
+                {smsTestOutput}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
+              <button
+                type="button"
+                disabled={smsBusy || smsDraft.recipients.length === 0}
+                onClick={handleSendTestSms}
+                className="px-3.5 py-1.5 text-xs font-medium text-cyan-800 bg-cyan-50 border border-cyan-300 rounded-md hover:bg-cyan-100 disabled:opacity-50 cursor-pointer"
+              >
+                Save &amp; Send Test Text
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSmsModalOpen(false)}
+                  className="px-3.5 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
+                >
+                  Close
+                </button>
+                <button
+                  type="submit"
+                  disabled={smsBusy}
+                  className="px-4 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                >
+                  Save SMS Settings
+                </button>
+              </div>
+            </div>
+          </form>
         </div>
       )}
     </div>

@@ -17,8 +17,11 @@ from lib.soilmonitor import config as _cfg
 from lib.soilmonitor.parms_watcher import (
     ParmsValidationError,
     read_redacted_parms_ini,
+    read_sms_alerts_config,
     save_parms_ini_with_secret_preservation,
+    save_sms_alerts_config,
 )
+from lib.soilmonitor.sms_alerter import format_dry_alert_message
 
 
 class SoilWebServer:
@@ -51,6 +54,9 @@ class SoilWebServer:
         app.router.add_delete("/api/sensors/{device_id}", self.handle_delete_sensor)
         app.router.add_get("/api/parms", self.handle_get_parms)
         app.router.add_post("/api/parms", self.handle_save_parms)
+        app.router.add_get("/api/sms-alerts", self.handle_get_sms_alerts)
+        app.router.add_put("/api/sms-alerts", self.handle_save_sms_alerts)
+        app.router.add_post("/api/sms-alerts/test", self.handle_test_sms_alert)
         app.router.add_get("/api/docs", self.handle_docs)
         app.router.add_post("/api/restart", self.handle_restart)
         app.router.add_post("/api/simulate", self.handle_simulate)
@@ -124,6 +130,67 @@ class SoilWebServer:
         except Exception as exc:
             logging.error("SAVE_PARMS_ERROR detail=%s", exc)
             return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    async def handle_get_sms_alerts(self, _request: web.Request) -> web.Response:
+        data = await asyncio.to_thread(read_sms_alerts_config)
+        if self.coordinator.sms_worker is not None:
+            data["status"] = self.coordinator.sms_worker.status_snapshot()
+        return web.json_response(data)
+
+    async def handle_save_sms_alerts(self, request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Expected JSON object.")
+        except Exception as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        try:
+            saved = await asyncio.to_thread(save_sms_alerts_config, payload)
+            if self.coordinator.sms_worker is not None:
+                self.coordinator.set_connected(
+                    "SMS_ALERTER",
+                    True,
+                    "" if _cfg.SMS_ENABLED else "Standby (SMS alerts disabled)",
+                )
+            return web.json_response({"status": "ok", "config": saved})
+        except (ParmsValidationError, ValueError) as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        except Exception as exc:
+            logging.error("SAVE_SMS_ALERTS_ERROR detail=%s", exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    async def handle_test_sms_alert(self, _request: web.Request) -> web.Response:
+        sensors = await asyncio.to_thread(self.coordinator.storage.list_sensors, True)
+        first = sensors[0] if sensors else {}
+        sample = {
+            "device_id": first.get("device_id") or "moisture1",
+            "friendly_name": first.get("friendly_name") or "Front Tomato Bed",
+            "zone": first.get("zone") or "Raised Beds",
+            "chip": first.get("chip") or "XIAO ESP32-S3",
+            "dry_v": first.get("dry_v") or 2.45,
+            "wet_v": first.get("wet_v") or 1.05,
+            "dry_alert_pct": first.get("dry_alert_pct") or 28.0,
+            "moisture_pct": round(max(5.0, float(first.get("dry_alert_pct") or 28.0) - 4.5), 1),
+            "voltage": 2.11,
+            "level": "dry",
+            "rssi_dbm": first.get("last_rssi_dbm") if first.get("last_rssi_dbm") is not None else -58,
+            "ts": int(time.time()),
+        }
+        if self.coordinator.sms_worker is None:
+            return web.json_response({"status": "error", "message": "SMS worker unavailable."}, status=500)
+        try:
+            res = await self.coordinator.sms_worker.dispatch_message(sample, is_test=True)
+            status_code = 200 if res.get("status") in ("ok", "partial") else 400
+            return web.json_response(res, status=status_code)
+        except Exception as exc:
+            return web.json_response(
+                {
+                    "status": "error",
+                    "message": str(exc),
+                    "preview_message": format_dry_alert_message(sample, is_test=True),
+                },
+                status=400,
+            )
 
     async def handle_docs(self, _request: web.Request) -> web.Response:
         docs: list[dict[str, str]] = []

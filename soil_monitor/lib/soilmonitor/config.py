@@ -14,7 +14,7 @@ import shutil
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-APP_VERSION = "0.1.21"
+APP_VERSION = "0.1.22"
 APP_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = Path(os.getenv("SOIL_DATA_DIR", str(APP_ROOT / "data"))).expanduser()
 PARMS_TEMPLATE_PATH = APP_ROOT / "lib" / "parms.ini"
@@ -56,6 +56,21 @@ DASHBOARD_HOST = "0.0.0.0"
 DASHBOARD_PORT = 7124
 DASHBOARD_POLL_SECONDS = 5
 
+SMS_ENABLED = False
+SMS_PROVIDER = "twilio"
+SMS_RECIPIENTS: list[str] = []
+SMS_COOLDOWN_HOURS = 12.0
+SMS_HYSTERESIS_PCT = 5.0
+SMS_TWILIO_ACCOUNT_SID = ""
+SMS_TWILIO_AUTH_TOKEN = ""
+SMS_TWILIO_FROM_NUMBER = ""
+SMS_SMTP_HOST = "smtp.gmail.com"
+SMS_SMTP_PORT = 587
+SMS_SMTP_USERNAME = ""
+SMS_SMTP_PASSWORD = ""
+SMS_WEBHOOK_URL = ""
+SMS_WEBHOOK_TOKEN = ""
+
 STARTUP_PARMS_SHA256 = ""
 
 _TZ_ALIASES = {
@@ -81,13 +96,24 @@ def resolve_zoneinfo(raw_tz: str) -> tuple[str, ZoneInfo]:
 
 
 def ensure_parms_file() -> Path:
-    """Ensure persistent PARMS_PATH exists (seeding from lib/parms.ini if absent)."""
+    """Ensure persistent PARMS_PATH exists (seeding or upgrading [sms_alerts] if absent)."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     PARMS_PATH.parent.mkdir(parents=True, exist_ok=True)
     if not PARMS_PATH.exists() and PARMS_TEMPLATE_PATH.exists():
         shutil.copy2(PARMS_TEMPLATE_PATH, PARMS_PATH)
     elif not PARMS_PATH.exists():
         PARMS_PATH.write_text("[general]\nsite_name = Yard Soil Monitor\n", encoding="utf-8")
+    elif PARMS_TEMPLATE_PATH.exists():
+        try:
+            cur_text = PARMS_PATH.read_text(encoding="utf-8-sig")
+            if "[sms_alerts]" not in cur_text.lower():
+                tpl_text = PARMS_TEMPLATE_PATH.read_text(encoding="utf-8-sig")
+                idx = tpl_text.find("[sms_alerts]")
+                if idx != -1:
+                    sep = "\n\n" if not cur_text.endswith("\n\n") else ""
+                    PARMS_PATH.write_text(cur_text.rstrip() + sep + tpl_text[idx:], encoding="utf-8")
+        except OSError:
+            pass
     return PARMS_PATH
 
 
@@ -215,5 +241,56 @@ def load_settings(ini_override: str | None = None) -> Path:
     )
     DASHBOARD_POLL_SECONDS = _as_int(_get("dashboard", "poll_seconds", "5"), 5, 2, 60)
 
+    _apply_sms_from_parser(parser)
+
     STARTUP_PARMS_SHA256 = compute_file_sha256(path)
     return path
+
+
+def _parse_recipients(raw: str) -> list[str]:
+    items = []
+    seen: set[str] = set()
+    for part in str(raw or "").replace(";", ",").replace("\n", ",").split(","):
+        val = part.strip()
+        if val and val not in seen:
+            seen.add(val)
+            items.append(val)
+    return items
+
+
+def _apply_sms_from_parser(parser: configparser.ConfigParser) -> None:
+    global SMS_ENABLED, SMS_PROVIDER, SMS_RECIPIENTS, SMS_COOLDOWN_HOURS, SMS_HYSTERESIS_PCT
+    global SMS_TWILIO_ACCOUNT_SID, SMS_TWILIO_AUTH_TOKEN, SMS_TWILIO_FROM_NUMBER
+    global SMS_SMTP_HOST, SMS_SMTP_PORT, SMS_SMTP_USERNAME, SMS_SMTP_PASSWORD
+    global SMS_WEBHOOK_URL, SMS_WEBHOOK_TOKEN
+
+    def _sget(key: str, fallback: str = "") -> str:
+        if parser.has_option("sms_alerts", key):
+            return _strip_comment(parser.get("sms_alerts", key, fallback=fallback))
+        return fallback
+
+    SMS_ENABLED = _as_bool(_sget("enabled", "false"), False)
+    prov = _sget("provider", "twilio").strip().lower()
+    SMS_PROVIDER = prov if prov in ("twilio", "email_sms", "webhook") else "twilio"
+    SMS_RECIPIENTS = _parse_recipients(_sget("recipients", ""))
+    SMS_COOLDOWN_HOURS = _as_float(_sget("cooldown_hours", "12.0"), 12.0, 0.25, 168.0)
+    SMS_HYSTERESIS_PCT = _as_float(_sget("hysteresis_pct", "5.0"), 5.0, 0.0, 30.0)
+    SMS_TWILIO_ACCOUNT_SID = _sget("twilio_account_sid", "")
+    SMS_TWILIO_AUTH_TOKEN = _sget("twilio_auth_token", "")
+    SMS_TWILIO_FROM_NUMBER = _sget("twilio_from_number", "")
+    SMS_SMTP_HOST = _sget("smtp_host", "smtp.gmail.com") or "smtp.gmail.com"
+    SMS_SMTP_PORT = _as_int(_sget("smtp_port", "587"), 587, 1, 65535)
+    SMS_SMTP_USERNAME = _sget("smtp_username", "")
+    SMS_SMTP_PASSWORD = _sget("smtp_password", "")
+    SMS_WEBHOOK_URL = _sget("webhook_url", "")
+    SMS_WEBHOOK_TOKEN = _sget("webhook_token", "")
+
+
+def reload_sms_settings() -> None:
+    """Hot-reload [sms_alerts] from PARMS_PATH and sync STARTUP_PARMS_SHA256 cleanly."""
+    global STARTUP_PARMS_SHA256
+    path = ensure_parms_file()
+    parser = configparser.ConfigParser(inline_comment_prefixes=(";", "#"))
+    parser.read(path, encoding="utf-8-sig")
+    _apply_sms_from_parser(parser)
+    STARTUP_PARMS_SHA256 = compute_file_sha256(path)

@@ -40,7 +40,11 @@ class SoilCoordinator:
         self.messages_ingested = 0
         self.last_mqtt_ingest_ts: Optional[int] = None
         self.last_analytics_duration_ms: Optional[float] = None
+        self.sms_worker: Any = None
         self._ingest_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2048)
+
+    def attach_sms_worker(self, sms_worker: Any) -> None:
+        self.sms_worker = sms_worker
 
     def set_connected(self, worker_name: str, state: bool, error_msg: str = "") -> None:
         self.connected[worker_name] = bool(state)
@@ -85,6 +89,11 @@ class SoilCoordinator:
                 for res in outcomes:
                     self.messages_ingested += 1
                     self.last_mqtt_ingest_ts = max(self.last_mqtt_ingest_ts or 0, int(res.get("ts") or 0))
+                    if self.sms_worker is not None:
+                        try:
+                            await self.sms_worker.evaluate_reading(res)
+                        except Exception as sms_exc:
+                            logging.warning("SMS_EVALUATE_ERROR detail=%s", sms_exc)
             except asyncio.TimeoutError:
                 pass
             except asyncio.CancelledError:
@@ -211,6 +220,7 @@ class SoilCoordinator:
                 for k, v in self.connected.items()
             },
             "parms_status": self.parms_status,
+            "sms_alerts": self.sms_worker.status_snapshot() if self.sms_worker is not None else None,
             "db_stats": db_stats,
             "sensors": enriched_sensors,
             "unregistered": unregistered,

@@ -229,6 +229,137 @@ def save_parms_ini_with_secret_preservation(edited_text: str) -> dict:
     }
 
 
+def _upsert_ini_section(raw_text: str, section_name: str, kv_updates: dict[str, str]) -> str:
+    """Update keys inside [section_name] while preserving all comments and other sections."""
+    lines = raw_text.splitlines(keepends=True)
+    target_l = section_name.strip().lower()
+    in_target = False
+    found_section = False
+    updated_keys: set[str] = set()
+    out_lines: list[str] = []
+
+    def _append_missing(buf: list[str]) -> None:
+        for k, v in kv_updates.items():
+            if k.lower() not in updated_keys:
+                buf.append(f"{k} = {v}\n")
+                updated_keys.add(k.lower())
+
+    for line in lines:
+        nl = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        body = line[: -len(nl)] if nl else line
+        m = _SECTION_RE.match(body)
+        if m:
+            if in_target:
+                _append_missing(out_lines)
+            sec_l = m.group(1).strip().lower()
+            in_target = sec_l == target_l
+            if in_target:
+                found_section = True
+            out_lines.append(line)
+            continue
+
+        if in_target and "=" in body and not body.strip().startswith((";", "#")):
+            k_part, val_part = body.split("=", 1)
+            kl = k_part.strip().lower()
+            if kl in {k.lower(): k for k in kv_updates}:
+                canonical = next(k for k in kv_updates if k.lower() == kl)
+                lws, _core, trailing = _split_value_and_comment(val_part)
+                new_val = kv_updates[canonical]
+                out_lines.append(f"{k_part}={lws or ' '}{new_val}{trailing}{nl or chr(10)}")
+                updated_keys.add(kl)
+                continue
+        out_lines.append(line)
+
+    if in_target:
+        _append_missing(out_lines)
+    elif not found_section:
+        if out_lines and not out_lines[-1].endswith("\n"):
+            out_lines[-1] += "\n"
+        out_lines.append(f"\n[{section_name}]\n")
+        _append_missing(out_lines)
+
+    return "".join(out_lines)
+
+
+def read_sms_alerts_config() -> dict:
+    """Return structured [sms_alerts] settings with secrets masked as <REDACTED>."""
+    _cfg.ensure_parms_file()
+    _cfg.reload_sms_settings()
+    return {
+        "enabled": bool(_cfg.SMS_ENABLED),
+        "provider": _cfg.SMS_PROVIDER,
+        "recipients": list(_cfg.SMS_RECIPIENTS),
+        "cooldown_hours": float(_cfg.SMS_COOLDOWN_HOURS),
+        "hysteresis_pct": float(_cfg.SMS_HYSTERESIS_PCT),
+        "twilio_account_sid": _cfg.SMS_TWILIO_ACCOUNT_SID,
+        "twilio_auth_token": REDACTED_SENTINEL if _cfg.SMS_TWILIO_AUTH_TOKEN else "",
+        "twilio_from_number": _cfg.SMS_TWILIO_FROM_NUMBER,
+        "smtp_host": _cfg.SMS_SMTP_HOST,
+        "smtp_port": int(_cfg.SMS_SMTP_PORT),
+        "smtp_username": _cfg.SMS_SMTP_USERNAME,
+        "smtp_password": REDACTED_SENTINEL if _cfg.SMS_SMTP_PASSWORD else "",
+        "webhook_url": _cfg.SMS_WEBHOOK_URL,
+        "webhook_token": REDACTED_SENTINEL if _cfg.SMS_WEBHOOK_TOKEN else "",
+    }
+
+
+def save_sms_alerts_config(payload: dict) -> dict:
+    """Validate & save [sms_alerts] into PARMS_PATH cleanly and hot-reload in memory."""
+    raw_recips = payload.get("recipients", [])
+    if isinstance(raw_recips, str):
+        recips = _cfg._parse_recipients(raw_recips)
+    elif isinstance(raw_recips, list):
+        recips = _cfg._parse_recipients(",".join(str(x) for x in raw_recips))
+    else:
+        recips = []
+
+    provider = str(payload.get("provider") or "twilio").strip().lower()
+    if provider not in ("twilio", "email_sms", "webhook"):
+        raise ValueError("provider must be twilio, email_sms, or webhook")
+
+    cooldown = max(0.25, min(168.0, float(payload.get("cooldown_hours", 12.0))))
+    hysteresis = max(0.0, min(30.0, float(payload.get("hysteresis_pct", 5.0))))
+    smtp_port = max(1, min(65535, int(payload.get("smtp_port", 587))))
+
+    kv = {
+        "enabled": "true" if bool(payload.get("enabled")) else "false",
+        "provider": provider,
+        "recipients": ", ".join(recips),
+        "cooldown_hours": f"{cooldown:g}",
+        "hysteresis_pct": f"{hysteresis:g}",
+        "twilio_account_sid": str(payload.get("twilio_account_sid") or "").strip(),
+        "twilio_auth_token": str(payload.get("twilio_auth_token") or "").strip(),
+        "twilio_from_number": str(payload.get("twilio_from_number") or "").strip(),
+        "smtp_host": str(payload.get("smtp_host") or "smtp.gmail.com").strip(),
+        "smtp_port": str(smtp_port),
+        "smtp_username": str(payload.get("smtp_username") or "").strip(),
+        "smtp_password": str(payload.get("smtp_password") or "").strip(),
+        "webhook_url": str(payload.get("webhook_url") or "").strip(),
+        "webhook_token": str(payload.get("webhook_token") or "").strip(),
+    }
+
+    path = _cfg.ensure_parms_file()
+    with _IO_LOCK:
+        existing_raw = path.read_text(encoding="utf-8-sig") if path.exists() else ""
+        updated_text = _upsert_ini_section(existing_raw, "sms_alerts", kv)
+        merged = merge_redacted_parms_ini_text(updated_text, existing_raw)
+        validate_parms_text(merged)
+        fd, tmp_name = tempfile.mkstemp(prefix=".parms.", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(merged)
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    _cfg.reload_sms_settings()
+    return read_sms_alerts_config()
+
+
 class ParmsWatcher:
     """Async background worker monitoring parms.ini SHA-256 changes against startup."""
 

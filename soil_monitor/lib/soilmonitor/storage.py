@@ -68,11 +68,22 @@ class SoilStorage:
                     sleep_minutes INTEGER NOT NULL DEFAULT 30,
                     active INTEGER NOT NULL DEFAULT 1,
                     notes TEXT NOT NULL DEFAULT '',
+                    last_dry_sms_ts INTEGER NOT NULL DEFAULT 0,
+                    sms_armed INTEGER NOT NULL DEFAULT 1,
                     created_ts INTEGER NOT NULL,
                     updated_ts INTEGER NOT NULL
                 );
                 """
             )
+            # Safe schema migration for existing /data/soil_monitor.db files
+            cols = {
+                r["name"]
+                for r in cur.execute("PRAGMA table_info(sensors);").fetchall()
+            }
+            if "last_dry_sms_ts" not in cols:
+                cur.execute("ALTER TABLE sensors ADD COLUMN last_dry_sms_ts INTEGER NOT NULL DEFAULT 0;")
+            if "sms_armed" not in cols:
+                cur.execute("ALTER TABLE sensors ADD COLUMN sms_armed INTEGER NOT NULL DEFAULT 1;")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS readings (
@@ -270,12 +281,46 @@ class SoilStorage:
             return {
                 "registered": True,
                 "device_id": clean_id,
+                "friendly_name": sensor["friendly_name"],
+                "zone": sensor["zone"],
+                "chip": chip,
+                "dry_v": float(sensor["dry_v"]),
+                "wet_v": float(sensor["wet_v"]),
+                "dry_alert_pct": float(sensor["dry_alert_pct"]),
+                "active": bool(sensor["active"]),
+                "last_dry_sms_ts": int(sensor["last_dry_sms_ts"] or 0),
+                "sms_armed": bool(sensor["sms_armed"] if sensor["sms_armed"] is not None else 1),
                 "ts": eff_ts,
                 "voltage": voltage,
                 "moisture_pct": pct,
                 "level": eff_level,
                 "rssi_dbm": rssi_dbm,
             }
+
+    def update_sensor_sms_state(
+        self,
+        device_id: str,
+        *,
+        sms_armed: Optional[bool] = None,
+        last_dry_sms_ts: Optional[int] = None,
+    ) -> None:
+        clean_id = str(device_id or "").strip()
+        if not clean_id:
+            return
+        updates: list[str] = []
+        params: list[Any] = []
+        if sms_armed is not None:
+            updates.append("sms_armed = ?")
+            params.append(1 if sms_armed else 0)
+        if last_dry_sms_ts is not None:
+            updates.append("last_dry_sms_ts = ?")
+            params.append(int(last_dry_sms_ts))
+        if not updates:
+            return
+        params.append(clean_id)
+        with self._lock:
+            self._conn.execute(f"UPDATE sensors SET {', '.join(updates)} WHERE device_id = ?", params)
+            self._conn.commit()
 
     def query_history(
         self,

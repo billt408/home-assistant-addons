@@ -27,6 +27,7 @@ from lib.soilmonitor import config as _cfg  # noqa: E402
 from lib.soilmonitor.coordinator import SoilCoordinator  # noqa: E402
 from lib.soilmonitor.mqtt_ingestor import MqttIngestorWorker  # noqa: E402
 from lib.soilmonitor.parms_watcher import ParmsWatcher  # noqa: E402
+from lib.soilmonitor.sms_alerter import SmsAlerterWorker  # noqa: E402
 from lib.soilmonitor.storage import SoilStorage  # noqa: E402
 from lib.soilmonitor.web_server import SoilWebServer  # noqa: E402
 
@@ -98,6 +99,8 @@ async def run_engine(port_override: int | None = None, ini_override: str | None 
     executor = ProcessPoolExecutor(max_workers=_cfg.ANALYTICS_MAX_WORKERS) if _cfg.ANALYTICS_ENABLED else None
     coordinator = SoilCoordinator(storage, RUN_ID, executor=executor)
 
+    sms_worker = SmsAlerterWorker(coordinator)
+    coordinator.attach_sms_worker(sms_worker)
     mqtt_worker = MqttIngestorWorker(coordinator)
     parms_watcher = ParmsWatcher(coordinator, poll_interval_seconds=2.0)
     web_server = SoilWebServer(
@@ -112,6 +115,7 @@ async def run_engine(port_override: int | None = None, ini_override: str | None 
         ("MQTT_INGESTOR", mqtt_worker.run, mqtt_worker),
         ("ANALYTICS_POOL", coordinator.run_analytics_pool_worker, coordinator),
         ("STALE_WATCHDOG", coordinator.run_stale_watchdog, coordinator),
+        ("SMS_ALERTER", sms_worker.run, sms_worker),
         ("PARMS_WATCHER", parms_watcher.run, parms_watcher),
         ("WEB_ADMIN_PANEL", web_server.run, web_server),
     ]
