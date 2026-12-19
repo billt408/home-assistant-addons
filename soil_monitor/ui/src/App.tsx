@@ -690,6 +690,13 @@ export function App() {
         {/* Workspace Toolbar & Runtime Metadata */}
         <section className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200">
           <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+            <span>
+              Version:{' '}
+              <strong className="font-mono text-slate-900">
+                {state?.app_version ? `v${state.app_version}` : '--'}
+              </strong>
+            </span>
+            <span aria-hidden="true">·</span>
             <span>MQTT: <strong className="font-mono text-slate-900">{state?.topic_prefix || 'tumi'}/+/moisture</strong></span>
             <span aria-hidden="true">·</span>
             <span>Broker: <strong className="font-mono text-slate-900">{state ? `${state.mqtt_host}:${state.mqtt_port}` : '--'}</strong></span>
@@ -1215,6 +1222,15 @@ export function App() {
           </div>
         </section>
       </main>
+
+      <footer className="border-t border-slate-200 bg-white">
+        <div className="max-w-[1380px] mx-auto px-6 py-3 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500">
+          <span>{state?.site_name || 'Yard Soil Monitor'}</span>
+          <span className="font-mono">
+            {state?.app_version ? `v${state.app_version}` : '--'}
+          </span>
+        </div>
+      </footer>
 
       {/* Add / Edit Sensor Modal */}
       {sensorModalOpen && (
