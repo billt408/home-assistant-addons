@@ -11,3 +11,9 @@ Multi-sensor soil moisture collector, SQLite WAL time-series engine, and React +
   - `ANALYTICS_POOL`: `ProcessPoolExecutor` computing linear drying slopes (`%/hr`) and irrigation jump events off the asyncio event loop.
   - `STALE_WATCHDOG`: Flags nodes silent longer than `sleep_minutes * stale_multiplier + grace`.
   - `PARMS_WATCHER`: Monitors `/data/parms.ini` SHA-256 checksums and supports secret-preserving `<REDACTED>` live edits.
+
+## MQTT Authentication & Auto-Discovery
+
+- **Automatic (Recommended):** Leave `mqtt_password` blank in the add-on **Configuration** tab. Via `services: [mqtt:want]`, Home Assistant Supervisor automatically provisions and injects the `core-mosquitto` credentials (`bashio::services mqtt`).
+- **Manual Add-on Options:** Enter `mqtt_username` and `mqtt_password` in the **Configuration** tab, click **Save**, then **Restart** the add-on.
+- **Live `/data/parms.ini`:** If `mqtt_password` is blank in HA Options, editing `username` / `password` inside the dashboard's **Edit parms.ini** modal takes precedence across graceful restarts (`exit 75`).

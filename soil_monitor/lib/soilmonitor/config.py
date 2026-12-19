@@ -14,7 +14,7 @@ import shutil
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-APP_VERSION = "0.1.17"
+APP_VERSION = "0.1.20"
 APP_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = Path(os.getenv("SOIL_DATA_DIR", str(APP_ROOT / "data"))).expanduser()
 PARMS_TEMPLATE_PATH = APP_ROOT / "lib" / "parms.ini"
@@ -183,8 +183,8 @@ def load_settings(ini_override: str | None = None) -> Path:
         1,
         65535,
     )
-    MQTT_USER = os.getenv("SOIL_MQTT_USER", _get("mqtt", "username", MQTT_USER))
-    MQTT_PASSWORD = os.getenv("SOIL_MQTT_PASSWORD", _get("mqtt", "password", ""))
+    MQTT_USER = os.getenv("SOIL_MQTT_USER") or _get("mqtt", "username", MQTT_USER)
+    MQTT_PASSWORD = os.getenv("SOIL_MQTT_PASSWORD") or _get("mqtt", "password", "")
     MQTT_TOPIC_PREFIX = (
         os.getenv("SOIL_MQTT_TOPIC_PREFIX") or _get("mqtt", "topic_prefix", MQTT_TOPIC_PREFIX)
     ).strip("/") or "tumi"

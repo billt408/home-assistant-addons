@@ -112,7 +112,17 @@ class MqttIngestorWorker:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self.coordinator.set_connected(self.provider, False, str(exc))
-                logging.warning("MQTT_RECONNECTING host=%s backoff_s=%.1f detail=%s", _cfg.MQTT_HOST, backoff, exc)
+                self.coordinator.set_connected(
+                    self.provider,
+                    False,
+                    f"{_cfg.MQTT_USER or 'anon'}@{_cfg.MQTT_HOST}:{_cfg.MQTT_PORT} — {exc}",
+                )
+                logging.warning(
+                    "MQTT_RECONNECTING host=%s user=%s backoff_s=%.1f detail=%s",
+                    _cfg.MQTT_HOST,
+                    _cfg.MQTT_USER,
+                    backoff,
+                    exc,
+                )
                 await asyncio.sleep(backoff)
                 backoff = min(float(_cfg.MQTT_RECONNECT_MAX_SECONDS), backoff * 1.75)
