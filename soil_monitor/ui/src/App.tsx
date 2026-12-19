@@ -1,0 +1,1130 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  BookOpen,
+  FileCode2,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Trash2,
+  X,
+} from 'lucide-react';
+
+export interface SensorAnalytics {
+  sample_count?: number;
+  drying_rate_pct_per_hr?: number | null;
+  min_moisture_pct?: number | null;
+  max_moisture_pct?: number | null;
+  avg_moisture_pct?: number | null;
+  avg_rssi_dbm?: number | null;
+  last_irrigation_ts?: number | null;
+  irrigation_events?: number;
+}
+
+export interface SensorRow {
+  device_id: string;
+  friendly_name: string;
+  zone: string;
+  chip: string;
+  dry_v: number;
+  wet_v: number;
+  dry_alert_pct: number;
+  sleep_minutes: number;
+  active: boolean;
+  notes: string;
+  last_ts: number | null;
+  last_voltage: number | null;
+  last_moisture_pct: number | null;
+  last_level: string | null;
+  last_rssi_dbm: number | null;
+  is_stale: boolean;
+  age_seconds: number | null;
+  analytics?: SensorAnalytics;
+}
+
+export interface UnregisteredNode {
+  device_id: string;
+  chip: string | null;
+  last_voltage: number | null;
+  last_level: string | null;
+  last_rssi_dbm: number | null;
+  topic: string | null;
+  last_seen_ts: number;
+  message_count: number;
+}
+
+export interface HistoryPoint {
+  ts: number;
+  voltage: number | null;
+  moisture_pct: number | null;
+  level: string;
+  rssi_dbm: number | null;
+}
+
+export interface WorkerHealth {
+  connected: boolean;
+  error?: string | null;
+}
+
+export interface DashboardState {
+  app_version: string;
+  run_id: string;
+  site_name: string;
+  timezone: string;
+  topic_prefix: string;
+  mqtt_host: string;
+  mqtt_port: number;
+  poll_seconds: number;
+  server_ts: number;
+  messages_ingested: number;
+  last_mqtt_ingest_ts: number | null;
+  last_analytics_duration_ms: number | null;
+  workers: Record<string, WorkerHealth>;
+  parms_status: {
+    path?: string;
+    restart_required?: boolean;
+    restarting?: boolean;
+  };
+  db_stats: {
+    sensors_count: number;
+    readings_count: number;
+    unregistered_count: number;
+    db_size_kb: number;
+  };
+  sensors: SensorRow[];
+  unregistered: UnregisteredNode[];
+}
+
+const CHART_PALETTE = [
+  '#0891b2',
+  '#16a34a',
+  '#d97706',
+  '#4f46e5',
+  '#dc2626',
+  '#0d9488',
+  '#9333ea',
+  '#ca8a04',
+];
+
+function formatRelativeAge(seconds: number | null): string {
+  if (seconds === null || seconds < 0) return 'Never';
+  if (seconds < 60) return `${Math.round(seconds)}s ago`;
+  if (seconds < 3600) return `${Math.round(seconds / 60)}m ago`;
+  if (seconds < 86400) return `${(seconds / 3600).toFixed(1)}h ago`;
+  return `${(seconds / 86400).toFixed(1)}d ago`;
+}
+
+function formatClock(ts: number): string {
+  return new Date(ts * 1000).toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function levelTextClass(level: string | null, stale: boolean): string {
+  if (stale) return 'text-amber-700 font-semibold';
+  if (level === 'fault' || level === 'dry') return 'text-rose-700 font-semibold';
+  if (level === 'wet') return 'text-cyan-700 font-semibold';
+  if (level === 'moist') return 'text-emerald-700 font-semibold';
+  return 'text-slate-600';
+}
+
+export function App() {
+  const [state, setState] = useState<DashboardState | null>(null);
+  const [history, setHistory] = useState<Record<string, HistoryPoint[]>>({});
+  const [hours, setHours] = useState<number>(24);
+  const [metric, setMetric] = useState<'moisture_pct' | 'voltage'>('moisture_pct');
+  const [zoneFilter, setZoneFilter] = useState<string>('ALL');
+  const [searchText, setSearchText] = useState<string>('');
+  const [hiddenNodes, setHiddenNodes] = useState<Record<string, boolean>>({});
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  // Modals
+  const [sensorModalOpen, setSensorModalOpen] = useState(false);
+  const [editingSensor, setEditingSensor] = useState<Partial<SensorRow>>({});
+  const [parmsModalOpen, setParmsModalOpen] = useState(false);
+  const [parmsContent, setParmsContent] = useState('');
+  const [parmsRedactedCount, setParmsRedactedCount] = useState(0);
+  const [parmsError, setParmsError] = useState<string | null>(null);
+  const [docsModalOpen, setDocsModalOpen] = useState(false);
+  const [docsContent, setDocsContent] = useState('');
+
+  const notify = useCallback((kind: 'ok' | 'err', text: string) => {
+    setToast({ kind, text });
+    window.setTimeout(() => setToast(null), 4000);
+  }, []);
+
+  const fetchAll = useCallback(async () => {
+    try {
+      const [stRes, hRes] = await Promise.all([
+        fetch('api/state'),
+        fetch(`api/history?hours=${hours}`),
+      ]);
+      if (!stRes.ok) throw new Error(`HTTP ${stRes.status}`);
+      const stJson: DashboardState = await stRes.json();
+      setState(stJson);
+      if (hRes.ok) {
+        const hJson = await hRes.json();
+        setHistory(hJson.series || {});
+      }
+    } catch (err) {
+      notify('err', `Backend sync failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [hours, notify]);
+
+  useEffect(() => {
+    fetchAll();
+    const timer = window.setInterval(fetchAll, Math.max(3, state?.poll_seconds || 5) * 1000);
+    return () => window.clearInterval(timer);
+  }, [fetchAll, state?.poll_seconds]);
+
+  const zones = useMemo(() => {
+    const s = state?.sensors || [];
+    return ['ALL', ...Array.from(new Set(s.map((x) => x.zone || 'Garden')))];
+  }, [state?.sensors]);
+
+  const filteredSensors = useMemo(() => {
+    const list = state?.sensors || [];
+    const q = searchText.trim().toLowerCase();
+    return list.filter((s) => {
+      if (zoneFilter !== 'ALL' && s.zone !== zoneFilter) return false;
+      if (q && !`${s.device_id} ${s.friendly_name} ${s.zone} ${s.chip}`.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [state?.sensors, zoneFilter, searchText]);
+
+  const kpis = useMemo(() => {
+    const sensors = state?.sensors || [];
+    const active = sensors.filter((s) => s.active);
+    const dryOrFault = active.filter((s) => s.last_level === 'dry' || s.last_level === 'fault').length;
+    const stale = active.filter((s) => s.is_stale).length;
+    const unreg = state?.unregistered?.length || 0;
+    return {
+      activeCount: active.length,
+      totalCount: sensors.length,
+      dryOrFault,
+      stale,
+      unreg,
+    };
+  }, [state]);
+
+  const openAddSensor = (preset?: Partial<SensorRow>) => {
+    setEditingSensor({
+      device_id: preset?.device_id || '',
+      friendly_name: preset?.friendly_name || preset?.device_id || '',
+      zone: preset?.zone || 'Garden',
+      chip: preset?.chip || 'XIAO ESP32-S3',
+      dry_v: preset?.dry_v ?? 2.45,
+      wet_v: preset?.wet_v ?? 1.05,
+      dry_alert_pct: preset?.dry_alert_pct ?? 28,
+      sleep_minutes: preset?.sleep_minutes ?? 30,
+      active: preset?.active ?? true,
+      notes: preset?.notes || '',
+    });
+    setSensorModalOpen(true);
+  };
+
+  const handleSaveSensor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const res = await fetch('api/sensors', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(editingSensor),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.message || 'Save failed');
+      setSensorModalOpen(false);
+      notify('ok', `Saved node ${editingSensor.device_id}`);
+      fetchAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Save error');
+    }
+  };
+
+  const handleDeleteSensor = async (deviceId: string) => {
+    try {
+      const res = await fetch(`api/sensors/${encodeURIComponent(deviceId)}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error('Delete failed');
+      notify('ok', `Removed sensor ${deviceId}`);
+      fetchAll();
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Delete error');
+    }
+  };
+
+  const handleOpenParms = async () => {
+    try {
+      const res = await fetch('api/parms');
+      const json = await res.json();
+      setParmsContent(json.content || '');
+      setParmsRedactedCount(json.redacted_count || 0);
+      setParmsError(null);
+      setParmsModalOpen(true);
+    } catch {
+      notify('err', 'Could not load parms.ini');
+    }
+  };
+
+  const handleSaveParms = async () => {
+    setParmsError(null);
+    try {
+      const res = await fetch('api/parms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: parmsContent }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        setParmsError(json.message || 'Validation failed');
+        return;
+      }
+      notify('ok', json.restart_required ? 'Saved parms.ini (Restart required to apply)' : 'Saved parms.ini');
+      setParmsModalOpen(false);
+      fetchAll();
+    } catch (err) {
+      setParmsError(err instanceof Error ? err.message : 'Save failed');
+    }
+  };
+
+  const handleRestartEngine = async () => {
+    try {
+      await fetch('api/restart', { method: 'POST' });
+      notify('ok', 'Graceful engine restart initiated (exit 75)');
+    } catch {
+      notify('err', 'Restart request failed');
+    }
+  };
+
+  const handleOpenDocs = async () => {
+    try {
+      const res = await fetch('api/docs');
+      const json = await res.json();
+      const combined = (json.docs || []).map((d: { content: string }) => d.content).join('\n\n---\n\n');
+      setDocsContent(combined || 'No documentation files found.');
+      setDocsModalOpen(true);
+    } catch {
+      notify('err', 'Could not fetch docs');
+    }
+  };
+
+  const handleSimulateTick = async () => {
+    const firstId = state?.sensors?.[0]?.device_id || 'moisture1';
+    try {
+      await fetch('api/simulate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_id: firstId }),
+      });
+      notify('ok', `Simulated reading pushed for ${firstId}`);
+      fetchAll();
+    } catch {
+      notify('err', 'Simulation failed');
+    }
+  };
+
+  // Build aligned SVG chart geometry
+  const chartModel = useMemo(() => {
+    const visibleSensors = (state?.sensors || []).filter((s) => !hiddenNodes[s.device_id]);
+    const seriesList = visibleSensors
+      .map((s, idx) => ({
+        sensor: s,
+        color: CHART_PALETTE[idx % CHART_PALETTE.length],
+        points: (history[s.device_id] || []).filter((p) =>
+          metric === 'moisture_pct' ? p.moisture_pct !== null : p.voltage !== null
+        ),
+      }))
+      .filter((entry) => entry.points.length > 0);
+
+    const allTs = seriesList.flatMap((e) => e.points.map((p) => p.ts));
+    const minTs = allTs.length ? Math.min(...allTs) : Math.floor(Date.now() / 1000) - hours * 3600;
+    const maxTs = allTs.length ? Math.max(...allTs) : Math.floor(Date.now() / 1000);
+    const tsSpan = Math.max(60, maxTs - minTs);
+
+    const yMin = metric === 'moisture_pct' ? 0 : 0.6;
+    const yMax = metric === 'moisture_pct' ? 100 : 2.8;
+    const width = 920;
+    const height = 280;
+    const padL = 46;
+    const padR = 16;
+    const padT = 18;
+    const padB = 34;
+    const plotW = width - padL - padR;
+    const plotH = height - padT - padB;
+
+    const toX = (ts: number) => padL + ((ts - minTs) / tsSpan) * plotW;
+    const toY = (val: number) => {
+      const clamped = Math.max(yMin, Math.min(yMax, val));
+      return padT + plotH - ((clamped - yMin) / (yMax - yMin)) * plotH;
+    };
+
+    const uniqueSortedTs = Array.from(new Set(allTs)).sort((a, b) => a - b);
+
+    return {
+      width,
+      height,
+      padL,
+      padR,
+      padT,
+      padB,
+      plotW,
+      plotH,
+      minTs,
+      maxTs,
+      yMin,
+      yMax,
+      seriesList,
+      uniqueSortedTs,
+      toX,
+      toY,
+    };
+  }, [state?.sensors, hiddenNodes, history, metric, hours]);
+
+  const hoverTs =
+    hoverIdx !== null && chartModel.uniqueSortedTs[hoverIdx] !== undefined
+      ? chartModel.uniqueSortedTs[hoverIdx]
+      : null;
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+      {/* Three-Zone Top Bar */}
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
+        <div className="max-w-[1380px] mx-auto px-6 py-3.5 flex items-center justify-between gap-8">
+          <span className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
+            {state?.site_name || 'Yard Soil Monitor'}
+          </span>
+
+          <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
+            <button
+              type="button"
+              onClick={handleOpenParms}
+              className="py-1 border-b-2 border-transparent hover:text-slate-900 hover:border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              parms.ini
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenDocs}
+              className="py-1 border-b-2 border-transparent hover:text-slate-900 hover:border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Docs
+            </button>
+            <button
+              type="button"
+              onClick={fetchAll}
+              className="py-1 border-b-2 border-transparent hover:text-slate-900 hover:border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Refresh
+            </button>
+          </nav>
+
+          <div className="flex items-center shrink-0">
+            <button
+              type="button"
+              onClick={() => openAddSensor()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add Sensor
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="flex-1 max-w-[1380px] w-full mx-auto px-6 py-6 space-y-6">
+        {toast && (
+          <div
+            className={`px-4 py-2.5 rounded-md border text-xs font-medium ${
+              toast.kind === 'ok'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                : 'bg-rose-50 border-rose-200 text-rose-900'
+            }`}
+          >
+            {toast.text}
+          </div>
+        )}
+
+        {/* Workspace Toolbar & Runtime Metadata */}
+        <section className="flex flex-wrap items-center justify-between gap-4 pb-4 border-b border-slate-200">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+            <span>MQTT: <strong className="font-mono text-slate-900">{state?.topic_prefix || 'tumi'}/+/moisture</strong></span>
+            <span aria-hidden="true">·</span>
+            <span>Broker: <strong className="font-mono text-slate-900">{state ? `${state.mqtt_host}:${state.mqtt_port}` : '--'}</strong></span>
+            <span aria-hidden="true">·</span>
+            <span>TZ: <strong className="font-mono text-slate-900">{state?.timezone || '--'}</strong></span>
+            <span aria-hidden="true">·</span>
+            <span>
+              Parms:{' '}
+              <strong className={`font-mono ${state?.parms_status?.restart_required ? 'text-amber-700' : 'text-emerald-700'}`}>
+                {state?.parms_status?.restart_required ? 'Restart Required' : 'In Sync'}
+              </strong>
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {state?.parms_status?.restart_required && (
+              <button
+                type="button"
+                onClick={handleRestartEngine}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-amber-900 bg-amber-100 border border-amber-300 rounded-md hover:bg-amber-200 cursor-pointer whitespace-nowrap"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Apply Restart
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleSimulateTick}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+            >
+              <Activity className="w-3.5 h-3.5" />
+              Test Reading
+            </button>
+          </div>
+        </section>
+
+        {/* Full-Width 4-Column KPI Strip */}
+        <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="bg-white border border-slate-200 rounded-lg p-4">
+            <div className="text-xs text-slate-500">Active Yard Nodes</div>
+            <div className="mt-1 text-2xl font-semibold text-slate-900 font-mono tabular-nums">
+              {kpis.activeCount} / {kpis.totalCount}
+            </div>
+            <div className="mt-1 text-xs text-slate-500 tabular-nums">
+              {state?.db_stats?.readings_count ?? 0} stored readings · {state?.db_stats?.db_size_kb ?? 0} KB
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-lg p-4">
+            <div className="text-xs text-slate-500">Dry / Fault Alerts</div>
+            <div className={`mt-1 text-2xl font-semibold font-mono tabular-nums ${kpis.dryOrFault > 0 ? 'text-rose-700' : 'text-emerald-700'}`}>
+              {kpis.dryOrFault}
+            </div>
+            <div className="mt-1 text-xs text-slate-500">Threshold &lt; node dry_alert_pct or &lt; 0.40V</div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-lg p-4">
+            <div className="text-xs text-slate-500">Stale Watchdog</div>
+            <div className={`mt-1 text-2xl font-semibold font-mono tabular-nums ${kpis.stale > 0 ? 'text-amber-700' : 'text-slate-900'}`}>
+              {kpis.stale}
+            </div>
+            <div className="mt-1 text-xs text-slate-500">Missed wake window ({kpis.unreg} unregistered)</div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-lg p-4">
+            <div className="text-xs text-slate-500">Async Worker Health</div>
+            <div className="mt-1 text-2xl font-semibold text-slate-900 font-mono tabular-nums">
+              {Object.values(state?.workers || {}).filter((w) => w.connected).length} / {Object.keys(state?.workers || {}).length || 6}
+            </div>
+            <div className="mt-1 text-xs text-slate-500 font-mono tabular-nums">
+              Pool: {state?.last_analytics_duration_ms !== null && state?.last_analytics_duration_ms !== undefined ? `${state.last_analytics_duration_ms}ms` : '--'}
+            </div>
+          </div>
+        </section>
+
+        {/* Unregistered MQTT Auto-Discovery Banner */}
+        {(state?.unregistered?.length || 0) > 0 && (
+          <section className="bg-cyan-50/70 border border-cyan-200 rounded-lg p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900">
+                  Unregistered MQTT Nodes Detected ({state?.unregistered.length})
+                </h2>
+                <p className="text-xs text-slate-600">
+                  Nodes publishing valid payloads to <span className="font-mono">{state?.topic_prefix}/+/moisture</span> can be added with 1 click.
+                </p>
+              </div>
+            </div>
+            <div className="divide-y divide-cyan-200/70 bg-white border border-cyan-200 rounded-md">
+              {state?.unregistered.map((u) => (
+                <div key={u.device_id} className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-4 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <strong className="font-mono text-slate-900">{u.device_id}</strong>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-slate-600">{u.chip || 'ESP32'}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">{u.last_voltage !== null ? `${u.last_voltage.toFixed(3)} V` : '--'}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">{u.last_rssi_dbm !== null ? `${u.last_rssi_dbm} dBm` : '--'}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-slate-500">{u.message_count} msgs</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openAddSensor({ device_id: u.device_id, friendly_name: u.device_id, chip: u.chip || 'XIAO ESP32-S3' })}
+                    className="px-3 py-1.5 text-xs font-medium text-white bg-cyan-700 rounded hover:bg-cyan-800 cursor-pointer whitespace-nowrap"
+                  >
+                    Register Sensor
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Historical Multi-Sensor Interactive Chart */}
+        <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">
+                Multi-Sensor Historical Timeline
+              </h2>
+              <p className="text-xs text-slate-500">
+                Hover chart points to inspect timestamped calibration values across active nodes.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+                {[6, 24, 168, 720].map((h) => (
+                  <button
+                    key={h}
+                    type="button"
+                    onClick={() => setHours(h)}
+                    className={`px-2.5 py-1 text-xs rounded transition-colors cursor-pointer whitespace-nowrap ${
+                      hours === h ? 'bg-white text-slate-900 font-medium shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {h < 48 ? `${h}h` : `${Math.round(h / 24)}d`}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+                <button
+                  type="button"
+                  onClick={() => setMetric('moisture_pct')}
+                  className={`px-2.5 py-1 text-xs rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    metric === 'moisture_pct' ? 'bg-white text-slate-900 font-medium shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Moisture %
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMetric('voltage')}
+                  className={`px-2.5 py-1 text-xs rounded transition-colors cursor-pointer whitespace-nowrap ${
+                    metric === 'voltage' ? 'bg-white text-slate-900 font-medium shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Voltage (V)
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {chartModel.seriesList.length === 0 ? (
+            <div className="h-[240px] flex flex-col items-center justify-center border border-dashed border-slate-200 rounded-md text-center px-6">
+              <p className="text-sm font-medium text-slate-700">No time-series readings in this window</p>
+              <p className="text-xs text-slate-500 mt-1">
+                Register an ESP32 node publishing to {state?.topic_prefix || 'tumi'}/+/moisture or click Test Reading above.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div className="overflow-x-auto">
+                <svg
+                  viewBox={`0 0 ${chartModel.width} ${chartModel.height}`}
+                  className="w-full h-[280px] select-none"
+                  onMouseLeave={() => setHoverIdx(null)}
+                  onMouseMove={(e) => {
+                    if (!chartModel.uniqueSortedTs.length) return;
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const relX = ((e.clientX - rect.left) / rect.width) * chartModel.width;
+                    const targetTs =
+                      chartModel.minTs +
+                      ((relX - chartModel.padL) / chartModel.plotW) *
+                        Math.max(60, chartModel.maxTs - chartModel.minTs);
+                    let bestIdx = 0;
+                    let bestDiff = Infinity;
+                    chartModel.uniqueSortedTs.forEach((t, i) => {
+                      const d = Math.abs(t - targetTs);
+                      if (d < bestDiff) {
+                        bestDiff = d;
+                        bestIdx = i;
+                      }
+                    });
+                    setHoverIdx(bestIdx);
+                  }}
+                >
+                  {/* Moisture threshold bands */}
+                  {metric === 'moisture_pct' && (
+                    <>
+                      <rect
+                        x={chartModel.padL}
+                        y={chartModel.toY(28)}
+                        width={chartModel.plotW}
+                        height={chartModel.toY(0) - chartModel.toY(28)}
+                        fill="#fef2f2"
+                      />
+                      <rect
+                        x={chartModel.padL}
+                        y={chartModel.toY(100)}
+                        width={chartModel.plotW}
+                        height={chartModel.toY(65) - chartModel.toY(100)}
+                        fill="#ecfeff"
+                      />
+                    </>
+                  )}
+
+                  {/* Horizontal gridlines */}
+                  {[0, 0.25, 0.5, 0.75, 1].map((frac) => {
+                    const val = chartModel.yMin + frac * (chartModel.yMax - chartModel.yMin);
+                    const y = chartModel.toY(val);
+                    return (
+                      <g key={frac}>
+                        <line
+                          x1={chartModel.padL}
+                          x2={chartModel.width - chartModel.padR}
+                          y1={y}
+                          y2={y}
+                          stroke="#e2e8f0"
+                          strokeDasharray="3 3"
+                        />
+                        <text
+                          x={chartModel.padL - 8}
+                          y={y + 4}
+                          textAnchor="end"
+                          className="fill-slate-500 text-[10px] font-mono"
+                        >
+                          {metric === 'moisture_pct' ? `${Math.round(val)}%` : `${val.toFixed(1)}V`}
+                        </text>
+                      </g>
+                    );
+                  })}
+
+                  {/* Lines */}
+                  {chartModel.seriesList.map(({ sensor, color, points }) => {
+                    const pathData = points
+                      .map((p, idx) => {
+                        const val = metric === 'moisture_pct' ? p.moisture_pct! : p.voltage!;
+                        return `${idx === 0 ? 'M' : 'L'} ${chartModel.toX(p.ts).toFixed(1)} ${chartModel.toY(val).toFixed(1)}`;
+                      })
+                      .join(' ');
+                    return (
+                      <g key={sensor.device_id}>
+                        <path
+                          d={pathData}
+                          fill="none"
+                          stroke={color}
+                          strokeWidth="2"
+                          strokeLinejoin="round"
+                        />
+                      </g>
+                    );
+                  })}
+
+                  {/* Hover crosshair */}
+                  {hoverTs !== null && (
+                    <line
+                      x1={chartModel.toX(hoverTs)}
+                      x2={chartModel.toX(hoverTs)}
+                      y1={chartModel.padT}
+                      y2={chartModel.height - chartModel.padB}
+                      stroke="#64748b"
+                      strokeDasharray="4 4"
+                    />
+                  )}
+
+                  {/* X-axis start/end timestamps */}
+                  <text x={chartModel.padL} y={chartModel.height - 8} className="fill-slate-500 text-[10px] font-mono">
+                    {formatClock(chartModel.minTs)}
+                  </text>
+                  <text
+                    x={chartModel.width - chartModel.padR}
+                    y={chartModel.height - 8}
+                    textAnchor="end"
+                    className="fill-slate-500 text-[10px] font-mono"
+                  >
+                    {formatClock(chartModel.maxTs)}
+                  </text>
+                </svg>
+              </div>
+
+              {/* Interactive Series Legend & Hover Inspect */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  {(state?.sensors || []).map((s, idx) => {
+                    const hidden = !!hiddenNodes[s.device_id];
+                    const color = CHART_PALETTE[idx % CHART_PALETTE.length];
+                    return (
+                      <button
+                        key={s.device_id}
+                        type="button"
+                        onClick={() => setHiddenNodes((prev) => ({ ...prev, [s.device_id]: !prev[s.device_id] }))}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-xs cursor-pointer transition-opacity ${
+                          hidden ? 'opacity-45 bg-slate-50 border-slate-200' : 'bg-white border-slate-300'
+                        }`}
+                      >
+                        <span className="w-2.5 h-2.5 rounded-xs shrink-0" style={{ backgroundColor: color }} />
+                        <span className="font-medium text-slate-800">{s.friendly_name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {hoverTs !== null && (
+                  <span className="font-mono text-slate-600 tabular-nums">
+                    Cursor: {formatClock(hoverTs)}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Yard Sensor Fleet Table + CRUD */}
+        <section className="bg-white border border-slate-200 rounded-lg overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900">Yard Sensor Fleet</h2>
+              <p className="text-xs text-slate-500">
+                Calibrate dry/wet thresholds, sleep cadence, and inspect ProcessPool drying slopes without reflashing nodes.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+                {zones.map((z) => (
+                  <button
+                    key={z}
+                    type="button"
+                    onClick={() => setZoneFilter(z)}
+                    className={`px-2.5 py-1 text-xs rounded transition-colors cursor-pointer whitespace-nowrap ${
+                      zoneFilter === z ? 'bg-white text-slate-900 font-medium shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {z}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="search"
+                value={searchText}
+                onChange={(e) => setSearchText(e.target.value)}
+                placeholder="Filter nodes..."
+                className="rounded-md border border-slate-300 px-3 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-cyan-600"
+              />
+            </div>
+          </div>
+
+          {loading ? (
+            <div className="p-6 text-xs text-slate-500">Loading sensor telemetry...</div>
+          ) : filteredSensors.length === 0 ? (
+            <div className="p-8 text-center space-y-2">
+              <p className="text-sm font-medium text-slate-700">No sensors match the current filter</p>
+              <button
+                type="button"
+                onClick={() => openAddSensor()}
+                className="px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 cursor-pointer"
+              >
+                Register First Sensor
+              </button>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600">
+                    <th className="py-2.5 px-4 font-semibold">Node / Zone</th>
+                    <th className="py-2.5 px-4 font-semibold text-right">Moisture</th>
+                    <th className="py-2.5 px-4 font-semibold text-right">Voltage</th>
+                    <th className="py-2.5 px-4 font-semibold">State</th>
+                    <th className="py-2.5 px-4 font-semibold text-right">Drying Rate</th>
+                    <th className="py-2.5 px-4 font-semibold text-right">Wi-Fi RSSI</th>
+                    <th className="py-2.5 px-4 font-semibold text-right">Last Seen</th>
+                    <th className="py-2.5 px-4 font-semibold text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredSensors.map((s) => (
+                    <tr key={s.device_id} className={`hover:bg-slate-50/75 ${!s.active ? 'opacity-55' : ''}`}>
+                      <td className="py-2.5 px-4">
+                        <div className="font-medium text-slate-900">{s.friendly_name}</div>
+                        <div className="text-[11px] text-slate-500 font-mono">
+                          {s.device_id} · {s.zone} · {s.chip}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-slate-900">
+                        {s.last_moisture_pct !== null ? `${s.last_moisture_pct.toFixed(1)}%` : '--'}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
+                        {s.last_voltage !== null ? `${s.last_voltage.toFixed(3)} V` : '--'}
+                      </td>
+                      <td className={`py-2.5 px-4 uppercase tracking-wide text-[11px] ${levelTextClass(s.last_level, s.is_stale)}`}>
+                        {s.is_stale ? 'STALE' : s.last_level || 'WAIT'}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
+                        {s.analytics?.drying_rate_pct_per_hr !== null && s.analytics?.drying_rate_pct_per_hr !== undefined
+                          ? `${s.analytics.drying_rate_pct_per_hr > 0 ? '+' : ''}${s.analytics.drying_rate_pct_per_hr.toFixed(2)}%/h`
+                          : '--'}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
+                        {s.last_rssi_dbm !== null ? `${s.last_rssi_dbm} dBm` : '--'}
+                      </td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
+                        {formatRelativeAge(s.age_seconds)}
+                      </td>
+                      <td className="py-2.5 px-4 text-right space-x-2 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => openAddSensor(s)}
+                          className="text-cyan-700 hover:text-cyan-900 font-medium cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteSensor(s.device_id)}
+                          className="text-rose-600 hover:text-rose-800 font-medium cursor-pointer inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+
+        {/* Worker Health Registry Strip */}
+        <section className="bg-white border border-slate-200 rounded-lg p-5">
+          <h3 className="text-sm font-semibold text-slate-900 mb-3">
+            Parallel Async Worker &amp; ProcessPool Telemetry
+          </h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
+            {Object.entries(state?.workers || {}).map(([name, info]) => (
+              <div key={name} className="px-3.5 py-2.5 rounded-md border border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2">
+                <div>
+                  <div className="font-mono font-semibold text-slate-800">{name}</div>
+                  {info.error && <div className="text-[11px] text-rose-700 truncate max-w-[210px]">{info.error}</div>}
+                </div>
+                <span className={`font-mono font-semibold ${info.connected ? 'text-emerald-700' : 'text-amber-700'}`}>
+                  {info.connected ? 'RUNNING' : 'IDLE / ERR'}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      </main>
+
+      {/* Add / Edit Sensor Modal */}
+      {sensorModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveSensor}
+            className="bg-white border border-slate-200 rounded-lg max-w-lg w-full p-5 space-y-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <h3 className="text-base font-semibold text-slate-900">Configure Yard Sensor Node</h3>
+              <button type="button" onClick={() => setSensorModalOpen(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">MQTT device_id</label>
+                <input
+                  required
+                  value={editingSensor.device_id || ''}
+                  onChange={(e) => setEditingSensor((p) => ({ ...p, device_id: e.target.value }))}
+                  placeholder="moisture2"
+                  className="w-full rounded border border-slate-300 px-3 py-1.5 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Friendly Plant / Bed Name</label>
+                <input
+                  required
+                  value={editingSensor.friendly_name || ''}
+                  onChange={(e) => setEditingSensor((p) => ({ ...p, friendly_name: e.target.value }))}
+                  placeholder="Raised Bed Tomato"
+                  className="w-full rounded border border-slate-300 px-3 py-1.5"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Yard Zone</label>
+                <input
+                  value={editingSensor.zone || 'Garden'}
+                  onChange={(e) => setEditingSensor((p) => ({ ...p, zone: e.target.value }))}
+                  className="w-full rounded border border-slate-300 px-3 py-1.5"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Hardware Chip</label>
+                <select
+                  value={editingSensor.chip || 'XIAO ESP32-S3'}
+                  onChange={(e) => setEditingSensor((p) => ({ ...p, chip: e.target.value }))}
+                  className="w-full rounded border border-slate-300 px-3 py-1.5 bg-white"
+                >
+                  <option value="XIAO ESP32-S3">XIAO ESP32-S3</option>
+                  <option value="XIAO ESP32-C3">XIAO ESP32-C3</option>
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Dry Calibration (V)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={editingSensor.dry_v ?? 2.45}
+                  onChange={(e) => setEditingSensor((p) => ({ ...p, dry_v: parseFloat(e.target.value) }))}
+                  className="w-full rounded border border-slate-300 px-3 py-1.5 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Wet Calibration (V)</label>
+                <input
+                  type="number"
+                  step="0.01"
+                  value={editingSensor.wet_v ?? 1.05}
+                  onChange={(e) => setEditingSensor((p) => ({ ...p, wet_v: parseFloat(e.target.value) }))}
+                  className="w-full rounded border border-slate-300 px-3 py-1.5 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Dry Alert (%)</label>
+                <input
+                  type="number"
+                  step="1"
+                  value={editingSensor.dry_alert_pct ?? 28}
+                  onChange={(e) => setEditingSensor((p) => ({ ...p, dry_alert_pct: parseFloat(e.target.value) }))}
+                  className="w-full rounded border border-slate-300 px-3 py-1.5 font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Deep Sleep (min)</label>
+                <input
+                  type="number"
+                  step="1"
+                  value={editingSensor.sleep_minutes ?? 30}
+                  onChange={(e) => setEditingSensor((p) => ({ ...p, sleep_minutes: parseInt(e.target.value, 10) }))}
+                  className="w-full rounded border border-slate-300 px-3 py-1.5 font-mono"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between pt-3 border-t border-slate-200">
+              <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={editingSensor.active ?? true}
+                  onChange={(e) => setEditingSensor((p) => ({ ...p, active: e.target.checked }))}
+                />
+                Sensor Active (Watchdog Enabled)
+              </label>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setSensorModalOpen(false)}
+                  className="px-3.5 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 cursor-pointer"
+                >
+                  Save Node
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Edit parms.ini Modal */}
+      {parmsModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-lg max-w-3xl w-full p-5 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                  <FileCode2 className="w-4 h-4 text-cyan-700" />
+                  Edit parms.ini
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {parmsRedactedCount} secret field(s) masked with &lt;REDACTED&gt; and preserved automatically on save.
+                </p>
+              </div>
+              <button type="button" onClick={() => setParmsModalOpen(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {parmsError && (
+              <div className="p-2.5 rounded bg-rose-50 border border-rose-200 text-xs text-rose-800 font-mono">
+                {parmsError}
+              </div>
+            )}
+
+            <textarea
+              value={parmsContent}
+              onChange={(e) => setParmsContent(e.target.value)}
+              rows={16}
+              spellCheck={false}
+              className="w-full rounded-md border border-slate-300 bg-slate-950 text-slate-100 p-3 font-mono text-xs leading-relaxed"
+            />
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => setParmsModalOpen(false)}
+                className="px-3.5 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveParms}
+                className="px-4 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 cursor-pointer"
+              >
+                Validate &amp; Save
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Docs Modal */}
+      {docsModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-lg max-w-3xl w-full p-5 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                <BookOpen className="w-4 h-4 text-cyan-700" />
+                Yard Soil Monitor Documentation
+              </h3>
+              <button type="button" onClick={() => setDocsModalOpen(false)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <pre className="max-h-[420px] overflow-auto bg-slate-50 border border-slate-200 rounded p-4 text-xs font-mono whitespace-pre-wrap text-slate-800">
+              {docsContent}
+            </pre>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setDocsModalOpen(false)}
+                className="px-4 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

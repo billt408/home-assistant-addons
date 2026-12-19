@@ -1,0 +1,219 @@
+"""Centralized runtime configuration loader for Yard Soil Monitor HA Add-on.
+
+Loads defaults from lib/parms.ini (or /data/parms.ini inside Home Assistant OS),
+applies environment overrides populated by run.sh / bashio, and exposes a live
+SHA-256 baseline digest for ParmsWatcher change detection.
+"""
+
+from __future__ import annotations
+
+import configparser
+import hashlib
+import os
+import shutil
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+APP_VERSION = "0.1.0"
+APP_ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = Path(os.getenv("SOIL_DATA_DIR", str(APP_ROOT / "data"))).expanduser()
+PARMS_TEMPLATE_PATH = APP_ROOT / "lib" / "parms.ini"
+PARMS_PATH = Path(
+    os.getenv("SOIL_PARMS_PATH", str(DATA_DIR / "parms.ini"))
+).expanduser()
+
+# Live configuration globals (populated by load_settings())
+DISPLAY_TZ_NAME = "America/Los_Angeles"
+DISPLAY_TZ = ZoneInfo(DISPLAY_TZ_NAME)
+SITE_NAME = "Yard Soil Monitor"
+RETENTION_DAYS = 90
+ROLLUP_INTERVAL_SECONDS = 300
+
+MQTT_ENABLED = True
+MQTT_HOST = "core-mosquitto"
+MQTT_PORT = 1883
+MQTT_USER = "mqtt_soil"
+MQTT_PASSWORD = ""
+MQTT_TOPIC_PREFIX = "tumi"
+MQTT_CLIENT_ID = "ha_soil_monitor"
+MQTT_RECONNECT_MAX_SECONDS = 30
+
+DB_PATH = str(DATA_DIR / "soil_monitor.db")
+WAL_MODE = True
+BATCH_FLUSH_SECONDS = 1.0
+
+ANALYTICS_ENABLED = True
+ANALYTICS_MAX_WORKERS = 2
+IRRIGATION_JUMP_PCT = 12.0
+SLOPE_LOOKBACK_HOURS = 12
+
+WATCHDOG_ENABLED = True
+WATCHDOG_CHECK_SECONDS = 60
+STALE_MULTIPLIER = 2.5
+STALE_GRACE_SECONDS = 180
+
+DASHBOARD_HOST = "0.0.0.0"
+DASHBOARD_PORT = 7124
+DASHBOARD_POLL_SECONDS = 5
+
+STARTUP_PARMS_SHA256 = ""
+
+_TZ_ALIASES = {
+    "PST": "America/Los_Angeles",
+    "PDT": "America/Los_Angeles",
+    "EST": "America/New_York",
+    "EDT": "America/New_York",
+    "CST": "America/Chicago",
+    "CDT": "America/Chicago",
+    "MST": "America/Denver",
+    "MDT": "America/Denver",
+    "UTC": "UTC",
+}
+
+
+def resolve_zoneinfo(raw_tz: str) -> tuple[str, ZoneInfo]:
+    clean = str(raw_tz or "").strip() or "America/Los_Angeles"
+    mapped = _TZ_ALIASES.get(clean.upper(), clean)
+    try:
+        return mapped, ZoneInfo(mapped)
+    except Exception:
+        return "UTC", ZoneInfo("UTC")
+
+
+def ensure_parms_file() -> Path:
+    """Ensure persistent PARMS_PATH exists (seeding from lib/parms.ini if absent)."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    PARMS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    if not PARMS_PATH.exists() and PARMS_TEMPLATE_PATH.exists():
+        shutil.copy2(PARMS_TEMPLATE_PATH, PARMS_PATH)
+    elif not PARMS_PATH.exists():
+        PARMS_PATH.write_text("[general]\nsite_name = Yard Soil Monitor\n", encoding="utf-8")
+    return PARMS_PATH
+
+
+def compute_file_sha256(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _strip_comment(raw: str) -> str:
+    val = str(raw or "").strip()
+    in_q = None
+    for idx, ch in enumerate(val):
+        if ch in ('"', "'"):
+            if in_q is None:
+                in_q = ch
+            elif in_q == ch:
+                in_q = None
+        elif in_q is None and ch in (";", "#"):
+            return val[:idx].strip()
+    return val.strip().strip('"').strip("'")
+
+
+def _as_bool(raw: str, default: bool) -> bool:
+    clean = _strip_comment(raw).lower()
+    if clean in ("true", "1", "yes", "on"):
+        return True
+    if clean in ("false", "0", "no", "off"):
+        return False
+    return default
+
+
+def _as_int(raw: str, default: int, min_v: int, max_v: int) -> int:
+    try:
+        val = int(float(_strip_comment(raw)))
+        return max(min_v, min(max_v, val))
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_float(raw: str, default: float, min_v: float, max_v: float) -> float:
+    try:
+        val = float(_strip_comment(raw))
+        return max(min_v, min(max_v, val))
+    except (TypeError, ValueError):
+        return default
+
+
+def load_settings(ini_override: str | None = None) -> Path:
+    """Load INI + HA bashio env overrides and record STARTUP_PARMS_SHA256."""
+    global PARMS_PATH, DISPLAY_TZ_NAME, DISPLAY_TZ, SITE_NAME, RETENTION_DAYS, ROLLUP_INTERVAL_SECONDS
+    global MQTT_ENABLED, MQTT_HOST, MQTT_PORT, MQTT_USER, MQTT_PASSWORD, MQTT_TOPIC_PREFIX
+    global MQTT_CLIENT_ID, MQTT_RECONNECT_MAX_SECONDS
+    global DB_PATH, WAL_MODE, BATCH_FLUSH_SECONDS
+    global ANALYTICS_ENABLED, ANALYTICS_MAX_WORKERS, IRRIGATION_JUMP_PCT, SLOPE_LOOKBACK_HOURS
+    global WATCHDOG_ENABLED, WATCHDOG_CHECK_SECONDS, STALE_MULTIPLIER, STALE_GRACE_SECONDS
+    global DASHBOARD_HOST, DASHBOARD_PORT, DASHBOARD_POLL_SECONDS, STARTUP_PARMS_SHA256
+
+    if ini_override:
+        PARMS_PATH = Path(ini_override).expanduser()
+
+    path = ensure_parms_file()
+    parser = configparser.ConfigParser(inline_comment_prefixes=(";", "#"))
+    parser.read(path, encoding="utf-8-sig")
+
+    def _get(sec: str, key: str, fallback: str = "") -> str:
+        if parser.has_option(sec, key):
+            return _strip_comment(parser.get(sec, key, fallback=fallback))
+        return fallback
+
+    tz_raw = os.getenv("SOIL_TIMEZONE") or _get("general", "timezone", DISPLAY_TZ_NAME)
+    DISPLAY_TZ_NAME, DISPLAY_TZ = resolve_zoneinfo(tz_raw)
+    SITE_NAME = os.getenv("SOIL_SITE_NAME") or _get("general", "site_name", SITE_NAME)
+    RETENTION_DAYS = _as_int(
+        os.getenv("SOIL_RETENTION_DAYS") or _get("general", "retention_days", str(RETENTION_DAYS)),
+        90,
+        7,
+        3650,
+    )
+    ROLLUP_INTERVAL_SECONDS = _as_int(
+        _get("general", "rollup_interval_seconds", str(ROLLUP_INTERVAL_SECONDS)),
+        300,
+        30,
+        3600,
+    )
+
+    MQTT_ENABLED = _as_bool(_get("mqtt", "enabled", "true"), True)
+    MQTT_HOST = os.getenv("SOIL_MQTT_HOST") or _get("mqtt", "host", MQTT_HOST)
+    MQTT_PORT = _as_int(
+        os.getenv("SOIL_MQTT_PORT") or _get("mqtt", "port", str(MQTT_PORT)),
+        1883,
+        1,
+        65535,
+    )
+    MQTT_USER = os.getenv("SOIL_MQTT_USER", _get("mqtt", "username", MQTT_USER))
+    MQTT_PASSWORD = os.getenv("SOIL_MQTT_PASSWORD", _get("mqtt", "password", ""))
+    MQTT_TOPIC_PREFIX = (
+        os.getenv("SOIL_MQTT_TOPIC_PREFIX") or _get("mqtt", "topic_prefix", MQTT_TOPIC_PREFIX)
+    ).strip("/") or "tumi"
+    MQTT_CLIENT_ID = _get("mqtt", "client_id", MQTT_CLIENT_ID) or "ha_soil_monitor"
+    MQTT_RECONNECT_MAX_SECONDS = _as_int(_get("mqtt", "reconnect_max_seconds", "30"), 30, 5, 300)
+
+    default_db = str(DATA_DIR / "soil_monitor.db")
+    DB_PATH = os.getenv("SOIL_DB_PATH") or _get("storage", "db_path", default_db)
+    WAL_MODE = _as_bool(_get("storage", "wal_mode", "true"), True)
+    BATCH_FLUSH_SECONDS = _as_float(_get("storage", "batch_flush_seconds", "1.0"), 1.0, 0.2, 30.0)
+
+    ANALYTICS_ENABLED = _as_bool(_get("analytics", "enabled", "true"), True)
+    ANALYTICS_MAX_WORKERS = _as_int(_get("analytics", "max_workers", "2"), 2, 1, 4)
+    IRRIGATION_JUMP_PCT = _as_float(_get("analytics", "irrigation_jump_pct", "12.0"), 12.0, 3.0, 60.0)
+    SLOPE_LOOKBACK_HOURS = _as_int(_get("analytics", "slope_lookback_hours", "12"), 12, 2, 72)
+
+    WATCHDOG_ENABLED = _as_bool(_get("watchdog", "enabled", "true"), True)
+    WATCHDOG_CHECK_SECONDS = _as_int(_get("watchdog", "check_interval_seconds", "60"), 60, 10, 600)
+    STALE_MULTIPLIER = _as_float(_get("watchdog", "stale_multiplier", "2.5"), 2.5, 1.2, 12.0)
+    STALE_GRACE_SECONDS = _as_int(_get("watchdog", "stale_grace_seconds", "180"), 180, 30, 3600)
+
+    DASHBOARD_HOST = os.getenv("SOIL_DASHBOARD_HOST") or _get("dashboard", "host", "0.0.0.0")
+    DASHBOARD_PORT = _as_int(
+        os.getenv("PORT") or os.getenv("SOIL_DASHBOARD_PORT") or _get("dashboard", "port", "7124"),
+        7124,
+        1,
+        65535,
+    )
+    DASHBOARD_POLL_SECONDS = _as_int(_get("dashboard", "poll_seconds", "5"), 5, 2, 60)
+
+    STARTUP_PARMS_SHA256 = compute_file_sha256(path)
+    return path

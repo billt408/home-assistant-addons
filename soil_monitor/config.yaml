@@ -1,0 +1,36 @@
+name: Yard Soil Monitor
+version: "0.1.0"
+slug: soil_monitor
+description: "Multi-sensor ESP32 soil moisture monitor with SQLite storage, ProcessPool analytics, and React UI"
+url: "https://github.com/billt408/home-assistant-addons"
+arch:
+  - amd64
+  - armv7
+  - aarch64
+startup: application
+init: false
+ingress: true
+ingress_port: 7124
+panel_icon: mdi:sprout
+panel_title: Soil Monitor
+webui: "http://[HOST]:[PORT:7124]"
+ports:
+  7124/tcp: 7124
+options:
+  port: 7124
+  mqtt_host: core-mosquitto
+  mqtt_port: 1883
+  mqtt_username: mqtt_soil
+  mqtt_password: ""
+  mqtt_topic_prefix: tumi
+  timezone: America/Los_Angeles
+  retention_days: 90
+schema:
+  port: int
+  mqtt_host: str
+  mqtt_port: int
+  mqtt_username: str
+  mqtt_password: password
+  mqtt_topic_prefix: str
+  timezone: str
+  retention_days: int

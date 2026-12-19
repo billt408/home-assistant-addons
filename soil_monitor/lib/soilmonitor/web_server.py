@@ -1,0 +1,198 @@
+"""aiohttp Web Server serving compiled React UI (dist/) and /api/* routes for HA Ingress."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import mimetypes
+import random
+import time
+from pathlib import Path
+from typing import Callable, Optional
+
+from aiohttp import web
+
+from lib.soilmonitor import config as _cfg
+from lib.soilmonitor.parms_watcher import (
+    ParmsValidationError,
+    read_redacted_parms_ini,
+    save_parms_ini_with_secret_preservation,
+)
+
+
+class SoilWebServer:
+    """Async HTTP server compatible with Home Assistant Ingress & direct port access."""
+
+    provider = "WEB_ADMIN_PANEL"
+
+    def __init__(
+        self,
+        coordinator,
+        *,
+        host: str = "0.0.0.0",
+        port: int = 7124,
+        request_restart_fn: Optional[Callable[[str], bool]] = None,
+    ):
+        self.coordinator = coordinator
+        self.host = host
+        self.port = int(port)
+        self.request_restart_fn = request_restart_fn
+        self.ui_dist = _cfg.APP_ROOT / "ui" / "dist"
+
+    def create_app(self) -> web.Application:
+        app = web.Application(client_max_size=512 * 1024)
+        app.router.add_get("/api/health", self.handle_health)
+        app.router.add_get("/api/state", self.handle_state)
+        app.router.add_get("/api/history", self.handle_history)
+        app.router.add_get("/api/sensors", self.handle_list_sensors)
+        app.router.add_post("/api/sensors", self.handle_upsert_sensor)
+        app.router.add_put("/api/sensors/{device_id}", self.handle_upsert_sensor)
+        app.router.add_delete("/api/sensors/{device_id}", self.handle_delete_sensor)
+        app.router.add_get("/api/parms", self.handle_get_parms)
+        app.router.add_post("/api/parms", self.handle_save_parms)
+        app.router.add_get("/api/docs", self.handle_docs)
+        app.router.add_post("/api/restart", self.handle_restart)
+        app.router.add_post("/api/simulate", self.handle_simulate)
+        app.router.add_get("/", self.handle_index)
+        app.router.add_get("/{tail:.*}", self.handle_static_or_spa)
+        return app
+
+    async def handle_health(self, _request: web.Request) -> web.Response:
+        return web.json_response({"status": "ok", "version": _cfg.APP_VERSION, "run_id": self.coordinator.run_id})
+
+    async def handle_state(self, _request: web.Request) -> web.Response:
+        state = await self.coordinator.build_dashboard_state()
+        return web.json_response(state)
+
+    async def handle_history(self, request: web.Request) -> web.Response:
+        try:
+            hours = float(request.query.get("hours", "24"))
+        except ValueError:
+            hours = 24.0
+        raw_ids = request.query.get("device_ids", "")
+        ids = [d.strip() for d in raw_ids.split(",") if d.strip()] if raw_ids else None
+        hist = await asyncio.to_thread(self.coordinator.storage.query_history, device_ids=ids, hours=hours)
+        return web.json_response({"hours": hours, "series": hist})
+
+    async def handle_list_sensors(self, _request: web.Request) -> web.Response:
+        rows = await asyncio.to_thread(self.coordinator.storage.list_sensors, True)
+        return web.json_response({"sensors": rows})
+
+    async def handle_upsert_sensor(self, request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON body."}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"status": "error", "message": "Expected JSON object."}, status=400)
+        route_id = request.match_info.get("device_id")
+        if route_id:
+            payload["device_id"] = route_id
+        try:
+            saved = await asyncio.to_thread(self.coordinator.storage.upsert_sensor, payload)
+            return web.json_response({"status": "ok", "sensor": saved})
+        except ValueError as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        except Exception as exc:
+            logging.error("UPSERT_SENSOR_ERROR detail=%s", exc)
+            return web.json_response({"status": "error", "message": "Failed to save sensor."}, status=500)
+
+    async def handle_delete_sensor(self, request: web.Request) -> web.Response:
+        device_id = request.match_info.get("device_id", "")
+        purge = request.query.get("purge_history", "false").lower() == "true"
+        deleted = await asyncio.to_thread(self.coordinator.storage.delete_sensor, device_id, purge)
+        if not deleted:
+            return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
+        return web.json_response({"status": "ok", "deleted": device_id})
+
+    async def handle_get_parms(self, _request: web.Request) -> web.Response:
+        data = await asyncio.to_thread(read_redacted_parms_ini)
+        return web.json_response(data)
+
+    async def handle_save_parms(self, request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+            text = str(payload.get("content") or "")
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON body."}, status=400)
+        try:
+            res = await asyncio.to_thread(save_parms_ini_with_secret_preservation, text)
+            return web.json_response(res)
+        except ParmsValidationError as exc:
+            return web.json_response({"status": "error", "message": str(exc), "errors": exc.errors}, status=400)
+        except Exception as exc:
+            logging.error("SAVE_PARMS_ERROR detail=%s", exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    async def handle_docs(self, _request: web.Request) -> web.Response:
+        docs: list[dict[str, str]] = []
+        for candidate in ("DOCS.md", "README.md"):
+            fp = _cfg.APP_ROOT / candidate
+            if fp.is_file():
+                docs.append({"id": candidate, "title": candidate, "content": fp.read_text(encoding="utf-8", errors="replace")})
+        return web.json_response({"docs": docs})
+
+    async def handle_restart(self, _request: web.Request) -> web.Response:
+        if callable(self.request_restart_fn):
+            ok = bool(self.request_restart_fn("dashboard_request"))
+            return web.json_response({"status": "ok" if ok else "pending", "restarting": ok})
+        return web.json_response({"status": "error", "message": "Restart hook unavailable."}, status=500)
+
+    async def handle_simulate(self, request: web.Request) -> web.Response:
+        """Optional test helper to inject a sample uniform tumi/<id>/moisture reading."""
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        dev_id = str((payload or {}).get("device_id") or "moisture1").strip()
+        voltage = float((payload or {}).get("voltage") or round(random.uniform(1.15, 2.25), 3))
+        msg = {
+            "device_id": dev_id,
+            "chip": str((payload or {}).get("chip") or "XIAO ESP32-S3"),
+            "voltage": voltage,
+            "level": "moist",
+            "source": f"{dev_id.replace('-', '_')}_soil_moisture_raw",
+            "rssi_dbm": int((payload or {}).get("rssi_dbm") or random.randint(-76, -48)),
+            "ts": int(time.time()),
+            "topic": f"{_cfg.MQTT_TOPIC_PREFIX}/{dev_id}/moisture",
+            "raw_payload": json.dumps({"device_id": dev_id, "voltage": voltage}),
+        }
+        await self.coordinator.enqueue_mqtt_reading(msg)
+        return web.json_response({"status": "ok", "queued": msg})
+
+    async def handle_index(self, _request: web.Request) -> web.Response:
+        index_path = self.ui_dist / "index.html"
+        if index_path.is_file():
+            return web.FileResponse(index_path)
+        return web.Response(
+            text="Yard Soil Monitor backend running. Build ui/dist to serve frontend.",
+            content_type="text/plain",
+        )
+
+    async def handle_static_or_spa(self, request: web.Request) -> web.Response:
+        rel = request.match_info.get("tail", "").lstrip("/")
+        if rel.startswith("api/"):
+            return web.json_response({"status": "error", "message": "Unknown API endpoint."}, status=404)
+        candidate = (self.ui_dist / rel).resolve()
+        try:
+            dist_resolved = self.ui_dist.resolve()
+            if str(candidate).startswith(str(dist_resolved)) and candidate.is_file():
+                ctype, _ = mimetypes.guess_type(str(candidate))
+                return web.FileResponse(candidate, headers={"Content-Type": ctype or "application/octet-stream"})
+        except Exception:
+            pass
+        return await self.handle_index(request)
+
+    async def run(self) -> None:
+        app = self.create_app()
+        runner = web.AppRunner(app, access_log=None)
+        await runner.setup()
+        site = web.TCPSite(runner, self.host, self.port)
+        await site.start()
+        self.coordinator.set_connected(self.provider, True)
+        logging.info("WEB_ADMIN_LISTENING url=http://%s:%d dist=%s", self.host, self.port, self.ui_dist)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await runner.cleanup()
