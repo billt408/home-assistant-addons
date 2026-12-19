@@ -1,3 +1,6 @@
+# Global build args must appear before the first FROM so Buildx shares them across stages
+ARG BUILD_ARCH=aarch64
+
 # Stage 1: Compile React + TypeScript + Vite + Tailwind CSS UI
 FROM node:22-alpine AS ui-builder
 
@@ -8,8 +11,7 @@ COPY ui/ ./
 RUN npm run build
 
 # Stage 2: Home Assistant Python Runtime (with bashio & s6 support)
-ARG BUILD_FROM=ghcr.io/home-assistant/aarch64-base-python:3.12-alpine3.20
-FROM $BUILD_FROM
+FROM ghcr.io/home-assistant/${BUILD_ARCH}-base-python:3.12-alpine3.20
 
 WORKDIR /app
 
