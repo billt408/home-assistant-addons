@@ -3,8 +3,8 @@
   set -uo pipefail
   trap 'echo "ERROR on line $LINENO (command: $BASH_COMMAND)" >&2' ERR
 
-  WIN_USER="billt"
-  WIN_HOST="192.168.0.224"
+  WIN_USER="${WIN_USER:-billt}"
+  WIN_HOST="${WIN_HOST:-192.168.0.224}"
   WIN_COOKIE_PATH="C:/Users/${WIN_USER}/Downloads/ais-dev-2tg55vpwsdrxwx5mfbfhr3-385810160664.us-east1.run.app_cookies.txt"
 
   APP_URL="https://ais-dev-2tg55vpwsdrxwx5mfbfhr3-385810160664.us-east1.run.app"
@@ -14,14 +14,14 @@
 
   mkdir -p "${LOCAL_CACHE}" "$(dirname "${COOKIE_FILE}")"
 
-  echo "[1/4] Fetching cookies from Windows (${WIN_USER}@${WIN_HOST})..."
+  echo "[1/5] Fetching cookies from Windows (${WIN_USER}@${WIN_HOST})..."
   if ! scp -o ConnectTimeout=5 "${WIN_USER}@${WIN_HOST}:${WIN_COOKIE_PATH}" "${COOKIE_FILE}"; then
     echo "FAILED: scp could not reach ${WIN_HOST}." >&2
     exit 1
   fi
   chmod 600 "${COOKIE_FILE}"
 
-  echo "[2/4] Downloading release_files.txt..."
+  echo "[2/5] Downloading release_files.txt..."
   if ! curl -fsSL -b "${COOKIE_FILE}" "${APP_URL}/raw/release_files.txt" -o "${LOCAL_CACHE}/release_files.txt"; then
     echo "FAILED: Could not fetch ${APP_URL}/raw/release_files.txt." >&2
     exit 1
@@ -32,7 +32,7 @@
     exit 1
   fi
 
-  echo "[3/4] Downloading unique files listed in release_files.txt..."
+  echo "[3/5] Downloading unique files listed in release_files.txt..."
   mapfile -t FILES < <(grep -vE '^\s*$|^\[v' "${LOCAL_CACHE}/release_files.txt" | awk '!seen[$0]++')
 
   for rel_path in "${FILES[@]}"; do
@@ -45,7 +45,7 @@
     fi
   done
 
-  echo "[4/4] Building & running latest install_soil_monitor_addon.sh..."
+  echo "[4/5] Building & running latest install_soil_monitor_addon.sh..."
   INSTALLER="${LOCAL_CACHE}/install_soil_monitor_addon.sh"
   python3 - "${LOCAL_CACHE}/ha_addon/soil_monitor" "${INSTALLER}" <<'PYEOF'
 import pathlib, sys
@@ -75,7 +75,27 @@ PYEOF
   cd "${ADDON_REPO_DIR}" || exit 1
   bash "${INSTALLER}"
 
-  echo "Done! Current version:"
-  grep version soil_monitor/config.yaml
-  ls -la soil_monitor/Dockerfile
+  VERSION=$(sed -nE "s/^version:[[:space:]]*[\"']?([^\"'# ]+).*/\1/p" soil_monitor/config.yaml | head -n 1)
+  if [ -z "${VERSION}" ]; then
+    echo "FAILED: Could not read version from soil_monitor/config.yaml" >&2
+    exit 1
+  fi
+  TAG="v${VERSION}"
+
+  echo "[5/5] Committing, tagging (${TAG}), and pushing soil_monitor/ to GitHub..."
+  git add -A soil_monitor
+  if git diff --cached --quiet -- soil_monitor; then
+    echo "No changes in soil_monitor/ to commit."
+  else
+    git commit -m "Yard Soil Monitor ${TAG}"
+    git pull --rebase --autostash origin main
+    git push origin main
+  fi
+
+  if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+    git tag -a "${TAG}" -m "Yard Soil Monitor ${TAG}"
+  fi
+  git push origin "${TAG}"
+
+  echo "Done! Pushed and tagged ${TAG}."
 )
