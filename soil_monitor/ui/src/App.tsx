@@ -208,13 +208,18 @@ function formatRelativeAge(seconds: number | null): string {
   return `${(seconds / 86400).toFixed(1)}d ago`;
 }
 
-function formatClock(ts: number): string {
-  return new Date(ts * 1000).toLocaleString(undefined, {
+function formatClock(ts: number, timeZone?: string): string {
+  const opts: Intl.DateTimeFormatOptions = {
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
-  });
+  };
+  try {
+    return new Date(ts * 1000).toLocaleString(undefined, timeZone ? { ...opts, timeZone } : opts);
+  } catch {
+    return new Date(ts * 1000).toLocaleString(undefined, opts);
+  }
 }
 
 function formatLiveDateTime(ms: number, timeZone?: string): string {
@@ -709,8 +714,9 @@ export function App() {
       .filter((entry) => entry.points.length > 0);
 
     const allTs = seriesList.flatMap((e) => e.points.map((p) => p.ts));
-    const minTs = allTs.length ? Math.min(...allTs) : Math.floor(Date.now() / 1000) - hours * 3600;
-    const maxTs = allTs.length ? Math.max(...allTs) : Math.floor(Date.now() / 1000);
+    const wallNowSec = Math.max(Math.floor(nowMs / 1000), state?.server_ts ?? 0);
+    const maxTs = allTs.length ? Math.max(wallNowSec, ...allTs) : wallNowSec;
+    const minTs = maxTs - hours * 3600;
     const tsSpan = Math.max(60, maxTs - minTs);
 
     const yMin = metric === 'moisture_pct' ? 0 : 0.6;
@@ -724,7 +730,10 @@ export function App() {
     const plotW = width - padL - padR;
     const plotH = height - padT - padB;
 
-    const toX = (ts: number) => padL + ((ts - minTs) / tsSpan) * plotW;
+    const toX = (ts: number) => {
+      const clampedTs = Math.max(minTs, Math.min(maxTs, ts));
+      return padL + ((clampedTs - minTs) / tsSpan) * plotW;
+    };
     const toY = (val: number) => {
       const clamped = Math.max(yMin, Math.min(yMax, val));
       return padT + plotH - ((clamped - yMin) / (yMax - yMin)) * plotH;
@@ -750,7 +759,7 @@ export function App() {
       toX,
       toY,
     };
-  }, [state?.sensors, sensorStyleMap, hiddenNodes, history, metric, hours]);
+  }, [state?.sensors, state?.server_ts, sensorStyleMap, hiddenNodes, history, metric, hours, nowMs]);
 
   const hoverTs =
     hoverIdx !== null && chartModel.uniqueSortedTs[hoverIdx] !== undefined
@@ -771,8 +780,9 @@ export function App() {
       .filter((entry) => entry.points.length > 0);
 
     const allTs = seriesList.flatMap((e) => e.points.map((p) => p.ts));
-    const minTs = allTs.length ? Math.min(...allTs) : Math.floor(Date.now() / 1000) - batteryHours * 3600;
-    const maxTs = allTs.length ? Math.max(...allTs) : Math.floor(Date.now() / 1000);
+    const wallNowSec = Math.max(Math.floor(nowMs / 1000), state?.server_ts ?? 0);
+    const maxTs = allTs.length ? Math.max(wallNowSec, ...allTs) : wallNowSec;
+    const minTs = maxTs - batteryHours * 3600;
     const tsSpan = Math.max(60, maxTs - minTs);
 
     const yMin = batteryMetric === 'battery_pct' ? 0 : 3.2;
@@ -786,7 +796,10 @@ export function App() {
     const plotW = width - padL - padR;
     const plotH = height - padT - padB;
 
-    const toX = (ts: number) => padL + ((ts - minTs) / tsSpan) * plotW;
+    const toX = (ts: number) => {
+      const clampedTs = Math.max(minTs, Math.min(maxTs, ts));
+      return padL + ((clampedTs - minTs) / tsSpan) * plotW;
+    };
     const toY = (val: number) => {
       const clamped = Math.max(yMin, Math.min(yMax, val));
       return padT + plotH - ((clamped - yMin) / (yMax - yMin)) * plotH;
@@ -812,7 +825,7 @@ export function App() {
       toX,
       toY,
     };
-  }, [state?.sensors, sensorStyleMap, hiddenBatteryNodes, batteryHistory, batteryMetric, batteryHours]);
+  }, [state?.sensors, state?.server_ts, sensorStyleMap, hiddenBatteryNodes, batteryHistory, batteryMetric, batteryHours, nowMs]);
 
   const batteryHoverTs =
     batteryHoverIdx !== null && batteryChartModel.uniqueSortedTs[batteryHoverIdx] !== undefined
@@ -1199,6 +1212,8 @@ export function App() {
                         return `${idx === 0 ? 'M' : 'L'} ${chartModel.toX(p.ts).toFixed(1)} ${chartModel.toY(val).toFixed(1)}`;
                       })
                       .join(' ');
+                    const lastPt = points[points.length - 1];
+                    const lastVal = lastPt ? (metric === 'moisture_pct' ? lastPt.moisture_pct! : lastPt.voltage!) : null;
                     return (
                       <g key={sensor.device_id}>
                         <path
@@ -1210,6 +1225,16 @@ export function App() {
                           strokeLinejoin="round"
                           strokeDasharray={style.dashArray}
                         />
+                        {lastPt && lastVal !== null && (
+                          <circle
+                            cx={chartModel.toX(lastPt.ts)}
+                            cy={chartModel.toY(lastVal)}
+                            r="3"
+                            fill={style.color}
+                            stroke="#ffffff"
+                            strokeWidth="1.2"
+                          />
+                        )}
                       </g>
                     );
                   })}
@@ -1228,7 +1253,7 @@ export function App() {
 
                   {/* X-axis start/end timestamps */}
                   <text x={chartModel.padL} y={chartModel.height - 8} className="fill-slate-500 text-[10px] font-mono">
-                    {formatClock(chartModel.minTs)}
+                    {formatClock(chartModel.minTs, state?.timezone)}
                   </text>
                   <text
                     x={chartModel.width - chartModel.padR}
@@ -1236,7 +1261,7 @@ export function App() {
                     textAnchor="end"
                     className="fill-slate-500 text-[10px] font-mono"
                   >
-                    {formatClock(chartModel.maxTs)}
+                    {formatClock(chartModel.maxTs, state?.timezone)}
                   </text>
                 </svg>
               </div>
@@ -1264,7 +1289,7 @@ export function App() {
                 </div>
                 {hoverTs !== null && (
                   <span className="font-mono text-slate-600 tabular-nums">
-                    Cursor: {formatClock(hoverTs)}
+                    Cursor: {formatClock(hoverTs, state?.timezone)}
                   </span>
                 )}
               </div>
@@ -1409,6 +1434,8 @@ export function App() {
                         return `${idx === 0 ? 'M' : 'L'} ${batteryChartModel.toX(p.ts).toFixed(1)} ${batteryChartModel.toY(val).toFixed(1)}`;
                       })
                       .join(' ');
+                    const lastPt = points[points.length - 1];
+                    const lastVal = lastPt ? (batteryMetric === 'battery_pct' ? lastPt.battery_pct! : lastPt.battery_v!) : null;
                     return (
                       <g key={sensor.device_id}>
                         <path
@@ -1420,6 +1447,16 @@ export function App() {
                           strokeLinejoin="round"
                           strokeDasharray={style.dashArray}
                         />
+                        {lastPt && lastVal !== null && (
+                          <circle
+                            cx={batteryChartModel.toX(lastPt.ts)}
+                            cy={batteryChartModel.toY(lastVal)}
+                            r="3"
+                            fill={style.color}
+                            stroke="#ffffff"
+                            strokeWidth="1.2"
+                          />
+                        )}
                       </g>
                     );
                   })}
@@ -1436,7 +1473,7 @@ export function App() {
                   )}
 
                   <text x={batteryChartModel.padL} y={batteryChartModel.height - 8} className="fill-slate-500 text-[10px] font-mono">
-                    {formatClock(batteryChartModel.minTs)}
+                    {formatClock(batteryChartModel.minTs, state?.timezone)}
                   </text>
                   <text
                     x={batteryChartModel.width - batteryChartModel.padR}
@@ -1444,7 +1481,7 @@ export function App() {
                     textAnchor="end"
                     className="fill-slate-500 text-[10px] font-mono"
                   >
-                    {formatClock(batteryChartModel.maxTs)}
+                    {formatClock(batteryChartModel.maxTs, state?.timezone)}
                   </text>
                 </svg>
               </div>
@@ -1476,7 +1513,7 @@ export function App() {
                 </div>
                 {batteryHoverTs !== null && (
                   <span className="font-mono text-slate-600 tabular-nums">
-                    Cursor: {formatClock(batteryHoverTs)}
+                    Cursor: {formatClock(batteryHoverTs, state?.timezone)}
                   </span>
                 )}
               </div>
