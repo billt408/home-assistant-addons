@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import sqlite3
@@ -156,6 +157,28 @@ class SoilStorage:
                 cur.execute("ALTER TABLE discovered_unregistered ADD COLUMN last_battery_pct REAL;")
             if "last_battery_v" not in unreg_cols:
                 cur.execute("ALTER TABLE discovered_unregistered ADD COLUMN last_battery_v REAL;")
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS alert_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    device_id TEXT NOT NULL,
+                    friendly_name TEXT NOT NULL DEFAULT '',
+                    zone TEXT NOT NULL DEFAULT '',
+                    provider TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    is_test INTEGER NOT NULL DEFAULT 0,
+                    moisture_pct REAL,
+                    dry_alert_pct REAL,
+                    voltage REAL,
+                    recipients_json TEXT NOT NULL DEFAULT '[]',
+                    sent_json TEXT NOT NULL DEFAULT '[]',
+                    errors_json TEXT NOT NULL DEFAULT '[]',
+                    message_body TEXT NOT NULL DEFAULT ''
+                );
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_alert_logs_ts ON alert_logs(ts DESC, id DESC);")
             self._conn.commit()
 
     def close(self) -> None:
@@ -565,19 +588,142 @@ class SoilStorage:
                 out[dev_id] = [dict(r) for r in rows]
             return out
 
-    def prune_old_readings(self, retention_days: int) -> int:
+    def insert_alert_log(
+        self,
+        *,
+        device_id: str,
+        friendly_name: str = "",
+        zone: str = "",
+        provider: str,
+        status: str,
+        is_test: bool = False,
+        moisture_pct: Optional[float] = None,
+        dry_alert_pct: Optional[float] = None,
+        voltage: Optional[float] = None,
+        recipients: Optional[list[str]] = None,
+        sent: Optional[list[str]] = None,
+        errors: Optional[list[str]] = None,
+        message_body: str = "",
+        ts: Optional[int] = None,
+    ) -> int:
+        eff_ts = int(ts) if ts and int(ts) > 1_600_000_000 else int(time.time())
+        clean_id = str(device_id or "").strip() or "unknown"
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO alert_logs (
+                    ts, device_id, friendly_name, zone, provider, status, is_test,
+                    moisture_pct, dry_alert_pct, voltage,
+                    recipients_json, sent_json, errors_json, message_body
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    eff_ts,
+                    clean_id,
+                    str(friendly_name or clean_id)[:120],
+                    str(zone or "")[:80],
+                    str(provider or "twilio")[:32],
+                    str(status or "ok")[:24],
+                    1 if is_test else 0,
+                    float(moisture_pct) if moisture_pct is not None else None,
+                    float(dry_alert_pct) if dry_alert_pct is not None else None,
+                    float(voltage) if voltage is not None else None,
+                    json.dumps(list(recipients or [])),
+                    json.dumps(list(sent or [])),
+                    json.dumps(list(errors or [])),
+                    str(message_body or "")[:2000],
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def query_alert_logs(
+        self,
+        *,
+        limit: int = 200,
+        days: Optional[int] = None,
+        device_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        eff_limit = max(1, min(1000, int(limit)))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if days is not None and int(days) > 0:
+            cutoff = int(time.time() - int(days) * 86400)
+            clauses.append("ts >= ?")
+            params.append(cutoff)
+        if device_id and str(device_id).strip():
+            clauses.append("device_id = ?")
+            params.append(str(device_id).strip())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            total_count = int(
+                self._conn.execute(
+                    f"SELECT COUNT(*) FROM alert_logs {where_sql};",
+                    params,
+                ).fetchone()[0]
+            )
+            rows = self._conn.execute(
+                f"""
+                SELECT
+                    id, ts, device_id, friendly_name, zone, provider, status, is_test,
+                    moisture_pct, dry_alert_pct, voltage,
+                    recipients_json, sent_json, errors_json, message_body
+                FROM alert_logs
+                {where_sql}
+                ORDER BY ts DESC, id DESC
+                LIMIT ?;
+                """,
+                [*params, eff_limit],
+            ).fetchall()
+
+        entries: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["is_test"] = bool(item.get("is_test"))
+            for src_key, dst_key in (
+                ("recipients_json", "recipients"),
+                ("sent_json", "sent"),
+                ("errors_json", "errors"),
+            ):
+                raw_val = item.pop(src_key, "[]")
+                try:
+                    parsed = json.loads(raw_val) if raw_val else []
+                    item[dst_key] = parsed if isinstance(parsed, list) else []
+                except Exception:
+                    item[dst_key] = []
+            entries.append(item)
+        return {"entries": entries, "total_count": total_count}
+
+    def prune_alert_logs(self, retention_days: int) -> int:
+        cutoff = int(time.time() - max(1, int(retention_days)) * 86400)
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM alert_logs WHERE ts < ?", (cutoff,))
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def prune_old_readings(
+        self,
+        retention_days: int,
+        alert_log_retention_days: Optional[int] = None,
+    ) -> int:
         cutoff = int(time.time() - max(7, int(retention_days)) * 86400)
         with self._lock:
             cur1 = self._conn.execute("DELETE FROM readings WHERE ts < ?", (cutoff,))
             cur2 = self._conn.execute("DELETE FROM battery_readings WHERE ts < ?", (cutoff,))
+            cur3_count = 0
+            if alert_log_retention_days is not None:
+                alert_cutoff = int(time.time() - max(1, int(alert_log_retention_days)) * 86400)
+                cur3 = self._conn.execute("DELETE FROM alert_logs WHERE ts < ?", (alert_cutoff,))
+                cur3_count = int(cur3.rowcount or 0)
             self._conn.commit()
-            return int((cur1.rowcount or 0) + (cur2.rowcount or 0))
+            return int((cur1.rowcount or 0) + (cur2.rowcount or 0) + cur3_count)
 
     def db_stats(self) -> dict[str, Any]:
         with self._lock:
             s_cnt = self._conn.execute("SELECT COUNT(*) FROM sensors").fetchone()[0]
             r_cnt = self._conn.execute("SELECT COUNT(*) FROM readings").fetchone()[0]
             b_cnt = self._conn.execute("SELECT COUNT(*) FROM battery_readings").fetchone()[0]
+            a_cnt = self._conn.execute("SELECT COUNT(*) FROM alert_logs").fetchone()[0]
             u_cnt = self._conn.execute("SELECT COUNT(*) FROM discovered_unregistered").fetchone()[0]
         try:
             size_kb = round(self.db_path.stat().st_size / 1024.0, 1)
@@ -587,6 +733,7 @@ class SoilStorage:
             "sensors_count": int(s_cnt),
             "readings_count": int(r_cnt),
             "battery_readings_count": int(b_cnt),
+            "alert_logs_count": int(a_cnt),
             "unregistered_count": int(u_cnt),
             "db_size_kb": size_kb,
             "checked_at_utc": datetime.now(timezone.utc).isoformat(),

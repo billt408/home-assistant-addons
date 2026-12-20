@@ -58,6 +58,7 @@ class SoilWebServer:
         app.router.add_post("/api/parms", self.handle_save_parms)
         app.router.add_get("/api/sms-alerts", self.handle_get_sms_alerts)
         app.router.add_put("/api/sms-alerts", self.handle_save_sms_alerts)
+        app.router.add_get("/api/sms-alerts/logs", self.handle_get_sms_alert_logs)
         app.router.add_post("/api/sms-alerts/test", self.handle_test_sms_alert)
         app.router.add_get("/api/docs", self.handle_docs)
         app.router.add_post("/api/restart", self.handle_restart)
@@ -178,6 +179,13 @@ class SoilWebServer:
             return web.json_response({"status": "error", "message": str(exc)}, status=400)
         try:
             saved = await asyncio.to_thread(save_sms_alerts_config, payload)
+            try:
+                await asyncio.to_thread(
+                    self.coordinator.storage.prune_alert_logs,
+                    _cfg.SMS_ALERT_LOG_RETENTION_DAYS,
+                )
+            except Exception as prune_exc:
+                logging.warning("ALERT_LOG_PRUNE_ON_SAVE_ERROR detail=%s", prune_exc)
             if self.coordinator.sms_worker is not None:
                 self.coordinator.set_connected(
                     "SMS_ALERTER",
@@ -189,6 +197,38 @@ class SoilWebServer:
             return web.json_response({"status": "error", "message": str(exc)}, status=400)
         except Exception as exc:
             logging.error("SAVE_SMS_ALERTS_ERROR detail=%s", exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    async def handle_get_sms_alert_logs(self, request: web.Request) -> web.Response:
+        try:
+            limit = int(request.query.get("limit", "200"))
+        except ValueError:
+            limit = 200
+        days: Optional[int] = None
+        if request.query.get("days"):
+            try:
+                days = max(1, int(request.query["days"]))
+            except ValueError:
+                days = None
+        device_id = request.query.get("device_id", "").strip() or None
+        try:
+            data = await asyncio.to_thread(
+                self.coordinator.storage.query_alert_logs,
+                limit=limit,
+                days=days,
+                device_id=device_id,
+            )
+            return web.json_response(
+                {
+                    "status": "ok",
+                    "logs": data["entries"],
+                    "total_count": data["total_count"],
+                    "retention_days": int(_cfg.SMS_ALERT_LOG_RETENTION_DAYS),
+                    "timezone": _cfg.DISPLAY_TZ_NAME,
+                }
+            )
+        except Exception as exc:
+            logging.error("GET_SMS_ALERT_LOGS_ERROR detail=%s", exc)
             return web.json_response({"status": "error", "message": str(exc)}, status=500)
 
     async def handle_test_sms_alert(self, request: web.Request) -> web.Response:
@@ -290,7 +330,10 @@ class SoilWebServer:
     async def handle_index(self, _request: web.Request) -> web.Response:
         index_path = self.ui_dist / "index.html"
         if index_path.is_file():
-            return web.FileResponse(index_path)
+            return web.FileResponse(
+                index_path,
+                headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+            )
         return web.Response(
             text="Yard Soil Monitor backend running. Build ui/dist to serve frontend.",
             content_type="text/plain",

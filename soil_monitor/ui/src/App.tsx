@@ -7,6 +7,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  ScrollText,
   Trash2,
   X,
 } from 'lucide-react';
@@ -108,6 +109,7 @@ export interface DashboardState {
     cooldown_hours?: number;
     send_window?: string;
     send_window_timezone?: string;
+    alert_log_retention_days?: number;
     in_send_window?: boolean;
     alerts_sent_count: number;
     last_alert_ts?: number | null;
@@ -117,11 +119,31 @@ export interface DashboardState {
   db_stats: {
     sensors_count: number;
     readings_count: number;
+    battery_readings_count?: number;
+    alert_logs_count?: number;
     unregistered_count: number;
     db_size_kb: number;
   };
   sensors: SensorRow[];
   unregistered: UnregisteredNode[];
+}
+
+export interface AlertLogEntry {
+  id: number;
+  ts: number;
+  device_id: string;
+  friendly_name: string;
+  zone: string;
+  provider: string;
+  status: string;
+  is_test: boolean;
+  moisture_pct: number | null;
+  dry_alert_pct: number | null;
+  voltage: number | null;
+  recipients: string[];
+  sent: string[];
+  errors: string[];
+  message_body: string;
 }
 
 export interface SmsAlertsConfig {
@@ -132,6 +154,7 @@ export interface SmsAlertsConfig {
   hysteresis_pct: number;
   send_window: string;
   send_window_timezone: string;
+  alert_log_retention_days: number;
   twilio_account_sid: string;
   twilio_auth_token: string;
   twilio_from_number: string;
@@ -272,6 +295,7 @@ export function App() {
     hysteresis_pct: 5,
     send_window: '09:00-19:00',
     send_window_timezone: 'America/Los_Angeles',
+    alert_log_retention_days: 90,
     twilio_account_sid: '',
     twilio_auth_token: '',
     twilio_from_number: '',
@@ -287,6 +311,14 @@ export function App() {
   const [smsBusy, setSmsBusy] = useState(false);
   const [resettingCooldownId, setResettingCooldownId] = useState<string | null>(null);
   const [smsTestOutput, setSmsTestOutput] = useState<string | null>(null);
+  const [alertLogsModalOpen, setAlertLogsModalOpen] = useState(false);
+  const [alertLogs, setAlertLogs] = useState<AlertLogEntry[]>([]);
+  const [alertLogsTotal, setAlertLogsTotal] = useState(0);
+  const [alertLogsRetentionDays, setAlertLogsRetentionDays] = useState(90);
+  const [alertLogsLoading, setAlertLogsLoading] = useState(false);
+  const [alertLogsFilter, setAlertLogsFilter] = useState<'all' | 'sent' | 'errors'>('all');
+  const [alertLogsDeviceFilter, setAlertLogsDeviceFilter] = useState<string>('ALL');
+  const [expandedLogId, setExpandedLogId] = useState<number | null>(null);
 
   const notify = useCallback((kind: 'ok' | 'err', text: string) => {
     setToast({ kind, text });
@@ -495,6 +527,32 @@ export function App() {
     }
   };
 
+  const fetchAlertLogs = useCallback(async (deviceId?: string) => {
+    setAlertLogsLoading(true);
+    try {
+      const qs = new URLSearchParams({ limit: '250' });
+      const targetDev = deviceId ?? alertLogsDeviceFilter;
+      if (targetDev && targetDev !== 'ALL') {
+        qs.set('device_id', targetDev);
+      }
+      const res = await fetch(`api/sms-alerts/logs?${qs.toString()}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      setAlertLogs(Array.isArray(json.logs) ? json.logs : []);
+      setAlertLogsTotal(Number(json.total_count ?? 0));
+      setAlertLogsRetentionDays(Number(json.retention_days ?? 90));
+    } catch {
+      notify('err', 'Could not load sent alert log entries');
+    } finally {
+      setAlertLogsLoading(false);
+    }
+  }, [alertLogsDeviceFilter, notify]);
+
+  const handleOpenAlertLogs = useCallback(async () => {
+    setAlertLogsModalOpen(true);
+    await fetchAlertLogs();
+  }, [fetchAlertLogs]);
+
   const handleOpenSmsAlerts = async () => {
     setSmsTestOutput(null);
     try {
@@ -509,6 +567,7 @@ export function App() {
         hysteresis_pct: Number(json.hysteresis_pct ?? 5),
         send_window: json.send_window || '09:00-19:00',
         send_window_timezone: json.send_window_timezone || 'America/Los_Angeles',
+        alert_log_retention_days: Number(json.alert_log_retention_days ?? 90),
         twilio_account_sid: json.twilio_account_sid || '',
         twilio_auth_token: json.twilio_auth_token || '',
         twilio_from_number: json.twilio_from_number || '',
@@ -779,6 +838,13 @@ export function App() {
             </button>
             <button
               type="button"
+              onClick={handleOpenAlertLogs}
+              className="py-1 border-b-2 border-transparent hover:text-slate-900 hover:border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Alert Log
+            </button>
+            <button
+              type="button"
               onClick={handleOpenParms}
               className="py-1 border-b-2 border-transparent hover:text-slate-900 hover:border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
@@ -895,6 +961,14 @@ export function App() {
             >
               <MessageSquare className="w-3.5 h-3.5" />
               Text Alerts
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenAlertLogs}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+            >
+              <ScrollText className="w-3.5 h-3.5" />
+              Alert Log{state?.db_stats?.alert_logs_count ? ` (${state.db_stats.alert_logs_count})` : ''}
             </button>
             <button
               type="button"
@@ -2088,7 +2162,7 @@ export function App() {
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block font-medium text-slate-700 mb-1">Repeat Cooldown (hours)</label>
                   <input
@@ -2106,6 +2180,23 @@ export function App() {
                     step="1"
                     value={smsDraft.hysteresis_pct}
                     onChange={(e) => setSmsDraft((p) => ({ ...p, hysteresis_pct: parseFloat(e.target.value) || 5 }))}
+                    className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Alert Log Retention (days)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={3650}
+                    step="1"
+                    value={smsDraft.alert_log_retention_days}
+                    onChange={(e) =>
+                      setSmsDraft((p) => ({
+                        ...p,
+                        alert_log_retention_days: Math.max(1, Math.min(3650, parseInt(e.target.value, 10) || 90)),
+                      }))
+                    }
                     className="w-full rounded border border-slate-300 px-2.5 py-1.5 font-mono"
                   />
                 </div>
@@ -2257,14 +2348,26 @@ State: DRY | Chip: XIAO ESP32-S3 | RSSI: -58 dBm`}
             )}
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
-              <button
-                type="button"
-                disabled={smsBusy || smsDraft.recipients.length === 0}
-                onClick={() => handleSendTestSms()}
-                className="px-3.5 py-1.5 text-xs font-medium text-cyan-800 bg-cyan-50 border border-cyan-300 rounded-md hover:bg-cyan-100 disabled:opacity-50 cursor-pointer"
-              >
-                Save &amp; Send Test to All
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={smsBusy || smsDraft.recipients.length === 0}
+                  onClick={() => handleSendTestSms()}
+                  className="px-3.5 py-1.5 text-xs font-medium text-cyan-800 bg-cyan-50 border border-cyan-300 rounded-md hover:bg-cyan-100 disabled:opacity-50 cursor-pointer"
+                >
+                  Save &amp; Send Test to All
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSmsModalOpen(false);
+                    handleOpenAlertLogs();
+                  }}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
+                >
+                  View Alert Log
+                </button>
+              </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
@@ -2283,6 +2386,209 @@ State: DRY | Chip: XIAO ESP32-S3 | RSSI: -58 dBm`}
               </div>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Sent Alert Log Viewer Modal */}
+      {alertLogsModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-lg max-w-5xl w-full p-5 space-y-4 shadow-xl max-h-[92vh] flex flex-col">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-base font-semibold text-slate-900 flex items-center gap-2">
+                  <ScrollText className="w-4 h-4 text-cyan-700" />
+                  Sent Alert Log
+                </h3>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-0.5 tabular-nums">
+                  <span>{alertLogsTotal} stored entr{alertLogsTotal === 1 ? 'y' : 'ies'}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>Retained {alertLogsRetentionDays} day{alertLogsRetentionDays === 1 ? '' : 's'}</span>
+                  <span aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAlertLogsModalOpen(false);
+                      handleOpenSmsAlerts();
+                    }}
+                    className="text-cyan-700 hover:text-cyan-900 font-medium cursor-pointer"
+                  >
+                    Change retention
+                  </button>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAlertLogsModalOpen(false)}
+                className="text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
+                {(
+                  [
+                    { id: 'all', label: 'All' },
+                    { id: 'sent', label: 'Sent' },
+                    { id: 'errors', label: 'Errors' },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setAlertLogsFilter(tab.id)}
+                    className={`px-3 py-1 rounded cursor-pointer transition-colors ${
+                      alertLogsFilter === tab.id ? 'bg-white font-medium text-slate-900 shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-2">
+                <select
+                  value={alertLogsDeviceFilter}
+                  onChange={(e) => {
+                    const nextDev = e.target.value;
+                    setAlertLogsDeviceFilter(nextDev);
+                    fetchAlertLogs(nextDev);
+                  }}
+                  className="rounded border border-slate-300 px-2.5 py-1.5 bg-white text-xs"
+                >
+                  <option value="ALL">All Sensors</option>
+                  {(state?.sensors || []).map((s) => (
+                    <option key={s.device_id} value={s.device_id}>
+                      {s.friendly_name} ({s.device_id})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={alertLogsLoading}
+                  onClick={() => fetchAlertLogs()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${alertLogsLoading ? 'animate-spin' : ''}`} />
+                  Refresh
+                </button>
+              </div>
+            </div>
+
+            {(() => {
+              const visibleLogs = alertLogs.filter((entry) => {
+                if (alertLogsFilter === 'sent') return entry.status === 'ok' || entry.status === 'partial';
+                if (alertLogsFilter === 'errors') return entry.status === 'error' || entry.errors.length > 0;
+                return true;
+              });
+              return (
+                <div className="flex-1 overflow-auto border border-slate-200 rounded-md">
+                  {alertLogsLoading && visibleLogs.length === 0 ? (
+                    <div className="p-6 text-xs text-slate-500">Loading alert log entries...</div>
+                  ) : visibleLogs.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-500 space-y-1">
+                      <p className="text-sm font-medium text-slate-700">No alert log entries match this filter</p>
+                      <p>Automatic dry-soil texts and manual test alerts are recorded here automatically.</p>
+                    </div>
+                  ) : (
+                    <table className="w-full text-left border-collapse text-xs">
+                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
+                        <tr>
+                          <th className="py-2.5 px-3 font-semibold">Date / Time</th>
+                          <th className="py-2.5 px-3 font-semibold">Sensor</th>
+                          <th className="py-2.5 px-3 font-semibold">Type</th>
+                          <th className="py-2.5 px-3 font-semibold text-right">Moisture</th>
+                          <th className="py-2.5 px-3 font-semibold">Provider &amp; Recipients</th>
+                          <th className="py-2.5 px-3 font-semibold">Status</th>
+                          <th className="py-2.5 px-3 font-semibold text-right">Message</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {visibleLogs.map((entry) => {
+                          const isExpanded = expandedLogId === entry.id;
+                          const statusClass =
+                            entry.status === 'ok'
+                              ? 'text-emerald-700 font-semibold'
+                              : entry.status === 'partial'
+                              ? 'text-amber-700 font-semibold'
+                              : 'text-rose-700 font-semibold';
+                          return (
+                            <React.Fragment key={entry.id}>
+                              <tr className="hover:bg-slate-50/75 align-top">
+                                <td className="py-2.5 px-3 font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                                  {formatLiveDateTime(entry.ts * 1000, state?.timezone)}
+                                </td>
+                                <td className="py-2.5 px-3">
+                                  <div className="font-medium text-slate-900">{entry.friendly_name || entry.device_id}</div>
+                                  <div className="text-[11px] font-mono text-slate-500">
+                                    {entry.device_id}{entry.zone ? ` · ${entry.zone}` : ''}
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
+                                  {entry.is_test ? 'Manual Test' : 'Dry Alert'}
+                                </td>
+                                <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">
+                                  <div>{entry.moisture_pct !== null ? `${entry.moisture_pct.toFixed(1)}%` : '--'}</div>
+                                  <div className="text-[10px] text-slate-500">
+                                    {entry.voltage !== null ? `${entry.voltage.toFixed(3)}V` : ''}
+                                  </div>
+                                </td>
+                                <td className="py-2.5 px-3">
+                                  <div className="font-mono text-slate-800">
+                                    {entry.provider} · {entry.sent.length}/{entry.recipients.length} sent
+                                  </div>
+                                  <div className="text-[11px] font-mono text-slate-500 truncate max-w-[240px]">
+                                    {(entry.sent.length ? entry.sent : entry.recipients).join(', ') || '--'}
+                                  </div>
+                                </td>
+                                <td className={`py-2.5 px-3 uppercase tracking-wide text-[11px] whitespace-nowrap ${statusClass}`}>
+                                  {entry.status === 'ok' ? 'SENT' : entry.status === 'partial' ? 'PARTIAL' : 'FAILED'}
+                                </td>
+                                <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => setExpandedLogId(isExpanded ? null : entry.id)}
+                                    className="text-cyan-700 hover:text-cyan-900 font-medium cursor-pointer"
+                                  >
+                                    {isExpanded ? 'Hide' : 'Details'}
+                                  </button>
+                                </td>
+                              </tr>
+                              {isExpanded && (
+                                <tr className="bg-slate-50/70">
+                                  <td colSpan={7} className="px-4 py-3 space-y-2">
+                                    {entry.errors.length > 0 && (
+                                      <div className="p-2 rounded border border-rose-200 bg-rose-50 text-rose-900 font-mono text-[11px]">
+                                        Errors: {entry.errors.join(' | ')}
+                                      </div>
+                                    )}
+                                    <pre className="p-3 rounded bg-slate-950 text-slate-100 font-mono text-[11px] leading-relaxed whitespace-pre-wrap">
+                                      {entry.message_body || '(no message body captured)'}
+                                    </pre>
+                                  </td>
+                                </tr>
+                              )}
+                            </React.Fragment>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              );
+            })()}
+
+            <div className="flex justify-end pt-1">
+              <button
+                type="button"
+                onClick={() => setAlertLogsModalOpen(false)}
+                className="px-4 py-1.5 text-xs font-medium text-white bg-slate-900 rounded-md hover:bg-slate-800 cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

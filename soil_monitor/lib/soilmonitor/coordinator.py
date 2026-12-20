@@ -115,9 +115,18 @@ class SoilCoordinator:
             if now_mono - last_prune > 3600.0:
                 last_prune = now_mono
                 try:
-                    pruned = await asyncio.to_thread(self.storage.prune_old_readings, _cfg.RETENTION_DAYS)
+                    pruned = await asyncio.to_thread(
+                        self.storage.prune_old_readings,
+                        _cfg.RETENTION_DAYS,
+                        _cfg.SMS_ALERT_LOG_RETENTION_DAYS,
+                    )
                     if pruned > 0:
-                        logging.info("SQLITE_RETENTION_PRUNED rows=%d retention_days=%d", pruned, _cfg.RETENTION_DAYS)
+                        logging.info(
+                            "SQLITE_RETENTION_PRUNED rows=%d reading_days=%d alert_log_days=%d",
+                            pruned,
+                            _cfg.RETENTION_DAYS,
+                            _cfg.SMS_ALERT_LOG_RETENTION_DAYS,
+                        )
                 except Exception as exc:
                     logging.warning("SQLITE_PRUNE_ERROR detail=%s", exc)
 

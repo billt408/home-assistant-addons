@@ -128,6 +128,7 @@ class SmsAlerterWorker:
             "hysteresis_pct": _cfg.SMS_HYSTERESIS_PCT,
             "send_window": _cfg.SMS_SEND_WINDOW,
             "send_window_timezone": _cfg.SMS_SEND_WINDOW_TZ_NAME,
+            "alert_log_retention_days": int(_cfg.SMS_ALERT_LOG_RETENTION_DAYS),
             "in_send_window": self.is_within_send_window(),
             "alerts_sent_count": self.alerts_sent_count,
             "last_alert_ts": self.last_alert_ts,
@@ -397,19 +398,48 @@ class SmsAlerterWorker:
 
         body = format_dry_alert_message(outcome, is_test=is_test)
         provider = _cfg.SMS_PROVIDER
-        if provider == "twilio":
-            result = await self._send_via_twilio(recipients, body)
-        elif provider == "email_sms":
-            subj = f"DRY SOIL: {outcome.get('zone', 'Garden')} - {outcome.get('friendly_name', outcome.get('device_id'))}"
-            result = await asyncio.to_thread(self._send_via_email_sms_sync, recipients, subj, body)
-        elif provider == "webhook":
-            result = await self._send_via_webhook(recipients, body, outcome)
-        else:
-            raise ValueError(f"Unsupported SMS provider: {provider}")
-
-        sent_cnt = len(result.get("sent") or [])
-        err_list = result.get("errors") or []
         now_ts = int(time.time())
+        try:
+            if provider == "twilio":
+                result = await self._send_via_twilio(recipients, body)
+            elif provider == "email_sms":
+                subj = f"DRY SOIL: {outcome.get('zone', 'Garden')} - {outcome.get('friendly_name', outcome.get('device_id'))}"
+                result = await asyncio.to_thread(self._send_via_email_sms_sync, recipients, subj, body)
+            elif provider == "webhook":
+                result = await self._send_via_webhook(recipients, body, outcome)
+            else:
+                raise ValueError(f"Unsupported SMS provider: {provider}")
+        except Exception as send_exc:
+            err_text = str(send_exc)[:240]
+            self.last_error = err_text
+            self.coordinator.set_connected(self.provider, False, err_text)
+            try:
+                await asyncio.to_thread(
+                    self.coordinator.storage.insert_alert_log,
+                    device_id=str(outcome.get("device_id") or "moisture1"),
+                    friendly_name=str(outcome.get("friendly_name") or ""),
+                    zone=str(outcome.get("zone") or ""),
+                    provider=provider,
+                    status="error",
+                    is_test=is_test,
+                    moisture_pct=outcome.get("moisture_pct"),
+                    dry_alert_pct=outcome.get("dry_alert_pct"),
+                    voltage=outcome.get("voltage"),
+                    recipients=recipients,
+                    sent=[],
+                    errors=[err_text],
+                    message_body=body,
+                    ts=now_ts,
+                )
+            except Exception as log_exc:
+                logging.warning("ALERT_LOG_WRITE_ERROR detail=%s", log_exc)
+            raise
+
+        sent_list = list(result.get("sent") or [])
+        sent_cnt = len(sent_list)
+        err_list = list(result.get("errors") or [])
+        status_str = "ok" if sent_cnt > 0 and not err_list else ("partial" if sent_cnt > 0 else "error")
+
         if sent_cnt > 0:
             self.alerts_sent_count += sent_cnt
             self.last_alert_ts = now_ts
@@ -421,10 +451,31 @@ class SmsAlerterWorker:
             self.last_error = None
             self.coordinator.set_connected(self.provider, True)
 
+        try:
+            await asyncio.to_thread(
+                self.coordinator.storage.insert_alert_log,
+                device_id=str(outcome.get("device_id") or "moisture1"),
+                friendly_name=str(outcome.get("friendly_name") or ""),
+                zone=str(outcome.get("zone") or ""),
+                provider=provider,
+                status=status_str,
+                is_test=is_test,
+                moisture_pct=outcome.get("moisture_pct"),
+                dry_alert_pct=outcome.get("dry_alert_pct"),
+                voltage=outcome.get("voltage"),
+                recipients=recipients,
+                sent=sent_list,
+                errors=err_list,
+                message_body=body,
+                ts=now_ts,
+            )
+        except Exception as log_exc:
+            logging.warning("ALERT_LOG_WRITE_ERROR detail=%s", log_exc)
+
         return {
-            "status": "ok" if sent_cnt > 0 and not err_list else ("partial" if sent_cnt > 0 else "error"),
+            "status": status_str,
             "provider": provider,
-            "sent": result.get("sent") or [],
+            "sent": sent_list,
             "errors": err_list,
             "preview_message": body,
         }

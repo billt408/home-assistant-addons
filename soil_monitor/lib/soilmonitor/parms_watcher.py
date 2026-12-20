@@ -189,6 +189,15 @@ def validate_parms_text(text: str) -> None:
             except ValueError as exc:
                 errors.append({"section": "sms_alerts", "key": "send_window", "reason": str(exc)})
 
+    if parser.has_option("sms_alerts", "alert_log_retention_days"):
+        raw_ret = _split_value_and_comment(parser.get("sms_alerts", "alert_log_retention_days"))[1]
+        try:
+            r_days = int(float(raw_ret))
+            if not (1 <= r_days <= 3650):
+                raise ValueError
+        except ValueError:
+            errors.append({"section": "sms_alerts", "key": "alert_log_retention_days", "reason": "Retention days must be between 1 and 3650."})
+
     if errors:
         raise ParmsValidationError(errors)
 
@@ -301,6 +310,7 @@ def read_sms_alerts_config() -> dict:
         "hysteresis_pct": float(_cfg.SMS_HYSTERESIS_PCT),
         "send_window": _cfg.SMS_SEND_WINDOW,
         "send_window_timezone": _cfg.SMS_SEND_WINDOW_TZ_NAME,
+        "alert_log_retention_days": int(_cfg.SMS_ALERT_LOG_RETENTION_DAYS),
         "twilio_account_sid": _cfg.SMS_TWILIO_ACCOUNT_SID,
         "twilio_auth_token": REDACTED_SENTINEL if _cfg.SMS_TWILIO_AUTH_TOKEN else "",
         "twilio_from_number": _cfg.SMS_TWILIO_FROM_NUMBER,
@@ -331,6 +341,7 @@ def save_sms_alerts_config(payload: dict) -> dict:
     hysteresis = max(0.0, min(30.0, float(payload.get("hysteresis_pct", 5.0))))
     send_window_norm, _, _ = _cfg.normalize_send_window(str(payload.get("send_window") or "09:00-19:00"))
     send_window_tz, _ = _cfg.resolve_zoneinfo(str(payload.get("send_window_timezone") or "America/Los_Angeles"))
+    retention_days = max(1, min(3650, int(payload.get("alert_log_retention_days", 90))))
     smtp_port = max(1, min(65535, int(payload.get("smtp_port", 587))))
 
     kv = {
@@ -341,6 +352,7 @@ def save_sms_alerts_config(payload: dict) -> dict:
         "hysteresis_pct": f"{hysteresis:g}",
         "send_window": send_window_norm,
         "send_window_timezone": send_window_tz,
+        "alert_log_retention_days": str(retention_days),
         "twilio_account_sid": str(payload.get("twilio_account_sid") or "").strip(),
         "twilio_auth_token": str(payload.get("twilio_auth_token") or "").strip(),
         "twilio_from_number": str(payload.get("twilio_from_number") or "").strip(),

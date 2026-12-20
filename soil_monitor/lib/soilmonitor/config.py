@@ -14,7 +14,7 @@ import shutil
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-APP_VERSION = "0.1.40"
+APP_VERSION = "0.1.41"
 APP_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = Path(os.getenv("SOIL_DATA_DIR", str(APP_ROOT / "data"))).expanduser()
 PARMS_TEMPLATE_PATH = APP_ROOT / "lib" / "parms.ini"
@@ -64,6 +64,7 @@ SMS_HYSTERESIS_PCT = 5.0
 SMS_SEND_WINDOW = "09:00-19:00"
 SMS_SEND_WINDOW_TZ_NAME = "America/Los_Angeles"
 SMS_SEND_WINDOW_TZ = ZoneInfo(SMS_SEND_WINDOW_TZ_NAME)
+SMS_ALERT_LOG_RETENTION_DAYS = 90
 SMS_TWILIO_ACCOUNT_SID = ""
 SMS_TWILIO_AUTH_TOKEN = ""
 SMS_TWILIO_FROM_NUMBER = ""
@@ -115,15 +116,21 @@ def ensure_parms_file() -> Path:
                 if idx != -1:
                     sep = "\n\n" if not cur_text.endswith("\n\n") else ""
                     PARMS_PATH.write_text(cur_text.rstrip() + sep + tpl_text[idx:], encoding="utf-8")
-            elif "send_window" not in cur_text.lower():
+            elif "send_window" not in cur_text.lower() or "alert_log_retention_days" not in cur_text.lower():
+                lower_text = cur_text.lower()
+                missing_send_win = "send_window" not in lower_text
+                missing_ret_days = "alert_log_retention_days" not in lower_text
                 lines = cur_text.splitlines(keepends=True)
                 out_lines: list[str] = []
                 inserted = False
                 for line in lines:
                     out_lines.append(line)
                     if not inserted and line.strip().lower().startswith("[sms_alerts]"):
-                        out_lines.append("send_window = 09:00-19:00            ; Allowed time window (HH:MM-HH:MM) for sending dry alerts (default 9am-7pm)\n")
-                        out_lines.append("send_window_timezone = America/Los_Angeles ; Timezone for send_window (PST / America/Los_Angeles)\n")
+                        if missing_send_win:
+                            out_lines.append("send_window = 09:00-19:00            ; Allowed time window (HH:MM-HH:MM) for sending dry alerts (default 9am-7pm)\n")
+                            out_lines.append("send_window_timezone = America/Los_Angeles ; Timezone for send_window (PST / America/Los_Angeles)\n")
+                        if missing_ret_days:
+                            out_lines.append("alert_log_retention_days = 90        ; Int 1-3650 — Days of sent alert log entries retained in SQLite\n")
                         inserted = True
                 if inserted:
                     PARMS_PATH.write_text("".join(out_lines), encoding="utf-8")
@@ -309,7 +316,7 @@ def normalize_send_window(raw: str) -> tuple[str, int, int]:
 
 def _apply_sms_from_parser(parser: configparser.ConfigParser) -> None:
     global SMS_ENABLED, SMS_PROVIDER, SMS_RECIPIENTS, SMS_COOLDOWN_HOURS, SMS_HYSTERESIS_PCT
-    global SMS_SEND_WINDOW, SMS_SEND_WINDOW_TZ_NAME, SMS_SEND_WINDOW_TZ
+    global SMS_SEND_WINDOW, SMS_SEND_WINDOW_TZ_NAME, SMS_SEND_WINDOW_TZ, SMS_ALERT_LOG_RETENTION_DAYS
     global SMS_TWILIO_ACCOUNT_SID, SMS_TWILIO_AUTH_TOKEN, SMS_TWILIO_FROM_NUMBER
     global SMS_SMTP_HOST, SMS_SMTP_PORT, SMS_SMTP_USERNAME, SMS_SMTP_PASSWORD
     global SMS_WEBHOOK_URL, SMS_WEBHOOK_TOKEN
@@ -332,6 +339,7 @@ def _apply_sms_from_parser(parser: configparser.ConfigParser) -> None:
     SMS_SEND_WINDOW_TZ_NAME, SMS_SEND_WINDOW_TZ = resolve_zoneinfo(
         _sget("send_window_timezone", "America/Los_Angeles")
     )
+    SMS_ALERT_LOG_RETENTION_DAYS = _as_int(_sget("alert_log_retention_days", "90"), 90, 1, 3650)
     SMS_TWILIO_ACCOUNT_SID = _sget("twilio_account_sid", "")
     SMS_TWILIO_AUTH_TOKEN = _sget("twilio_auth_token", "")
     SMS_TWILIO_FROM_NUMBER = _sget("twilio_from_number", "")
