@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# Version: 0.1.47
+# Version: 0.1.52
+
+_soilnode_getlatest_main() {
 (
   set -uo pipefail
   trap 'echo "ERROR on line $LINENO (command: $BASH_COMMAND)" >&2' ERR
-  SCRIPT_VERSION="0.1.47"
+  SCRIPT_VERSION="0.1.52"
 
   WIN_USER="${WIN_USER:-billt}"
   WIN_HOST="${WIN_HOST:-192.168.0.224}"
@@ -14,20 +16,27 @@
   HA_SSH_PORT="${HA_SSH_PORT:-22}"
   HA_ADDON_SLUG="${HA_ADDON_SLUG:-}"
   HA_API_TOKEN="${HA_API_TOKEN:-}"
+  HA_USER_PASSWORD="${HA_USER_PASSWORD:-}"
+  PARMS_FILE="${PARMS_FILE:-}"
   HA_UPDATE=0
+  FORCE_FULL=0
 
   for arg in "$@"; do
     case "${arg}" in
       --haupdate)
         HA_UPDATE=1
         ;;
+      --full)
+        FORCE_FULL=1
+        ;;
       -h|--help)
-        echo "Usage: bash sh/getlatest.sh [--haupdate]"
+        echo "Usage: bash sh/getlatest.sh [--haupdate] [--full]"
         echo "  --haupdate   Reload HA store, back up Soil Monitor first, and update it via ha CLI"
+        echo "  --full       Re-download every unique file in release_files.txt (ignore incremental cache)"
         exit 0
         ;;
       *)
-        echo "FAILED: Unknown option '${arg}'. Usage: bash sh/getlatest.sh [--haupdate]" >&2
+        echo "FAILED: Unknown option '${arg}'. Usage: bash sh/getlatest.sh [--haupdate] [--full]" >&2
         exit 1
         ;;
     esac
@@ -49,8 +58,68 @@
   COOKIE_FILE="${HOME}/.cache/soilnode_cookies.txt"
   ADDON_REPO_DIR="$(pwd)"
 
+  read_ha_password_from_parms() {
+    python3 - "$@" <<'PYEOF'
+import pathlib, re, sys
+
+def strip_ini_comment(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        return s[1:-1]
+    m = re.match(r'^([^;#]*?)\s+[;#].*$', s)
+    if m:
+        s = m.group(1).strip()
+    elif s.startswith((";", "#")):
+        return ""
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        s = s[1:-1]
+    return s
+
+for candidate in sys.argv[1:]:
+    if not candidate:
+        continue
+    p = pathlib.Path(candidate).expanduser()
+    if not p.is_file():
+        continue
+    cur_sec = ""
+    for line in p.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+        st = line.strip()
+        if not st or st[0] in (";", "#"):
+            continue
+        sec_m = re.match(r'^\[([^\]]+)\]', st)
+        if sec_m:
+            cur_sec = sec_m.group(1).strip().lower()
+            continue
+        if cur_sec == "ha_update" and "=" in line:
+            k, v = line.split("=", 1)
+            if k.strip().lower() == "ha_user_password":
+                val = strip_ini_comment(v)
+                if val and val != "<REDACTED>":
+                    print(f"{p}\t{val}")
+                    sys.exit(0)
+PYEOF
+  }
+
+  PARMS_PASSWORD_SOURCE=""
+  if [ -z "${HA_USER_PASSWORD}" ]; then
+    PARMS_LINE="$(read_ha_password_from_parms \
+      "${PARMS_FILE}" \
+      "${ADDON_REPO_DIR}/parms.ini" \
+      "${HOME}/.config/soil_monitor/parms.ini" \
+      "${ADDON_REPO_DIR}/soil_monitor/lib/parms.ini")" || true
+    if [ -n "${PARMS_LINE}" ]; then
+      IFS=$'\t' read -r PARMS_PASSWORD_SOURCE HA_USER_PASSWORD <<< "${PARMS_LINE}"
+    fi
+  fi
+
   mkdir -p "${LOCAL_CACHE}" "$(dirname "${COOKIE_FILE}")"
   echo "Yard Soil Monitor sync script (sh/getlatest.sh v${SCRIPT_VERSION})"
+  if [ -n "${PARMS_PASSWORD_SOURCE}" ]; then
+    echo "  Loaded [ha_update] ha_user_password from: ${PARMS_PASSWORD_SOURCE}"
+    if [ "${PARMS_PASSWORD_SOURCE}" = "${ADDON_REPO_DIR}/soil_monitor/lib/parms.ini" ]; then
+      echo "  Note: soil_monitor/lib/parms.ini is reset in Step 4 and never pushed; store ha_user_password in ${ADDON_REPO_DIR}/parms.ini or ~/.config/soil_monitor/parms.ini to keep it across runs."
+    fi
+  fi
 
   echo "[1/${TOTAL_STEPS}] Fetching cookies from Windows (${WIN_USER}@${WIN_HOST})..."
   if ! scp -o ConnectTimeout=5 "${WIN_USER}@${WIN_HOST}:${WIN_COOKIE_PATH}" "${COOKIE_FILE}"; then
@@ -89,19 +158,104 @@
     exit 1
   fi
 
-  echo "[3/${TOTAL_STEPS}] Downloading unique files listed in release_files.txt..."
-  mapfile -t FILES < <(grep -vE '^\s*$|^\[v' "${LOCAL_CACHE}/release_files.txt" | awk '!seen[$0]++')
+  echo "[3/${TOTAL_STEPS}] Checking changed files in release_files.txt..."
+  SYNC_STATE_FILE="${LOCAL_CACHE}/.synced_version"
+  PREV_SYNC_VER=""
+  if [ -f "${SYNC_STATE_FILE}" ]; then
+    PREV_SYNC_VER="$(tr -d '[:space:]' < "${SYNC_STATE_FILE}")"
+  fi
 
-  for rel_path in "${FILES[@]}"; do
-    [[ "${rel_path}" == "ha_addon/soil_monitor/build.yaml" ]] && continue
-    dest="${LOCAL_CACHE}/${rel_path}"
-    mkdir -p "$(dirname "${dest}")"
-    if ! fetch_with_retry "${APP_URL}/raw/${rel_path}" "${dest}"; then
-      echo "FAILED: Could not download ${rel_path} after 4 attempts" >&2
-      exit 1
+  MANIFEST_PLAN="$(python3 - "${LOCAL_CACHE}/release_files.txt" "${LOCAL_CACHE}" "${PREV_SYNC_VER}" "${FORCE_FULL}" <<'PYEOF'
+import pathlib, re, sys
+
+manifest_path = pathlib.Path(sys.argv[1])
+cache_root = pathlib.Path(sys.argv[2])
+prev_ver = sys.argv[3].strip().lstrip("v")
+force_full = sys.argv[4] == "1"
+
+sections: list[tuple[str, list[str]]] = []
+cur_ver = ""
+cur_files: list[str] = []
+all_unique: list[str] = []
+seen_all: set[str] = set()
+
+for raw in manifest_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    line = raw.strip()
+    if not line:
+        continue
+    m = re.match(r'^\[v([^\]]+)\]', line)
+    if m:
+        if cur_ver or cur_files:
+            sections.append((cur_ver, cur_files))
+        cur_ver = m.group(1).strip()
+        cur_files = []
+        continue
+    if line == "ha_addon/soil_monitor/build.yaml":
+        continue
+    cur_files.append(line)
+    if line not in seen_all:
+        seen_all.add(line)
+        all_unique.append(line)
+
+if cur_ver or cur_files:
+    sections.append((cur_ver, cur_files))
+
+top_ver = sections[0][0] if sections else ""
+section_versions = [v for v, _ in sections if v]
+cache_complete = bool(all_unique) and all((cache_root / rel).is_file() for rel in all_unique)
+
+mode = "full"
+files_to_fetch = list(all_unique)
+
+if not force_full and prev_ver and prev_ver in section_versions and cache_complete:
+    inc_files: list[str] = []
+    seen_inc: set[str] = set()
+    for ver, flist in sections:
+        if ver == prev_ver:
+            break
+        for rel in flist:
+            if rel not in seen_inc:
+                seen_inc.add(rel)
+                inc_files.append(rel)
+    mode = "incremental"
+    files_to_fetch = inc_files
+
+print(f"META\t{mode}\t{top_ver}\t{prev_ver}\t{len(files_to_fetch)}\t{len(all_unique)}")
+for rel in files_to_fetch:
+    print(f"FILE\t{rel}")
+PYEOF
+)"
+
+  META_LINE="$(printf '%s\n' "${MANIFEST_PLAN}" | head -n 1)"
+  IFS=$'\t' read -r _META_TAG SYNC_MODE TOP_MANIFEST_VER PREV_MANIFEST_VER FETCH_COUNT TOTAL_UNIQUE_COUNT <<< "${META_LINE}"
+  mapfile -t FILES < <(printf '%s\n' "${MANIFEST_PLAN}" | awk -F'\t' '$1 == "FILE" { print $2 }')
+
+  if [ "${SYNC_MODE}" = "incremental" ]; then
+    if [ "${FETCH_COUNT}" -eq 0 ]; then
+      echo "  Cache already up to date at v${TOP_MANIFEST_VER} (0/${TOTAL_UNIQUE_COUNT} files to download; pass --full to force)."
+    else
+      echo "  Incremental sync (${PREV_MANIFEST_VER} -> v${TOP_MANIFEST_VER}): downloading ${FETCH_COUNT} changed file(s) out of ${TOTAL_UNIQUE_COUNT} (pass --full for all)..."
     fi
-    echo "  Downloaded: ${dest}"
-  done
+  else
+    echo "  Full sync (v${TOP_MANIFEST_VER}): downloading all ${FETCH_COUNT} unique file(s) listed in release_files.txt..."
+  fi
+
+  if [ "${#FILES[@]}" -gt 0 ]; then
+    for rel_path in "${FILES[@]}"; do
+      [[ "${rel_path}" == "ha_addon/soil_monitor/build.yaml" ]] && continue
+      dest="${LOCAL_CACHE}/${rel_path}"
+      mkdir -p "$(dirname "${dest}")"
+      if ! fetch_with_retry "${APP_URL}/raw/${rel_path}" "${dest}"; then
+        echo "FAILED: Could not download ${rel_path} after 4 attempts" >&2
+        exit 1
+      fi
+      echo "  Downloaded: ${dest}"
+    done
+  fi
+
+  if [ -n "${TOP_MANIFEST_VER}" ]; then
+    printf '%s\n' "${TOP_MANIFEST_VER}" > "${SYNC_STATE_FILE}"
+  fi
 
   echo "[4/${TOTAL_STEPS}] Building & running latest install_soil_monitor_addon.sh..."
   INSTALLER="${LOCAL_CACHE}/install_soil_monitor_addon.sh"
@@ -135,7 +289,8 @@ PYEOF
 
   if [ -f "${LOCAL_CACHE}/sh/getlatest.sh" ]; then
     mkdir -p "${ADDON_REPO_DIR}/sh"
-    python3 - "${LOCAL_CACHE}/sh/getlatest.sh" "${ADDON_REPO_DIR}/sh/getlatest.sh" \
+    TMP_GETLATEST="${ADDON_REPO_DIR}/sh/.getlatest.sh.tmp.$$"
+    python3 - "${LOCAL_CACHE}/sh/getlatest.sh" "${TMP_GETLATEST}" \
       "${WIN_USER}" "${WIN_HOST}" "${HA_USER}" "${HA_HOST}" <<'PYEOF'
 import pathlib, sys
 
@@ -143,11 +298,12 @@ src, dst, win_u, win_h, ha_u, ha_h = sys.argv[1:7]
 text = pathlib.Path(src).read_text(encoding="utf-8")
 text = text.replace('WIN_USER="${WIN_USER:-billt}"', f'WIN_USER="${{WIN_USER:-{win_u}}}"')
 text = text.replace('WIN_HOST="${WIN_HOST:-192.168.0.224}"', f'WIN_HOST="${{WIN_HOST:-{win_h}}}"')
-text = text.replace('HA_USER="${HA_USER:-root}"', f'HA_USER="${{HA_USER:-{ha_u}}}"')
+text = text.replace('HA_USER="${HA_USER:-billt}"', f'HA_USER="${{HA_USER:-{ha_u}}}"')
 text = text.replace('HA_HOST="${HA_HOST:-homeassistant.local}"', f'HA_HOST="${{HA_HOST:-{ha_h}}}"')
 pathlib.Path(dst).write_text(text, encoding="utf-8")
 PYEOF
-    chmod +x "${ADDON_REPO_DIR}/sh/getlatest.sh"
+    chmod +x "${TMP_GETLATEST}"
+    mv -f "${TMP_GETLATEST}" "${ADDON_REPO_DIR}/sh/getlatest.sh"
     echo "  Updated: ${ADDON_REPO_DIR}/sh/getlatest.sh"
   fi
 
@@ -178,6 +334,17 @@ PYEOF
     exit 0
   fi
 
+  USE_SSHPASS=0
+  if ! command -v ha >/dev/null 2>&1 && [ -n "${HA_USER_PASSWORD}" ]; then
+    if ! ssh -p "${HA_SSH_PORT}" -o BatchMode=yes -o ConnectTimeout=5 "${HA_USER}@${HA_HOST}" true >/dev/null 2>&1; then
+      if command -v sshpass >/dev/null 2>&1; then
+        USE_SSHPASS=1
+      else
+        echo "  Note: SSH key auth did not succeed and 'sshpass' is not installed; ssh may prompt once while ha_user_password is still passed for remote sudo."
+      fi
+    fi
+  fi
+
   run_ha() {
     if command -v ha >/dev/null 2>&1; then
       if [ -n "${HA_API_TOKEN:-}" ] && [ -z "${SUPERVISOR_TOKEN:-}" ]; then
@@ -198,6 +365,7 @@ PYEOF
       tok_esc=${HA_API_TOKEN//\'/\'\\\'\'}
     fi
     local remote_sh=""
+    remote_sh+='IFS= read -r _HA_PW || _HA_PW=""; '
     if [ -n "${tok_esc}" ]; then
       remote_sh+="export SUPERVISOR_TOKEN='${tok_esc}'; "
     fi
@@ -207,13 +375,26 @@ PYEOF
     remote_sh+='if [ -r "$f" ]; then export SUPERVISOR_TOKEN="$(cat "$f")"; break; fi; done; '
     remote_sh+='if [ -z "${SUPERVISOR_TOKEN:-}" ] && command -v sudo >/dev/null 2>&1; then '
     remote_sh+='for f in /run/s6/container_environment/SUPERVISOR_TOKEN /etc/s6/container_environment/SUPERVISOR_TOKEN; do '
-    remote_sh+='if tok="$(sudo -n cat "$f" 2>/dev/null)" && [ -n "$tok" ]; then export SUPERVISOR_TOKEN="$tok"; break; fi; done; fi; '
+    remote_sh+='if tok="$(sudo -n cat "$f" 2>/dev/null)" && [ -n "$tok" ]; then export SUPERVISOR_TOKEN="$tok"; break; fi; done; '
+    remote_sh+='if [ -z "${SUPERVISOR_TOKEN:-}" ] && [ -n "$_HA_PW" ]; then '
+    remote_sh+='for f in /run/s6/container_environment/SUPERVISOR_TOKEN /etc/s6/container_environment/SUPERVISOR_TOKEN; do '
+    remote_sh+='if tok="$(printf "%s\n" "$_HA_PW" | sudo -S -p "" cat "$f" 2>/dev/null)" && [ -n "$tok" ]; then export SUPERVISOR_TOKEN="$tok"; break; fi; done; '
+    remote_sh+='if [ -z "${SUPERVISOR_TOKEN:-}" ]; then '
+    remote_sh+='tok="$(printf "%s\n" "$_HA_PW" | sudo -S -p "" sh -c '\''for p in /etc/profile.d/*.sh /etc/environment; do [ -r "$p" ] && . "$p" >/dev/null 2>&1 || true; done; printf "%s" "${SUPERVISOR_TOKEN:-}"'\'' 2>/dev/null)" || true; '
+    remote_sh+='[ -n "$tok" ] && export SUPERVISOR_TOKEN="$tok"; fi; '
+    remote_sh+='fi; fi; '
     remote_sh+='if [ -z "${SUPERVISOR_TOKEN:-}" ] && [ -r /etc/profile ] && ! grep -qE "exec[[:space:]]+sudo" /etc/profile; then '
     remote_sh+='. /etc/profile >/dev/null 2>&1 || true; fi; '
     remote_sh+='fi; '
-    remote_sh+="${ha_cmd}"
+    remote_sh+="${ha_cmd} </dev/null"
     local wrapped=${remote_sh//\'/\'\\\'\'}
-    ssh -p "${HA_SSH_PORT}" -o ConnectTimeout=8 "${HA_USER}@${HA_HOST}" "sh -c '${wrapped}'"
+    if [ "${USE_SSHPASS}" -eq 1 ] && [ -n "${HA_USER_PASSWORD}" ]; then
+      printf '%s\n' "${HA_USER_PASSWORD}" | SSHPASS="${HA_USER_PASSWORD}" sshpass -e \
+        ssh -p "${HA_SSH_PORT}" -o ConnectTimeout=8 "${HA_USER}@${HA_HOST}" "sh -c '${wrapped}'"
+    else
+      printf '%s\n' "${HA_USER_PASSWORD:-}" | \
+        ssh -p "${HA_SSH_PORT}" -o ConnectTimeout=8 "${HA_USER}@${HA_HOST}" "sh -c '${wrapped}'"
+    fi
   }
 
   lookup_soil_addon() {
@@ -273,7 +454,7 @@ PYEOF
   HA_BACKUP_FLAG="--addons"
   if run_ha apps --help >/dev/null 2>&1; then
     HA_APPS_CMD="apps"
-    HA_BACKUP_FLAG="--apps"
+    HA_BACKUP_FLAG="--app"
   fi
 
   ADDON_SLUG=""
@@ -285,7 +466,7 @@ PYEOF
     echo "  (${attempt}/3) Reloading HA store (ha store reload)..."
     if ! run_ha store reload >/dev/null; then
       echo "FAILED: Could not run 'ha store reload' on ${HA_USER}@${HA_HOST}:${HA_SSH_PORT}." >&2
-      echo "  Verify the Home Assistant SSH add-on is running, key auth works, and SUPERVISOR_TOKEN is accessible." >&2
+      echo "  Verify the Home Assistant SSH add-on is running, auth/password works, and SUPERVISOR_TOKEN is accessible." >&2
       exit 1
     fi
 
@@ -325,7 +506,7 @@ PYEOF
   BACKUP_NAME="soil_monitor_pre_${TAG}_$(date +%Y%m%d_%H%M%S)"
   echo "  Creating backup first: ${BACKUP_NAME} (${HA_BACKUP_FLAG} ${ADDON_SLUG})..."
   if ! run_ha backups new --name "${BACKUP_NAME}" "${HA_BACKUP_FLAG}" "${ADDON_SLUG}"; then
-    echo "FAILED: Backup failed — aborting update before modifying ${ADDON_SLUG}." >&2
+    echo "FAILED: Backup failed - aborting update before modifying ${ADDON_SLUG}." >&2
     exit 1
   fi
 
@@ -337,3 +518,6 @@ PYEOF
 
   echo "Done! Pushed ${TAG}, backed up ${ADDON_SLUG} (${BACKUP_NAME}), and updated to ${LATEST_VERSION}."
 )
+}
+
+_soilnode_getlatest_main "$@"
