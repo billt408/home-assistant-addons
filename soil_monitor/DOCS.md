@@ -4,10 +4,10 @@ Multi-sensor soil moisture collector, SQLite WAL time-series engine, and React +
 
 ## Architecture
 
-- **Frontend (`ui/`)**: React + TypeScript + Vite + Tailwind CSS compiled during Docker Stage 1 into `/app/ui/dist` with relative paths (`base: './'`) so it loads seamlessly under both **Home Assistant Ingress** and direct `http://homeassistant.local:7124`. Renders separate **Soil Moisture** and **Battery Power Remaining (%)** SVG timelines anchored to live wall-clock time across the selected lookback window (`6h`/`24h`/`7d`/`30d`) so stacked charts align vertically even when one stream stops reporting, with stable high-contrast colors, distinct stroke dash patterns (`Solid`, `Dashed`, `Dotted`, `Dash-Dot`, `Short Dash`, etc.), latest-point markers, and matching legend line swatches.
+- **Frontend (`ui/`)**: React + TypeScript + Vite + Tailwind CSS compiled during Docker Stage 1 into `/app/ui/dist` with relative paths (`base: './'`) so it loads seamlessly under both **Home Assistant Ingress** and direct `http://homeassistant.local:7124`. Renders separate **Soil Moisture** and **Battery Power Remaining (%)** SVG timelines anchored to live wall-clock time across the selected lookback window (`6h`/`24h`/`7d`/`30d`) with interactive **pan and zoom** down to **1-minute granularity** (drag-to-zoom selection, drag-to-pan when zoomed, Shift+drag sub-zoom, cursor-centered mouse-wheel zoom, toolbar zoom/pan buttons, and double-click reset), fetching full-resolution SQLite samples via `/api/history` and `/api/battery-history` `start_ts`/`end_ts` range queries. Uses stable high-contrast colors, distinct stroke dash patterns (`Solid`, `Dashed`, `Dotted`, `Dash-Dot`, `Short Dash`, etc.), latest-point markers, and matching legend line swatches.
 - **Parallel Async Backend (`main.py` + `lib/soilmonitor/`)**:
   - `MQTT_INGESTOR`: Async `aiomqtt` listener subscribing to `tumi/+/moisture` JSON payloads (`{ device_id, chip, voltage, unit, level, source, rssi_dbm, battery_pct, battery_v, ts }`) and `tumi/+/battery` JSON payloads (`{ device_id, battery_pct, battery_v, ts }`).
-  - `STORAGE_WORKER`: Batched SQLite WAL writer storing soil moisture readings (`readings`), LiPo battery telemetry (`battery_readings`), and sensor metadata in `/data/soil_monitor.db`.
+  - `STORAGE_WORKER`: Batched SQLite WAL writer storing soil moisture readings (`readings`), LiPo battery telemetry (`battery_readings`), and sensor metadata in `/data/soil_monitor.db` (supporting up to 900 full-resolution or stride-sampled points per sensor per queried `start_ts`/`end_ts` time window).
   - `ANALYTICS_POOL`: `ProcessPoolExecutor` computing linear drying slopes (`%/hr`) and irrigation jump events off the asyncio event loop.
   - `STALE_WATCHDOG`: Flags nodes silent longer than `sleep_minutes * stale_multiplier + grace`.
   - `PARMS_WATCHER`: Monitors `/data/parms.ini` SHA-256 checksums and supports secret-preserving `<REDACTED>` live edits.
@@ -32,7 +32,7 @@ Multi-sensor soil moisture collector, SQLite WAL time-series engine, and React +
 ## Automated Sync, Backup & Update (`sh/getlatest.sh`)
 
 - Running `bash sh/getlatest.sh` on the RHEL NUC prints the script version, displays the full local path of every downloaded file (`~/.cache/soilnode_studio/...`), updates `soil_monitor/` and `sh/getlatest.sh` (preserving your `WIN_USER`/`WIN_HOST`/`HA_USER`/`HA_HOST`), and pushes `soil_monitor/` + tag to GitHub (`--haupdate` is **off by default**).
-- Pass `bash sh/getlatest.sh --haupdate` to also connect to Home Assistant via SSH (`HA_USER@HA_HOST`, defaulting to `root@homeassistant.local`, or locally if `ha` is on `PATH`) and run:
-  1. `ha store reload` (with `ha addons list --raw-json` check) to detect the pushed update.
-  2. `ha backups new --name "soil_monitor_pre_<tag>_<timestamp>" --addons <slug>` to create a pre-update partial backup of the add-on first.
-  3. `ha addons update <slug>` to upgrade the running Yard Soil Monitor add-on.
+- Pass `bash sh/getlatest.sh --haupdate` to also connect to Home Assistant via SSH (`HA_USER@HA_HOST`, defaulting to `root@homeassistant.local` or set `HA_USER=billt` in the download modal/env, or locally if `ha` is on `PATH`). The script automatically loads `SUPERVISOR_TOKEN` inside non-interactive SSH sessions (checking container environment files `/run/s6/container_environment/SUPERVISOR_TOKEN` and `/etc/profile.d/*.sh`) and uses `ha apps` (falling back to `ha addons` on older Supervisor releases) to run:
+  1. `ha store reload` (with `ha apps list --raw-json` check) to detect the pushed update.
+  2. `ha backups new --name "soil_monitor_pre_<tag>_<timestamp>" --apps <slug>` to create a pre-update partial backup first.
+  3. `ha apps update <slug>` to upgrade the running Yard Soil Monitor app.

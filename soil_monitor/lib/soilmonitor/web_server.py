@@ -79,20 +79,52 @@ class SoilWebServer:
             hours = float(request.query.get("hours", "24"))
         except ValueError:
             hours = 24.0
+        start_ts: int | None = None
+        end_ts: int | None = None
+        try:
+            if request.query.get("start_ts"):
+                start_ts = int(float(request.query["start_ts"]))
+            if request.query.get("end_ts"):
+                end_ts = int(float(request.query["end_ts"]))
+        except ValueError:
+            start_ts = None
+            end_ts = None
         raw_ids = request.query.get("device_ids", "")
         ids = [d.strip() for d in raw_ids.split(",") if d.strip()] if raw_ids else None
-        hist = await asyncio.to_thread(self.coordinator.storage.query_history, device_ids=ids, hours=hours)
-        return web.json_response({"hours": hours, "series": hist})
+        hist = await asyncio.to_thread(
+            self.coordinator.storage.query_history,
+            device_ids=ids,
+            hours=hours,
+            start_ts=start_ts,
+            end_ts=end_ts,
+        )
+        return web.json_response({"hours": hours, "start_ts": start_ts, "end_ts": end_ts, "series": hist})
 
     async def handle_battery_history(self, request: web.Request) -> web.Response:
         try:
             hours = float(request.query.get("hours", "24"))
         except ValueError:
             hours = 24.0
+        start_ts: int | None = None
+        end_ts: int | None = None
+        try:
+            if request.query.get("start_ts"):
+                start_ts = int(float(request.query["start_ts"]))
+            if request.query.get("end_ts"):
+                end_ts = int(float(request.query["end_ts"]))
+        except ValueError:
+            start_ts = None
+            end_ts = None
         raw_ids = request.query.get("device_ids", "")
         ids = [d.strip() for d in raw_ids.split(",") if d.strip()] if raw_ids else None
-        hist = await asyncio.to_thread(self.coordinator.storage.query_battery_history, device_ids=ids, hours=hours)
-        return web.json_response({"hours": hours, "series": hist})
+        hist = await asyncio.to_thread(
+            self.coordinator.storage.query_battery_history,
+            device_ids=ids,
+            hours=hours,
+            start_ts=start_ts,
+            end_ts=end_ts,
+        )
+        return web.json_response({"hours": hours, "start_ts": start_ts, "end_ts": end_ts, "series": hist})
 
     async def handle_list_sensors(self, _request: web.Request) -> web.Response:
         rows = await asyncio.to_thread(self.coordinator.storage.list_sensors, True)

@@ -477,9 +477,16 @@ class SoilStorage:
         *,
         device_ids: Optional[list[str]] = None,
         hours: float = 24.0,
-        limit_per_sensor: int = 720,
+        limit_per_sensor: int = 900,
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
     ) -> dict[str, list[dict[str, Any]]]:
-        cutoff = int(time.time() - max(1.0, float(hours)) * 3600)
+        now_s = int(time.time())
+        eff_end = int(end_ts) if end_ts is not None else now_s
+        if start_ts is not None:
+            eff_start = min(int(start_ts), eff_end - 60)
+        else:
+            eff_start = int(eff_end - max(1.0 / 60.0, float(hours)) * 3600)
         limit = max(2, int(limit_per_sensor))
         with self._lock:
             if device_ids:
@@ -493,8 +500,8 @@ class SoilStorage:
             for dev_id in ids:
                 total = int(
                     self._conn.execute(
-                        "SELECT COUNT(*) FROM readings WHERE device_id = ? AND ts >= ?;",
-                        (dev_id, cutoff),
+                        "SELECT COUNT(*) FROM readings WHERE device_id = ? AND ts >= ? AND ts <= ?;",
+                        (dev_id, eff_start, eff_end),
                     ).fetchone()[0]
                 )
                 if total == 0:
@@ -505,10 +512,10 @@ class SoilStorage:
                         """
                         SELECT ts, voltage, moisture_pct, level, rssi_dbm
                         FROM readings
-                        WHERE device_id = ? AND ts >= ?
+                        WHERE device_id = ? AND ts >= ? AND ts <= ?
                         ORDER BY ts ASC, id ASC;
                         """,
-                        (dev_id, cutoff),
+                        (dev_id, eff_start, eff_end),
                     ).fetchall()
                 else:
                     step = max(2, math.ceil((total - 1) / (limit - 1)))
@@ -520,12 +527,12 @@ class SoilStorage:
                                 ts, voltage, moisture_pct, level, rssi_dbm, id,
                                 ROW_NUMBER() OVER (ORDER BY ts ASC, id ASC) AS rn
                             FROM readings
-                            WHERE device_id = ? AND ts >= ?
+                            WHERE device_id = ? AND ts >= ? AND ts <= ?
                         )
                         WHERE rn = 1 OR rn = ? OR ((rn - 1) % ?) = 0
                         ORDER BY ts ASC, id ASC;
                         """,
-                        (dev_id, cutoff, total, step),
+                        (dev_id, eff_start, eff_end, total, step),
                     ).fetchall()
                 out[dev_id] = [dict(r) for r in rows]
             return out
@@ -535,9 +542,16 @@ class SoilStorage:
         *,
         device_ids: Optional[list[str]] = None,
         hours: float = 24.0,
-        limit_per_sensor: int = 720,
+        limit_per_sensor: int = 900,
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
     ) -> dict[str, list[dict[str, Any]]]:
-        cutoff = int(time.time() - max(1.0, float(hours)) * 3600)
+        now_s = int(time.time())
+        eff_end = int(end_ts) if end_ts is not None else now_s
+        if start_ts is not None:
+            eff_start = min(int(start_ts), eff_end - 60)
+        else:
+            eff_start = int(eff_end - max(1.0 / 60.0, float(hours)) * 3600)
         limit = max(2, int(limit_per_sensor))
         with self._lock:
             if device_ids:
@@ -551,8 +565,8 @@ class SoilStorage:
             for dev_id in ids:
                 total = int(
                     self._conn.execute(
-                        "SELECT COUNT(*) FROM battery_readings WHERE device_id = ? AND ts >= ?;",
-                        (dev_id, cutoff),
+                        "SELECT COUNT(*) FROM battery_readings WHERE device_id = ? AND ts >= ? AND ts <= ?;",
+                        (dev_id, eff_start, eff_end),
                     ).fetchone()[0]
                 )
                 if total == 0:
@@ -563,10 +577,10 @@ class SoilStorage:
                         """
                         SELECT ts, battery_pct, battery_v
                         FROM battery_readings
-                        WHERE device_id = ? AND ts >= ?
+                        WHERE device_id = ? AND ts >= ? AND ts <= ?
                         ORDER BY ts ASC, id ASC;
                         """,
-                        (dev_id, cutoff),
+                        (dev_id, eff_start, eff_end),
                     ).fetchall()
                 else:
                     step = max(2, math.ceil((total - 1) / (limit - 1)))
@@ -578,12 +592,12 @@ class SoilStorage:
                                 ts, battery_pct, battery_v, id,
                                 ROW_NUMBER() OVER (ORDER BY ts ASC, id ASC) AS rn
                             FROM battery_readings
-                            WHERE device_id = ? AND ts >= ?
+                            WHERE device_id = ? AND ts >= ? AND ts <= ?
                         )
                         WHERE rn = 1 OR rn = ? OR ((rn - 1) % ?) = 0
                         ORDER BY ts ASC, id ASC;
                         """,
-                        (dev_id, cutoff, total, step),
+                        (dev_id, eff_start, eff_end, total, step),
                     ).fetchall()
                 out[dev_id] = [dict(r) for r in rows]
             return out

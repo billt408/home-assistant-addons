@@ -1,7 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BookOpen,
+  ChevronLeft,
+  ChevronRight,
   FileCode2,
   MessageSquare,
   Plus,
@@ -10,6 +12,8 @@ import {
   ScrollText,
   Trash2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 
 export interface SensorAnalytics {
@@ -208,18 +212,96 @@ function formatRelativeAge(seconds: number | null): string {
   return `${(seconds / 86400).toFixed(1)}d ago`;
 }
 
-function formatClock(ts: number, timeZone?: string): string {
+function formatClock(ts: number, timeZone?: string, withSeconds = false): string {
   const opts: Intl.DateTimeFormatOptions = {
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
     minute: '2-digit',
+    ...(withSeconds ? { second: '2-digit' } : {}),
   };
   try {
     return new Date(ts * 1000).toLocaleString(undefined, timeZone ? { ...opts, timeZone } : opts);
   } catch {
     return new Date(ts * 1000).toLocaleString(undefined, opts);
   }
+}
+
+interface TimeRange {
+  startTs: number;
+  endTs: number;
+}
+
+interface ChartDragState {
+  mode: 'pan' | 'select';
+  anchorClientX: number;
+  anchorTs: number;
+  currentTs: number;
+  origStart: number;
+  origEnd: number;
+}
+
+const MIN_ZOOM_SPAN_SECONDS = 60; // 1-minute granularity
+
+function clampZoomRange(
+  startTs: number,
+  endTs: number,
+  outerMinTs: number,
+  outerMaxTs: number
+): TimeRange | null {
+  const fullSpan = Math.max(MIN_ZOOM_SPAN_SECONDS, outerMaxTs - outerMinTs);
+  let s = Math.min(startTs, endTs);
+  let e = Math.max(startTs, endTs);
+  let span = e - s;
+  if (span >= fullSpan * 0.985) {
+    return null;
+  }
+  if (span < MIN_ZOOM_SPAN_SECONDS) {
+    const mid = (s + e) / 2;
+    s = mid - MIN_ZOOM_SPAN_SECONDS / 2;
+    e = mid + MIN_ZOOM_SPAN_SECONDS / 2;
+    span = MIN_ZOOM_SPAN_SECONDS;
+  }
+  if (s < outerMinTs) {
+    s = outerMinTs;
+    e = Math.min(outerMaxTs, s + span);
+  }
+  if (e > outerMaxTs) {
+    e = outerMaxTs;
+    s = Math.max(outerMinTs, e - span);
+  }
+  return { startTs: Math.round(s), endTs: Math.round(e) };
+}
+
+function formatZoomSpan(seconds: number): string {
+  if (seconds < 3600) {
+    return `${Math.max(1, Math.round(seconds / 60))}m`;
+  }
+  if (seconds < 86400) {
+    const h = seconds / 3600;
+    return `${Number.isInteger(h) ? h : h.toFixed(1)}h`;
+  }
+  const d = seconds / 86400;
+  return `${Number.isInteger(d) ? d : d.toFixed(1)}d`;
+}
+
+function sliceSeriesForWindow<T extends { ts: number }>(
+  points: T[],
+  minTs: number,
+  maxTs: number
+): T[] {
+  if (!points.length) return points;
+  let startIdx = 0;
+  while (startIdx < points.length && points[startIdx].ts < minTs) {
+    startIdx++;
+  }
+  const keepFrom = Math.max(0, startIdx - 1);
+  let endIdx = points.length - 1;
+  while (endIdx >= keepFrom && points[endIdx].ts > maxTs) {
+    endIdx--;
+  }
+  const keepTo = Math.min(points.length - 1, endIdx + 1);
+  return points.slice(keepFrom, keepTo + 1);
 }
 
 function formatLiveDateTime(ms: number, timeZone?: string): string {
@@ -278,6 +360,12 @@ export function App() {
   const [hiddenBatteryNodes, setHiddenBatteryNodes] = useState<Record<string, boolean>>({});
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const [batteryHoverIdx, setBatteryHoverIdx] = useState<number | null>(null);
+  const [moistureZoom, setMoistureZoom] = useState<TimeRange | null>(null);
+  const [batteryZoom, setBatteryZoom] = useState<TimeRange | null>(null);
+  const [moistureDrag, setMoistureDrag] = useState<ChartDragState | null>(null);
+  const [batteryDrag, setBatteryDrag] = useState<ChartDragState | null>(null);
+  const moistureSvgRef = useRef<SVGSVGElement | null>(null);
+  const batterySvgRef = useRef<SVGSVGElement | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
@@ -332,10 +420,23 @@ export function App() {
 
   const fetchAll = useCallback(async () => {
     try {
+      const mParams = new URLSearchParams({ hours: String(hours) });
+      if (moistureZoom) {
+        const pad = Math.min(1800, Math.max(60, Math.round((moistureZoom.endTs - moistureZoom.startTs) * 0.35)));
+        mParams.set('start_ts', String(Math.floor(moistureZoom.startTs - pad)));
+        mParams.set('end_ts', String(Math.ceil(moistureZoom.endTs + pad)));
+      }
+      const bParams = new URLSearchParams({ hours: String(batteryHours) });
+      if (batteryZoom) {
+        const pad = Math.min(1800, Math.max(60, Math.round((batteryZoom.endTs - batteryZoom.startTs) * 0.35)));
+        bParams.set('start_ts', String(Math.floor(batteryZoom.startTs - pad)));
+        bParams.set('end_ts', String(Math.ceil(batteryZoom.endTs + pad)));
+      }
+
       const [stRes, hRes, bRes] = await Promise.all([
         fetch('api/state'),
-        fetch(`api/history?hours=${hours}`),
-        fetch(`api/battery-history?hours=${batteryHours}`),
+        fetch(`api/history?${mParams.toString()}`),
+        fetch(`api/battery-history?${bParams.toString()}`),
       ]);
       if (!stRes.ok) throw new Error(`HTTP ${stRes.status}`);
       const stJson: DashboardState = await stRes.json();
@@ -353,13 +454,17 @@ export function App() {
     } finally {
       setLoading(false);
     }
-  }, [hours, batteryHours, notify]);
+  }, [hours, batteryHours, moistureZoom, batteryZoom, notify]);
 
   useEffect(() => {
-    fetchAll();
+    const delay = moistureZoom || batteryZoom ? 160 : 0;
+    const initial = window.setTimeout(fetchAll, delay);
     const timer = window.setInterval(fetchAll, Math.max(3, state?.poll_seconds || 5) * 1000);
-    return () => window.clearInterval(timer);
-  }, [fetchAll, state?.poll_seconds]);
+    return () => {
+      window.clearTimeout(initial);
+      window.clearInterval(timer);
+    };
+  }, [fetchAll, state?.poll_seconds, moistureZoom, batteryZoom]);
 
   useEffect(() => {
     const clock = window.setInterval(() => setNowMs(Date.now()), 1000);
@@ -716,10 +821,19 @@ export function App() {
     return latest;
   }, [nowMs, state?.server_ts, history, batteryHistory]);
 
-  // Build aligned SVG chart geometry
+  // Build aligned SVG chart geometry with pan/zoom support
   const chartModel = useMemo(() => {
     const visibleSensors = (state?.sensors || []).filter((s) => !hiddenNodes[s.device_id]);
-    const seriesList = visibleSensors
+    const outerMaxTs = sharedMaxTs;
+    const outerMinTs = outerMaxTs - hours * 3600;
+    const activeRange = moistureZoom
+      ? clampZoomRange(moistureZoom.startTs, moistureZoom.endTs, outerMinTs, outerMaxTs)
+      : null;
+    const minTs = activeRange ? activeRange.startTs : outerMinTs;
+    const maxTs = activeRange ? activeRange.endTs : outerMaxTs;
+    const tsSpan = Math.max(MIN_ZOOM_SPAN_SECONDS, maxTs - minTs);
+
+    const rawSeriesList = visibleSensors
       .map((s) => ({
         sensor: s,
         style: sensorStyleMap[s.device_id] || SERIES_STYLES[0],
@@ -729,10 +843,16 @@ export function App() {
       }))
       .filter((entry) => entry.points.length > 0);
 
-    const allTs = seriesList.flatMap((e) => e.points.map((p) => p.ts));
-    const maxTs = sharedMaxTs;
-    const minTs = maxTs - hours * 3600;
-    const tsSpan = Math.max(60, maxTs - minTs);
+    const seriesList = rawSeriesList
+      .map((entry) => ({
+        ...entry,
+        points: sliceSeriesForWindow(entry.points, minTs, maxTs),
+      }))
+      .filter((entry) => entry.points.length > 0);
+
+    const visiblePts = seriesList.flatMap((e) =>
+      e.points.filter((p) => p.ts >= minTs && p.ts <= maxTs).map((p) => p.ts)
+    );
 
     const yMin = metric === 'moisture_pct' ? 0 : 0.6;
     const yMax = metric === 'moisture_pct' ? 100 : 2.8;
@@ -745,16 +865,13 @@ export function App() {
     const plotW = width - padL - padR;
     const plotH = height - padT - padB;
 
-    const toX = (ts: number) => {
-      const clampedTs = Math.max(minTs, Math.min(maxTs, ts));
-      return padL + ((clampedTs - minTs) / tsSpan) * plotW;
-    };
+    const toX = (ts: number) => padL + ((ts - minTs) / tsSpan) * plotW;
     const toY = (val: number) => {
       const clamped = Math.max(yMin, Math.min(yMax, val));
       return padT + plotH - ((clamped - yMin) / (yMax - yMin)) * plotH;
     };
 
-    const uniqueSortedTs = Array.from(new Set(allTs)).sort((a, b) => a - b);
+    const uniqueSortedTs = Array.from(new Set(visiblePts)).sort((a, b) => a - b);
 
     return {
       width,
@@ -765,8 +882,13 @@ export function App() {
       padB,
       plotW,
       plotH,
+      outerMinTs,
+      outerMaxTs,
       minTs,
       maxTs,
+      tsSpan,
+      isZoomed: activeRange !== null,
+      hasData: rawSeriesList.length > 0,
       yMin,
       yMax,
       seriesList,
@@ -774,17 +896,26 @@ export function App() {
       toX,
       toY,
     };
-  }, [state?.sensors, sharedMaxTs, sensorStyleMap, hiddenNodes, history, metric, hours]);
+  }, [state?.sensors, sharedMaxTs, sensorStyleMap, hiddenNodes, history, metric, hours, moistureZoom]);
 
   const hoverTs =
     hoverIdx !== null && chartModel.uniqueSortedTs[hoverIdx] !== undefined
       ? chartModel.uniqueSortedTs[hoverIdx]
       : null;
 
-  // Build separate Battery % SVG chart geometry
+  // Build separate Battery % SVG chart geometry with pan/zoom support
   const batteryChartModel = useMemo(() => {
     const visibleSensors = (state?.sensors || []).filter((s) => !hiddenBatteryNodes[s.device_id]);
-    const seriesList = visibleSensors
+    const outerMaxTs = sharedMaxTs;
+    const outerMinTs = outerMaxTs - batteryHours * 3600;
+    const activeRange = batteryZoom
+      ? clampZoomRange(batteryZoom.startTs, batteryZoom.endTs, outerMinTs, outerMaxTs)
+      : null;
+    const minTs = activeRange ? activeRange.startTs : outerMinTs;
+    const maxTs = activeRange ? activeRange.endTs : outerMaxTs;
+    const tsSpan = Math.max(MIN_ZOOM_SPAN_SECONDS, maxTs - minTs);
+
+    const rawSeriesList = visibleSensors
       .map((s) => ({
         sensor: s,
         style: sensorStyleMap[s.device_id] || SERIES_STYLES[0],
@@ -794,10 +925,16 @@ export function App() {
       }))
       .filter((entry) => entry.points.length > 0);
 
-    const allTs = seriesList.flatMap((e) => e.points.map((p) => p.ts));
-    const maxTs = sharedMaxTs;
-    const minTs = maxTs - batteryHours * 3600;
-    const tsSpan = Math.max(60, maxTs - minTs);
+    const seriesList = rawSeriesList
+      .map((entry) => ({
+        ...entry,
+        points: sliceSeriesForWindow(entry.points, minTs, maxTs),
+      }))
+      .filter((entry) => entry.points.length > 0);
+
+    const visiblePts = seriesList.flatMap((e) =>
+      e.points.filter((p) => p.ts >= minTs && p.ts <= maxTs).map((p) => p.ts)
+    );
 
     const yMin = batteryMetric === 'battery_pct' ? 0 : 3.2;
     const yMax = batteryMetric === 'battery_pct' ? 100 : 4.3;
@@ -810,16 +947,13 @@ export function App() {
     const plotW = width - padL - padR;
     const plotH = height - padT - padB;
 
-    const toX = (ts: number) => {
-      const clampedTs = Math.max(minTs, Math.min(maxTs, ts));
-      return padL + ((clampedTs - minTs) / tsSpan) * plotW;
-    };
+    const toX = (ts: number) => padL + ((ts - minTs) / tsSpan) * plotW;
     const toY = (val: number) => {
       const clamped = Math.max(yMin, Math.min(yMax, val));
       return padT + plotH - ((clamped - yMin) / (yMax - yMin)) * plotH;
     };
 
-    const uniqueSortedTs = Array.from(new Set(allTs)).sort((a, b) => a - b);
+    const uniqueSortedTs = Array.from(new Set(visiblePts)).sort((a, b) => a - b);
 
     return {
       width,
@@ -830,8 +964,13 @@ export function App() {
       padB,
       plotW,
       plotH,
+      outerMinTs,
+      outerMaxTs,
       minTs,
       maxTs,
+      tsSpan,
+      isZoomed: activeRange !== null,
+      hasData: rawSeriesList.length > 0,
       yMin,
       yMax,
       seriesList,
@@ -839,12 +978,76 @@ export function App() {
       toX,
       toY,
     };
-  }, [state?.sensors, sharedMaxTs, sensorStyleMap, hiddenBatteryNodes, batteryHistory, batteryMetric, batteryHours]);
+  }, [state?.sensors, sharedMaxTs, sensorStyleMap, hiddenBatteryNodes, batteryHistory, batteryMetric, batteryHours, batteryZoom]);
 
   const batteryHoverTs =
     batteryHoverIdx !== null && batteryChartModel.uniqueSortedTs[batteryHoverIdx] !== undefined
       ? batteryChartModel.uniqueSortedTs[batteryHoverIdx]
       : null;
+
+  const zoomChartByFactor = useCallback(
+    (
+      model: { outerMinTs: number; outerMaxTs: number; minTs: number; maxTs: number; tsSpan: number },
+      setZoom: React.Dispatch<React.SetStateAction<TimeRange | null>>,
+      factor: number,
+      anchorFrac = 0.5
+    ) => {
+      const clampedFrac = Math.max(0, Math.min(1, anchorFrac));
+      const anchorTs = model.minTs + clampedFrac * model.tsSpan;
+      const nextSpan = Math.max(
+        MIN_ZOOM_SPAN_SECONDS,
+        Math.min(model.outerMaxTs - model.outerMinTs, model.tsSpan * factor)
+      );
+      const nextStart = anchorTs - clampedFrac * nextSpan;
+      const nextEnd = nextStart + nextSpan;
+      setZoom(clampZoomRange(nextStart, nextEnd, model.outerMinTs, model.outerMaxTs));
+    },
+    []
+  );
+
+  const panChartByFraction = useCallback(
+    (
+      model: { outerMinTs: number; outerMaxTs: number; minTs: number; maxTs: number; tsSpan: number },
+      setZoom: React.Dispatch<React.SetStateAction<TimeRange | null>>,
+      fraction: number
+    ) => {
+      const delta = Math.round(model.tsSpan * fraction);
+      setZoom(clampZoomRange(model.minTs + delta, model.maxTs + delta, model.outerMinTs, model.outerMaxTs));
+    },
+    []
+  );
+
+  useEffect(() => {
+    const el = moistureSvgRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) < 0.5) return;
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const svgX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * chartModel.width;
+      const frac = Math.max(0, Math.min(1, (svgX - chartModel.padL) / chartModel.plotW));
+      const factor = e.deltaY < 0 ? 0.72 : 1.38;
+      zoomChartByFactor(chartModel, setMoistureZoom, factor, frac);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [chartModel, zoomChartByFactor]);
+
+  useEffect(() => {
+    const el = batterySvgRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) < 0.5) return;
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const svgX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * batteryChartModel.width;
+      const frac = Math.max(0, Math.min(1, (svgX - batteryChartModel.padL) / batteryChartModel.plotW));
+      const factor = e.deltaY < 0 ? 0.72 : 1.38;
+      zoomChartByFactor(batteryChartModel, setBatteryZoom, factor, frac);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [batteryChartModel, zoomChartByFactor]);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
@@ -1095,17 +1298,71 @@ export function App() {
                 Multi-Sensor Historical Timeline
               </h2>
               <p className="text-xs text-slate-500">
-                Hover chart points to inspect timestamped calibration values across active nodes.
+                Drag to zoom (or pan when zoomed) · Scroll wheel zooms down to 1m · Double-click resets.
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex items-center gap-0.5 p-1 bg-slate-100 rounded-md text-xs">
+                <button
+                  type="button"
+                  title="Pan earlier"
+                  disabled={!chartModel.isZoomed || chartModel.minTs <= chartModel.outerMinTs + 1}
+                  onClick={() => panChartByFraction(chartModel, setMoistureZoom, -0.35)}
+                  className="p-1 text-slate-600 hover:text-slate-900 disabled:opacity-35 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="Zoom out"
+                  disabled={!chartModel.isZoomed}
+                  onClick={() => zoomChartByFactor(chartModel, setMoistureZoom, 1.5, 0.5)}
+                  className="p-1 text-slate-600 hover:text-slate-900 disabled:opacity-35 cursor-pointer"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                </button>
+                <span className="px-1.5 font-mono text-[11px] text-slate-700 tabular-nums whitespace-nowrap">
+                  {chartModel.isZoomed ? `Zoom ${formatZoomSpan(chartModel.tsSpan)}` : `${hours < 48 ? `${hours}h` : `${Math.round(hours / 24)}d`}`}
+                </span>
+                <button
+                  type="button"
+                  title="Zoom in (1m min)"
+                  disabled={chartModel.tsSpan <= MIN_ZOOM_SPAN_SECONDS + 1}
+                  onClick={() => zoomChartByFactor(chartModel, setMoistureZoom, 0.6, 0.75)}
+                  className="p-1 text-slate-600 hover:text-slate-900 disabled:opacity-35 cursor-pointer"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="Pan later"
+                  disabled={!chartModel.isZoomed || chartModel.maxTs >= chartModel.outerMaxTs - 1}
+                  onClick={() => panChartByFraction(chartModel, setMoistureZoom, 0.35)}
+                  className="p-1 text-slate-600 hover:text-slate-900 disabled:opacity-35 cursor-pointer"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+                {chartModel.isZoomed && (
+                  <button
+                    type="button"
+                    onClick={() => setMoistureZoom(null)}
+                    className="ml-0.5 px-2 py-0.5 text-[11px] font-medium bg-white text-cyan-800 rounded shadow-xs hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+
               <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
                 {[6, 24, 168, 720].map((h) => (
                   <button
                     key={h}
                     type="button"
-                    onClick={() => setHours(h)}
+                    onClick={() => {
+                      setMoistureZoom(null);
+                      setHours(h);
+                    }}
                     className={`px-2.5 py-1 text-xs rounded transition-colors cursor-pointer whitespace-nowrap ${
                       hours === h ? 'bg-white text-slate-900 font-medium shadow-xs' : 'text-slate-600 hover:text-slate-900'
                     }`}
@@ -1138,7 +1395,7 @@ export function App() {
             </div>
           </div>
 
-          {chartModel.seriesList.length === 0 ? (
+          {!chartModel.hasData && !chartModel.isZoomed ? (
             <div className="h-[240px] flex flex-col items-center justify-center border border-dashed border-slate-200 rounded-md text-center px-6">
               <p className="text-sm font-medium text-slate-700">No time-series readings in this window</p>
               <p className="text-xs text-slate-500 mt-1">
@@ -1149,17 +1406,79 @@ export function App() {
             <div className="space-y-3">
               <div className="overflow-x-auto">
                 <svg
+                  ref={moistureSvgRef}
                   viewBox={`0 0 ${chartModel.width} ${chartModel.height}`}
-                  className="w-full h-[280px] select-none"
-                  onMouseLeave={() => setHoverIdx(null)}
-                  onMouseMove={(e) => {
-                    if (!chartModel.uniqueSortedTs.length) return;
+                  className={`w-full h-[280px] select-none ${
+                    moistureDrag?.mode === 'pan'
+                      ? 'cursor-grabbing'
+                      : chartModel.isZoomed
+                      ? 'cursor-grab'
+                      : 'cursor-crosshair'
+                  }`}
+                  onDoubleClick={() => setMoistureZoom(null)}
+                  onMouseDown={(e) => {
+                    if (e.button !== 0) return;
                     const rect = e.currentTarget.getBoundingClientRect();
-                    const relX = ((e.clientX - rect.left) / rect.width) * chartModel.width;
+                    const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * chartModel.width;
+                    const clampedX = Math.max(chartModel.padL, Math.min(chartModel.padL + chartModel.plotW, relX));
+                    const ts = chartModel.minTs + ((clampedX - chartModel.padL) / chartModel.plotW) * chartModel.tsSpan;
+                    const mode = e.shiftKey || !chartModel.isZoomed ? 'select' : 'pan';
+                    setMoistureDrag({
+                      mode,
+                      anchorClientX: e.clientX,
+                      anchorTs: ts,
+                      currentTs: ts,
+                      origStart: chartModel.minTs,
+                      origEnd: chartModel.maxTs,
+                    });
+                  }}
+                  onMouseLeave={() => {
+                    setHoverIdx(null);
+                    setMoistureDrag(null);
+                  }}
+                  onMouseUp={() => {
+                    if (moistureDrag?.mode === 'select') {
+                      const diff = Math.abs(moistureDrag.currentTs - moistureDrag.anchorTs);
+                      if (diff >= 10) {
+                        setMoistureZoom(
+                          clampZoomRange(
+                            moistureDrag.anchorTs,
+                            moistureDrag.currentTs,
+                            chartModel.outerMinTs,
+                            chartModel.outerMaxTs
+                          )
+                        );
+                      }
+                    }
+                    setMoistureDrag(null);
+                  }}
+                  onMouseMove={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * chartModel.width;
+                    if (moistureDrag) {
+                      if (moistureDrag.mode === 'select') {
+                        const clampedX = Math.max(chartModel.padL, Math.min(chartModel.padL + chartModel.plotW, relX));
+                        const ts = chartModel.minTs + ((clampedX - chartModel.padL) / chartModel.plotW) * chartModel.tsSpan;
+                        setMoistureDrag((prev) => (prev ? { ...prev, currentTs: ts } : null));
+                      } else {
+                        const plotScreenW = (chartModel.plotW / chartModel.width) * Math.max(1, rect.width);
+                        const deltaPx = e.clientX - moistureDrag.anchorClientX;
+                        const deltaTs = (deltaPx / Math.max(1, plotScreenW)) * (moistureDrag.origEnd - moistureDrag.origStart);
+                        setMoistureZoom(
+                          clampZoomRange(
+                            moistureDrag.origStart - deltaTs,
+                            moistureDrag.origEnd - deltaTs,
+                            chartModel.outerMinTs,
+                            chartModel.outerMaxTs
+                          )
+                        );
+                      }
+                      return;
+                    }
+                    if (!chartModel.uniqueSortedTs.length) return;
                     const targetTs =
                       chartModel.minTs +
-                      ((relX - chartModel.padL) / chartModel.plotW) *
-                        Math.max(60, chartModel.maxTs - chartModel.minTs);
+                      ((relX - chartModel.padL) / chartModel.plotW) * chartModel.tsSpan;
                     let bestIdx = 0;
                     let bestDiff = Infinity;
                     chartModel.uniqueSortedTs.forEach((t, i) => {
@@ -1172,6 +1491,17 @@ export function App() {
                     setHoverIdx(bestIdx);
                   }}
                 >
+                  <defs>
+                    <clipPath id="moisture-plot-clip">
+                      <rect
+                        x={chartModel.padL}
+                        y={chartModel.padT - 6}
+                        width={chartModel.plotW}
+                        height={chartModel.plotH + 12}
+                      />
+                    </clipPath>
+                  </defs>
+
                   {/* Moisture threshold bands */}
                   {metric === 'moisture_pct' && (
                     <>
@@ -1218,43 +1548,64 @@ export function App() {
                     );
                   })}
 
-                  {/* Lines */}
-                  {chartModel.seriesList.map(({ sensor, style, points }) => {
-                    const pathData = points
-                      .map((p, idx) => {
-                        const val = metric === 'moisture_pct' ? p.moisture_pct! : p.voltage!;
-                        return `${idx === 0 ? 'M' : 'L'} ${chartModel.toX(p.ts).toFixed(1)} ${chartModel.toY(val).toFixed(1)}`;
-                      })
-                      .join(' ');
-                    const lastPt = points[points.length - 1];
-                    const lastVal = lastPt ? (metric === 'moisture_pct' ? lastPt.moisture_pct! : lastPt.voltage!) : null;
-                    return (
-                      <g key={sensor.device_id}>
-                        <path
-                          d={pathData}
-                          fill="none"
-                          stroke={style.color}
-                          strokeWidth="2.25"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeDasharray={style.dashArray}
-                        />
-                        {lastPt && lastVal !== null && (
-                          <circle
-                            cx={chartModel.toX(lastPt.ts)}
-                            cy={chartModel.toY(lastVal)}
-                            r="3"
-                            fill={style.color}
-                            stroke="#ffffff"
-                            strokeWidth="1.2"
+                  {/* Lines clipped cleanly to plot bounds */}
+                  <g clipPath="url(#moisture-plot-clip)">
+                    {chartModel.seriesList.map(({ sensor, style, points }) => {
+                      const pathData = points
+                        .map((p, idx) => {
+                          const val = metric === 'moisture_pct' ? p.moisture_pct! : p.voltage!;
+                          return `${idx === 0 ? 'M' : 'L'} ${chartModel.toX(p.ts).toFixed(1)} ${chartModel.toY(val).toFixed(1)}`;
+                        })
+                        .join(' ');
+                      const lastPt = points[points.length - 1];
+                      const lastVal = lastPt ? (metric === 'moisture_pct' ? lastPt.moisture_pct! : lastPt.voltage!) : null;
+                      return (
+                        <g key={sensor.device_id}>
+                          <path
+                            d={pathData}
+                            fill="none"
+                            stroke={style.color}
+                            strokeWidth="2.25"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            strokeDasharray={style.dashArray}
                           />
-                        )}
-                      </g>
+                          {lastPt && lastVal !== null && (
+                            <circle
+                              cx={chartModel.toX(lastPt.ts)}
+                              cy={chartModel.toY(lastVal)}
+                              r="3"
+                              fill={style.color}
+                              stroke="#ffffff"
+                              strokeWidth="1.2"
+                            />
+                          )}
+                        </g>
+                      );
+                    })}
+                  </g>
+
+                  {/* Drag-to-zoom selection highlight */}
+                  {moistureDrag?.mode === 'select' && (() => {
+                    const x1 = chartModel.toX(Math.min(moistureDrag.anchorTs, moistureDrag.currentTs));
+                    const x2 = chartModel.toX(Math.max(moistureDrag.anchorTs, moistureDrag.currentTs));
+                    return (
+                      <rect
+                        x={x1}
+                        y={chartModel.padT}
+                        width={Math.max(2, x2 - x1)}
+                        height={chartModel.plotH}
+                        fill="#0891b2"
+                        fillOpacity="0.14"
+                        stroke="#0891b2"
+                        strokeWidth="1"
+                        strokeDasharray="3 3"
+                      />
                     );
-                  })}
+                  })()}
 
                   {/* Hover crosshair */}
-                  {hoverTs !== null && (
+                  {hoverTs !== null && !moistureDrag && (
                     <line
                       x1={chartModel.toX(hoverTs)}
                       x2={chartModel.toX(hoverTs)}
@@ -1265,9 +1616,17 @@ export function App() {
                     />
                   )}
 
-                  {/* X-axis start/end timestamps */}
+                  {/* X-axis start/mid/end timestamps */}
                   <text x={chartModel.padL} y={chartModel.height - 8} className="fill-slate-500 text-[10px] font-mono">
-                    {formatClock(chartModel.minTs, state?.timezone)}
+                    {formatClock(chartModel.minTs, state?.timezone, chartModel.tsSpan <= 900)}
+                  </text>
+                  <text
+                    x={chartModel.padL + chartModel.plotW / 2}
+                    y={chartModel.height - 8}
+                    textAnchor="middle"
+                    className="fill-slate-400 text-[10px] font-mono"
+                  >
+                    {formatClock((chartModel.minTs + chartModel.maxTs) / 2, state?.timezone, chartModel.tsSpan <= 900)}
                   </text>
                   <text
                     x={chartModel.width - chartModel.padR}
@@ -1275,7 +1634,7 @@ export function App() {
                     textAnchor="end"
                     className="fill-slate-500 text-[10px] font-mono"
                   >
-                    {formatClock(chartModel.maxTs, state?.timezone)}
+                    {formatClock(chartModel.maxTs, state?.timezone, chartModel.tsSpan <= 900)}
                   </text>
                 </svg>
               </div>
@@ -1303,7 +1662,7 @@ export function App() {
                 </div>
                 {hoverTs !== null && (
                   <span className="font-mono text-slate-600 tabular-nums">
-                    Cursor: {formatClock(hoverTs, state?.timezone)}
+                    Cursor: {formatClock(hoverTs, state?.timezone, chartModel.tsSpan <= 3600)}
                   </span>
                 )}
               </div>
@@ -1319,17 +1678,71 @@ export function App() {
                 Battery Power Remaining (%)
               </h2>
               <p className="text-xs text-slate-500">
-                Tracks LiPo % remaining &amp; cell voltage published to <span className="font-mono">{state?.topic_prefix || 'tumi'}/+/battery</span> or moisture payloads.
+                Tracks LiPo % remaining &amp; cell voltage published to <span className="font-mono">{state?.topic_prefix || 'tumi'}/+/battery</span> · Drag or scroll to zoom (1m min).
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex items-center gap-0.5 p-1 bg-slate-100 rounded-md text-xs">
+                <button
+                  type="button"
+                  title="Pan earlier"
+                  disabled={!batteryChartModel.isZoomed || batteryChartModel.minTs <= batteryChartModel.outerMinTs + 1}
+                  onClick={() => panChartByFraction(batteryChartModel, setBatteryZoom, -0.35)}
+                  className="p-1 text-slate-600 hover:text-slate-900 disabled:opacity-35 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="Zoom out"
+                  disabled={!batteryChartModel.isZoomed}
+                  onClick={() => zoomChartByFactor(batteryChartModel, setBatteryZoom, 1.5, 0.5)}
+                  className="p-1 text-slate-600 hover:text-slate-900 disabled:opacity-35 cursor-pointer"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                </button>
+                <span className="px-1.5 font-mono text-[11px] text-slate-700 tabular-nums whitespace-nowrap">
+                  {batteryChartModel.isZoomed ? `Zoom ${formatZoomSpan(batteryChartModel.tsSpan)}` : `${batteryHours < 48 ? `${batteryHours}h` : `${Math.round(batteryHours / 24)}d`}`}
+                </span>
+                <button
+                  type="button"
+                  title="Zoom in (1m min)"
+                  disabled={batteryChartModel.tsSpan <= MIN_ZOOM_SPAN_SECONDS + 1}
+                  onClick={() => zoomChartByFactor(batteryChartModel, setBatteryZoom, 0.6, 0.75)}
+                  className="p-1 text-slate-600 hover:text-slate-900 disabled:opacity-35 cursor-pointer"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  title="Pan later"
+                  disabled={!batteryChartModel.isZoomed || batteryChartModel.maxTs >= batteryChartModel.outerMaxTs - 1}
+                  onClick={() => panChartByFraction(batteryChartModel, setBatteryZoom, 0.35)}
+                  className="p-1 text-slate-600 hover:text-slate-900 disabled:opacity-35 cursor-pointer"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+                {batteryChartModel.isZoomed && (
+                  <button
+                    type="button"
+                    onClick={() => setBatteryZoom(null)}
+                    className="ml-0.5 px-2 py-0.5 text-[11px] font-medium bg-white text-cyan-800 rounded shadow-xs hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                  >
+                    Reset
+                  </button>
+                )}
+              </div>
+
               <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-md">
                 {[6, 24, 168, 720].map((h) => (
                   <button
                     key={h}
                     type="button"
-                    onClick={() => setBatteryHours(h)}
+                    onClick={() => {
+                      setBatteryZoom(null);
+                      setBatteryHours(h);
+                    }}
                     className={`px-2.5 py-1 text-xs rounded transition-colors cursor-pointer whitespace-nowrap ${
                       batteryHours === h ? 'bg-white text-slate-900 font-medium shadow-xs' : 'text-slate-600 hover:text-slate-900'
                     }`}
@@ -1362,7 +1775,7 @@ export function App() {
             </div>
           </div>
 
-          {batteryChartModel.seriesList.length === 0 ? (
+          {!batteryChartModel.hasData && !batteryChartModel.isZoomed ? (
             <div className="h-[200px] flex flex-col items-center justify-center border border-dashed border-slate-200 rounded-md text-center px-6">
               <p className="text-sm font-medium text-slate-700">No battery telemetry recorded in this window</p>
               <p className="text-xs text-slate-500 mt-1">
@@ -1374,17 +1787,79 @@ export function App() {
             <div className="space-y-3">
               <div className="overflow-x-auto">
                 <svg
+                  ref={batterySvgRef}
                   viewBox={`0 0 ${batteryChartModel.width} ${batteryChartModel.height}`}
-                  className="w-full h-[250px] select-none"
-                  onMouseLeave={() => setBatteryHoverIdx(null)}
-                  onMouseMove={(e) => {
-                    if (!batteryChartModel.uniqueSortedTs.length) return;
+                  className={`w-full h-[250px] select-none ${
+                    batteryDrag?.mode === 'pan'
+                      ? 'cursor-grabbing'
+                      : batteryChartModel.isZoomed
+                      ? 'cursor-grab'
+                      : 'cursor-crosshair'
+                  }`}
+                  onDoubleClick={() => setBatteryZoom(null)}
+                  onMouseDown={(e) => {
+                    if (e.button !== 0) return;
                     const rect = e.currentTarget.getBoundingClientRect();
-                    const relX = ((e.clientX - rect.left) / rect.width) * batteryChartModel.width;
+                    const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * batteryChartModel.width;
+                    const clampedX = Math.max(batteryChartModel.padL, Math.min(batteryChartModel.padL + batteryChartModel.plotW, relX));
+                    const ts = batteryChartModel.minTs + ((clampedX - batteryChartModel.padL) / batteryChartModel.plotW) * batteryChartModel.tsSpan;
+                    const mode = e.shiftKey || !batteryChartModel.isZoomed ? 'select' : 'pan';
+                    setBatteryDrag({
+                      mode,
+                      anchorClientX: e.clientX,
+                      anchorTs: ts,
+                      currentTs: ts,
+                      origStart: batteryChartModel.minTs,
+                      origEnd: batteryChartModel.maxTs,
+                    });
+                  }}
+                  onMouseLeave={() => {
+                    setBatteryHoverIdx(null);
+                    setBatteryDrag(null);
+                  }}
+                  onMouseUp={() => {
+                    if (batteryDrag?.mode === 'select') {
+                      const diff = Math.abs(batteryDrag.currentTs - batteryDrag.anchorTs);
+                      if (diff >= 10) {
+                        setBatteryZoom(
+                          clampZoomRange(
+                            batteryDrag.anchorTs,
+                            batteryDrag.currentTs,
+                            batteryChartModel.outerMinTs,
+                            batteryChartModel.outerMaxTs
+                          )
+                        );
+                      }
+                    }
+                    setBatteryDrag(null);
+                  }}
+                  onMouseMove={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const relX = ((e.clientX - rect.left) / Math.max(1, rect.width)) * batteryChartModel.width;
+                    if (batteryDrag) {
+                      if (batteryDrag.mode === 'select') {
+                        const clampedX = Math.max(batteryChartModel.padL, Math.min(batteryChartModel.padL + batteryChartModel.plotW, relX));
+                        const ts = batteryChartModel.minTs + ((clampedX - batteryChartModel.padL) / batteryChartModel.plotW) * batteryChartModel.tsSpan;
+                        setBatteryDrag((prev) => (prev ? { ...prev, currentTs: ts } : null));
+                      } else {
+                        const plotScreenW = (batteryChartModel.plotW / batteryChartModel.width) * Math.max(1, rect.width);
+                        const deltaPx = e.clientX - batteryDrag.anchorClientX;
+                        const deltaTs = (deltaPx / Math.max(1, plotScreenW)) * (batteryDrag.origEnd - batteryDrag.origStart);
+                        setBatteryZoom(
+                          clampZoomRange(
+                            batteryDrag.origStart - deltaTs,
+                            batteryDrag.origEnd - deltaTs,
+                            batteryChartModel.outerMinTs,
+                            batteryChartModel.outerMaxTs
+                          )
+                        );
+                      }
+                      return;
+                    }
+                    if (!batteryChartModel.uniqueSortedTs.length) return;
                     const targetTs =
                       batteryChartModel.minTs +
-                      ((relX - batteryChartModel.padL) / batteryChartModel.plotW) *
-                        Math.max(60, batteryChartModel.maxTs - batteryChartModel.minTs);
+                      ((relX - batteryChartModel.padL) / batteryChartModel.plotW) * batteryChartModel.tsSpan;
                     let bestIdx = 0;
                     let bestDiff = Infinity;
                     batteryChartModel.uniqueSortedTs.forEach((t, i) => {
@@ -1397,6 +1872,17 @@ export function App() {
                     setBatteryHoverIdx(bestIdx);
                   }}
                 >
+                  <defs>
+                    <clipPath id="battery-plot-clip">
+                      <rect
+                        x={batteryChartModel.padL}
+                        y={batteryChartModel.padT - 6}
+                        width={batteryChartModel.plotW}
+                        height={batteryChartModel.plotH + 12}
+                      />
+                    </clipPath>
+                  </defs>
+
                   {batteryMetric === 'battery_pct' && (
                     <>
                       <rect
@@ -1441,41 +1927,61 @@ export function App() {
                     );
                   })}
 
-                  {batteryChartModel.seriesList.map(({ sensor, style, points }) => {
-                    const pathData = points
-                      .map((p, idx) => {
-                        const val = batteryMetric === 'battery_pct' ? p.battery_pct! : p.battery_v!;
-                        return `${idx === 0 ? 'M' : 'L'} ${batteryChartModel.toX(p.ts).toFixed(1)} ${batteryChartModel.toY(val).toFixed(1)}`;
-                      })
-                      .join(' ');
-                    const lastPt = points[points.length - 1];
-                    const lastVal = lastPt ? (batteryMetric === 'battery_pct' ? lastPt.battery_pct! : lastPt.battery_v!) : null;
-                    return (
-                      <g key={sensor.device_id}>
-                        <path
-                          d={pathData}
-                          fill="none"
-                          stroke={style.color}
-                          strokeWidth="2.25"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeDasharray={style.dashArray}
-                        />
-                        {lastPt && lastVal !== null && (
-                          <circle
-                            cx={batteryChartModel.toX(lastPt.ts)}
-                            cy={batteryChartModel.toY(lastVal)}
-                            r="3"
-                            fill={style.color}
-                            stroke="#ffffff"
-                            strokeWidth="1.2"
+                  <g clipPath="url(#battery-plot-clip)">
+                    {batteryChartModel.seriesList.map(({ sensor, style, points }) => {
+                      const pathData = points
+                        .map((p, idx) => {
+                          const val = batteryMetric === 'battery_pct' ? p.battery_pct! : p.battery_v!;
+                          return `${idx === 0 ? 'M' : 'L'} ${batteryChartModel.toX(p.ts).toFixed(1)} ${batteryChartModel.toY(val).toFixed(1)}`;
+                        })
+                        .join(' ');
+                      const lastPt = points[points.length - 1];
+                      const lastVal = lastPt ? (batteryMetric === 'battery_pct' ? lastPt.battery_pct! : lastPt.battery_v!) : null;
+                      return (
+                        <g key={sensor.device_id}>
+                          <path
+                            d={pathData}
+                            fill="none"
+                            stroke={style.color}
+                            strokeWidth="2.25"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            strokeDasharray={style.dashArray}
                           />
-                        )}
-                      </g>
-                    );
-                  })}
+                          {lastPt && lastVal !== null && (
+                            <circle
+                              cx={batteryChartModel.toX(lastPt.ts)}
+                              cy={batteryChartModel.toY(lastVal)}
+                              r="3"
+                              fill={style.color}
+                              stroke="#ffffff"
+                              strokeWidth="1.2"
+                            />
+                          )}
+                        </g>
+                      );
+                    })}
+                  </g>
 
-                  {batteryHoverTs !== null && (
+                  {batteryDrag?.mode === 'select' && (() => {
+                    const x1 = batteryChartModel.toX(Math.min(batteryDrag.anchorTs, batteryDrag.currentTs));
+                    const x2 = batteryChartModel.toX(Math.max(batteryDrag.anchorTs, batteryDrag.currentTs));
+                    return (
+                      <rect
+                        x={x1}
+                        y={batteryChartModel.padT}
+                        width={Math.max(2, x2 - x1)}
+                        height={batteryChartModel.plotH}
+                        fill="#0891b2"
+                        fillOpacity="0.14"
+                        stroke="#0891b2"
+                        strokeWidth="1"
+                        strokeDasharray="3 3"
+                      />
+                    );
+                  })()}
+
+                  {batteryHoverTs !== null && !batteryDrag && (
                     <line
                       x1={batteryChartModel.toX(batteryHoverTs)}
                       x2={batteryChartModel.toX(batteryHoverTs)}
@@ -1487,7 +1993,15 @@ export function App() {
                   )}
 
                   <text x={batteryChartModel.padL} y={batteryChartModel.height - 8} className="fill-slate-500 text-[10px] font-mono">
-                    {formatClock(batteryChartModel.minTs, state?.timezone)}
+                    {formatClock(batteryChartModel.minTs, state?.timezone, batteryChartModel.tsSpan <= 900)}
+                  </text>
+                  <text
+                    x={batteryChartModel.padL + batteryChartModel.plotW / 2}
+                    y={batteryChartModel.height - 8}
+                    textAnchor="middle"
+                    className="fill-slate-400 text-[10px] font-mono"
+                  >
+                    {formatClock((batteryChartModel.minTs + batteryChartModel.maxTs) / 2, state?.timezone, batteryChartModel.tsSpan <= 900)}
                   </text>
                   <text
                     x={batteryChartModel.width - batteryChartModel.padR}
@@ -1495,7 +2009,7 @@ export function App() {
                     textAnchor="end"
                     className="fill-slate-500 text-[10px] font-mono"
                   >
-                    {formatClock(batteryChartModel.maxTs, state?.timezone)}
+                    {formatClock(batteryChartModel.maxTs, state?.timezone, batteryChartModel.tsSpan <= 900)}
                   </text>
                 </svg>
               </div>
@@ -1527,7 +2041,7 @@ export function App() {
                 </div>
                 {batteryHoverTs !== null && (
                   <span className="font-mono text-slate-600 tabular-nums">
-                    Cursor: {formatClock(batteryHoverTs, state?.timezone)}
+                    Cursor: {formatClock(batteryHoverTs, state?.timezone, batteryChartModel.tsSpan <= 3600)}
                   </span>
                 )}
               </div>
