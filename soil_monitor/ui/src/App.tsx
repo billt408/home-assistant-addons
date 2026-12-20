@@ -143,16 +143,39 @@ export interface SmsAlertsConfig {
   webhook_token: string;
 }
 
-const CHART_PALETTE = [
-  '#0891b2',
-  '#16a34a',
-  '#d97706',
-  '#4f46e5',
-  '#dc2626',
-  '#0d9488',
-  '#9333ea',
-  '#ca8a04',
+interface SeriesStyle {
+  color: string;
+  dashArray?: string;
+  label: string;
+}
+
+const SERIES_STYLES: SeriesStyle[] = [
+  { color: '#0284c7', dashArray: undefined, label: 'Solid' },
+  { color: '#ea580c', dashArray: '8 5', label: 'Dashed' },
+  { color: '#16a34a', dashArray: '1.5 5', label: 'Dotted' },
+  { color: '#9333ea', dashArray: '10 4 1.5 4', label: 'Dash-Dot' },
+  { color: '#e11d48', dashArray: '4 4', label: 'Short Dash' },
+  { color: '#ca8a04', dashArray: '10 3.5 1.5 3.5 1.5 3.5', label: 'Dash-Dot-Dot' },
+  { color: '#0d9488', dashArray: '6 3 2 3', label: 'Med Dash-Dot' },
+  { color: '#4f46e5', dashArray: '14 5', label: 'Wide Dash' },
 ];
+
+function SeriesSwatch({ style }: { style: SeriesStyle }) {
+  return (
+    <svg width="24" height="10" viewBox="0 0 24 10" className="shrink-0" aria-hidden="true">
+      <line
+        x1="1.5"
+        y1="5"
+        x2="22.5"
+        y2="5"
+        stroke={style.color}
+        strokeWidth="2.4"
+        strokeLinecap="round"
+        strokeDasharray={style.dashArray}
+      />
+    </svg>
+  );
+}
 
 function formatRelativeAge(seconds: number | null): string {
   if (seconds === null || seconds < 0) return 'Never';
@@ -605,13 +628,21 @@ export function App() {
     }
   };
 
+  const sensorStyleMap = useMemo(() => {
+    const map: Record<string, SeriesStyle> = {};
+    (state?.sensors || []).forEach((s, idx) => {
+      map[s.device_id] = SERIES_STYLES[idx % SERIES_STYLES.length];
+    });
+    return map;
+  }, [state?.sensors]);
+
   // Build aligned SVG chart geometry
   const chartModel = useMemo(() => {
     const visibleSensors = (state?.sensors || []).filter((s) => !hiddenNodes[s.device_id]);
     const seriesList = visibleSensors
-      .map((s, idx) => ({
+      .map((s) => ({
         sensor: s,
-        color: CHART_PALETTE[idx % CHART_PALETTE.length],
+        style: sensorStyleMap[s.device_id] || SERIES_STYLES[0],
         points: (history[s.device_id] || []).filter((p) =>
           metric === 'moisture_pct' ? p.moisture_pct !== null : p.voltage !== null
         ),
@@ -660,7 +691,7 @@ export function App() {
       toX,
       toY,
     };
-  }, [state?.sensors, hiddenNodes, history, metric, hours]);
+  }, [state?.sensors, sensorStyleMap, hiddenNodes, history, metric, hours]);
 
   const hoverTs =
     hoverIdx !== null && chartModel.uniqueSortedTs[hoverIdx] !== undefined
@@ -671,9 +702,9 @@ export function App() {
   const batteryChartModel = useMemo(() => {
     const visibleSensors = (state?.sensors || []).filter((s) => !hiddenBatteryNodes[s.device_id]);
     const seriesList = visibleSensors
-      .map((s, idx) => ({
+      .map((s) => ({
         sensor: s,
-        color: CHART_PALETTE[idx % CHART_PALETTE.length],
+        style: sensorStyleMap[s.device_id] || SERIES_STYLES[0],
         points: (batteryHistory[s.device_id] || []).filter((p) =>
           batteryMetric === 'battery_pct' ? p.battery_pct !== null : p.battery_v !== null
         ),
@@ -722,7 +753,7 @@ export function App() {
       toX,
       toY,
     };
-  }, [state?.sensors, hiddenBatteryNodes, batteryHistory, batteryMetric, batteryHours]);
+  }, [state?.sensors, sensorStyleMap, hiddenBatteryNodes, batteryHistory, batteryMetric, batteryHours]);
 
   const batteryHoverTs =
     batteryHoverIdx !== null && batteryChartModel.uniqueSortedTs[batteryHoverIdx] !== undefined
@@ -1087,7 +1118,7 @@ export function App() {
                   })}
 
                   {/* Lines */}
-                  {chartModel.seriesList.map(({ sensor, color, points }) => {
+                  {chartModel.seriesList.map(({ sensor, style, points }) => {
                     const pathData = points
                       .map((p, idx) => {
                         const val = metric === 'moisture_pct' ? p.moisture_pct! : p.voltage!;
@@ -1099,9 +1130,11 @@ export function App() {
                         <path
                           d={pathData}
                           fill="none"
-                          stroke={color}
-                          strokeWidth="2"
+                          stroke={style.color}
+                          strokeWidth="2.25"
+                          strokeLinecap="round"
                           strokeLinejoin="round"
+                          strokeDasharray={style.dashArray}
                         />
                       </g>
                     );
@@ -1139,17 +1172,17 @@ export function App() {
                 <div className="flex flex-wrap items-center gap-2">
                   {(state?.sensors || []).map((s, idx) => {
                     const hidden = !!hiddenNodes[s.device_id];
-                    const color = CHART_PALETTE[idx % CHART_PALETTE.length];
+                    const style = sensorStyleMap[s.device_id] || SERIES_STYLES[idx % SERIES_STYLES.length];
                     return (
                       <button
                         key={s.device_id}
                         type="button"
                         onClick={() => setHiddenNodes((prev) => ({ ...prev, [s.device_id]: !prev[s.device_id] }))}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-xs cursor-pointer transition-opacity ${
+                        className={`inline-flex items-center gap-2 px-2.5 py-1 rounded border text-xs cursor-pointer transition-opacity ${
                           hidden ? 'opacity-45 bg-slate-50 border-slate-200' : 'bg-white border-slate-300'
                         }`}
                       >
-                        <span className="w-2.5 h-2.5 rounded-xs shrink-0" style={{ backgroundColor: color }} />
+                        <SeriesSwatch style={style} />
                         <span className="font-medium text-slate-800">{s.friendly_name}</span>
                       </button>
                     );
@@ -1295,7 +1328,7 @@ export function App() {
                     );
                   })}
 
-                  {batteryChartModel.seriesList.map(({ sensor, color, points }) => {
+                  {batteryChartModel.seriesList.map(({ sensor, style, points }) => {
                     const pathData = points
                       .map((p, idx) => {
                         const val = batteryMetric === 'battery_pct' ? p.battery_pct! : p.battery_v!;
@@ -1307,9 +1340,11 @@ export function App() {
                         <path
                           d={pathData}
                           fill="none"
-                          stroke={color}
-                          strokeWidth="2"
+                          stroke={style.color}
+                          strokeWidth="2.25"
+                          strokeLinecap="round"
                           strokeLinejoin="round"
+                          strokeDasharray={style.dashArray}
                         />
                       </g>
                     );
@@ -1344,17 +1379,17 @@ export function App() {
                 <div className="flex flex-wrap items-center gap-2">
                   {(state?.sensors || []).map((s, idx) => {
                     const hidden = !!hiddenBatteryNodes[s.device_id];
-                    const color = CHART_PALETTE[idx % CHART_PALETTE.length];
+                    const style = sensorStyleMap[s.device_id] || SERIES_STYLES[idx % SERIES_STYLES.length];
                     return (
                       <button
                         key={s.device_id}
                         type="button"
                         onClick={() => setHiddenBatteryNodes((prev) => ({ ...prev, [s.device_id]: !prev[s.device_id] }))}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded border text-xs cursor-pointer transition-opacity ${
+                        className={`inline-flex items-center gap-2 px-2.5 py-1 rounded border text-xs cursor-pointer transition-opacity ${
                           hidden ? 'opacity-45 bg-slate-50 border-slate-200' : 'bg-white border-slate-300'
                         }`}
                       >
-                        <span className="w-2.5 h-2.5 rounded-xs shrink-0" style={{ backgroundColor: color }} />
+                        <SeriesSwatch style={style} />
                         <span className="font-medium text-slate-800">{s.friendly_name}</span>
                         <span className="font-mono text-slate-500">
                           {s.last_battery_pct !== null && s.last_battery_pct !== undefined

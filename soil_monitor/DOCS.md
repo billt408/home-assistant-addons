@@ -4,7 +4,7 @@ Multi-sensor soil moisture collector, SQLite WAL time-series engine, and React +
 
 ## Architecture
 
-- **Frontend (`ui/`)**: React + TypeScript + Vite + Tailwind CSS compiled during Docker Stage 1 into `/app/ui/dist` with relative paths (`base: './'`) so it loads seamlessly under both **Home Assistant Ingress** and direct `http://homeassistant.local:7124`.
+- **Frontend (`ui/`)**: React + TypeScript + Vite + Tailwind CSS compiled during Docker Stage 1 into `/app/ui/dist` with relative paths (`base: './'`) so it loads seamlessly under both **Home Assistant Ingress** and direct `http://homeassistant.local:7124`. Renders separate **Soil Moisture** and **Battery Power Remaining (%)** SVG timelines where each registered device keeps a stable high-contrast color and distinct stroke dash pattern (`Solid`, `Dashed`, `Dotted`, `Dash-Dot`, `Short Dash`, etc.) with matching legend line swatches.
 - **Parallel Async Backend (`main.py` + `lib/soilmonitor/`)**:
   - `MQTT_INGESTOR`: Async `aiomqtt` listener subscribing to `tumi/+/moisture` JSON payloads (`{ device_id, chip, voltage, unit, level, source, rssi_dbm, battery_pct, battery_v, ts }`) and `tumi/+/battery` JSON payloads (`{ device_id, battery_pct, battery_v, ts }`).
   - `STORAGE_WORKER`: Batched SQLite WAL writer storing soil moisture readings (`readings`), LiPo battery telemetry (`battery_readings`), and sensor metadata in `/data/soil_monitor.db`.
