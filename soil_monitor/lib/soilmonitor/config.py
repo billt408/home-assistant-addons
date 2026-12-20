@@ -14,7 +14,7 @@ import shutil
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-APP_VERSION = "0.1.48"
+APP_VERSION = "0.1.49"
 APP_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = Path(os.getenv("SOIL_DATA_DIR", str(APP_ROOT / "data"))).expanduser()
 PARMS_TEMPLATE_PATH = APP_ROOT / "lib" / "parms.ini"
@@ -134,6 +134,13 @@ def ensure_parms_file() -> Path:
                         inserted = True
                 if inserted:
                     PARMS_PATH.write_text("".join(out_lines), encoding="utf-8")
+            cur_text = PARMS_PATH.read_text(encoding="utf-8-sig")
+            if "[ha_update]" not in cur_text.lower():
+                tpl_text = PARMS_TEMPLATE_PATH.read_text(encoding="utf-8-sig")
+                ha_idx = tpl_text.find("[ha_update]")
+                if ha_idx != -1:
+                    sep = "\n\n" if not cur_text.endswith("\n\n") else ""
+                    PARMS_PATH.write_text(cur_text.rstrip() + sep + tpl_text[ha_idx:], encoding="utf-8")
         except OSError:
             pass
     return PARMS_PATH
