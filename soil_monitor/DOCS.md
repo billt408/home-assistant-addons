@@ -31,8 +31,17 @@ Multi-sensor soil moisture collector, SQLite WAL time-series engine, and React +
 
 ## Automated Sync, Backup & Update (`sh/getlatest.sh`)
 
-- Running `bash sh/getlatest.sh` on the RHEL NUC prints the script version, checks `~/.cache/soilnode_studio/.synced_version` so only files changed since the last synced version are downloaded (`--full` forces re-downloading all unique files in `release_files.txt`), displays the full local path of every downloaded file, updates `soil_monitor/` and `sh/getlatest.sh` (preserving `WIN_USER`/`WIN_HOST`/`HA_USER`/`HA_HOST`), and pushes `soil_monitor/` + tag to GitHub (`--haupdate` is **off by default**).
-- Pass `bash sh/getlatest.sh --haupdate` to also connect to Home Assistant via SSH (`HA_USER@HA_HOST`, defaulting to `root@homeassistant.local` or set `HA_USER=billt` in the download modal/env, or locally if `ha` is on `PATH`). Set `ha_user_password` under `[ha_update]` in `parms.ini` (`./parms.ini`, `~/.config/soil_monitor/parms.ini`, or `soil_monitor/lib/parms.ini`) for password-backed `sudo -S` token lookup and optional `sshpass` SSH login. The script automatically loads `SUPERVISOR_TOKEN` inside non-interactive SSH sessions and uses `ha apps` (falling back to `ha addons` on older Supervisor releases) to run:
+- `sh/getlatest.sh` reads all sync and Home Assistant update credentials directly from the `[ha_update]` section of `~/.config/soil_monitor/parms.ini` or `./parms.ini` (outside `soil_monitor/lib/parms.ini`, which is reset in Step 4 and never pushed to GitHub; interactive first-time setup writes them automatically to `~/.config/soil_monitor/parms.ini` with `chmod 600`):
+  - `win_user` — Windows SSH/SCP username owning `Downloads\..._cookies.txt`
+  - `win_host` — Windows LAN IP or hostname for `scp`
+  - `ha_user` — Home Assistant SSH username (default `root`, e.g. `billt`)
+  - `ha_host` — Home Assistant hostname or IP (default `homeassistant.local`)
+  - `ha_ssh_port` — Home Assistant SSH port (default `22`)
+  - `ha_user_password` — Password for `ha_user` used for `sudo -S` token lookup & optional `sshpass` SSH login (masked as `<REDACTED>` in the UI editor)
+  - `ha_addon_slug` — Optional explicit HA add-on slug override (blank for auto-discovery)
+  - `ha_api_token` — Optional Supervisor API token override (blank to auto-load via SSH; masked as `<REDACTED>`)
+- Running `bash sh/getlatest.sh` checks `~/.cache/soilnode_studio/.synced_version` so only changed files download (`--full` forces all files), displays every downloaded path, updates `soil_monitor/` and `sh/getlatest.sh`, **non-destructively merges any new sections/keys** from `soil_monitor/lib/parms.ini` into your existing `~/.config/soil_monitor/parms.ini` / `./parms.ini` (`chmod 600`, preserving all secrets and values), and pushes `soil_monitor/` + tag to GitHub (`--haupdate` is **off by default**). Inside Home Assistant, `/data/parms.ini` persists across add-on rebuilds and runs the same non-destructive merge automatically on startup via `ensure_parms_file()`.
+- Pass `bash sh/getlatest.sh --haupdate` to also connect to Home Assistant via SSH (or call `ha` locally if on `PATH`), load `SUPERVISOR_TOKEN` cleanly, and use `ha apps` (or `ha addons` on legacy Supervisor) to run:
   1. `ha store reload` (with `ha apps list --raw-json` check) to detect the pushed update.
   2. `ha backups new --name "soil_monitor_pre_<tag>_<timestamp>" --app <slug>` to create a pre-update partial backup first (`--addons` on legacy Supervisor CLI).
   3. `ha apps update <slug>` to upgrade the running Yard Soil Monitor app.

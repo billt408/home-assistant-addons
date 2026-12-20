@@ -14,7 +14,7 @@ import shutil
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-APP_VERSION = "0.1.52"
+APP_VERSION = "0.1.55"
 APP_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = Path(os.getenv("SOIL_DATA_DIR", str(APP_ROOT / "data"))).expanduser()
 PARMS_TEMPLATE_PATH = APP_ROOT / "lib" / "parms.ini"
@@ -99,8 +99,104 @@ def resolve_zoneinfo(raw_tz: str) -> tuple[str, ZoneInfo]:
         return "UTC", ZoneInfo("UTC")
 
 
+def _parse_template_sections(tpl_text: str) -> list[tuple[str, str, list[tuple[str, str]]]]:
+    """Parse template INI into [(section_lower, header_line, [(key_lower, raw_line), ...])]."""
+    sections: list[tuple[str, str, list[tuple[str, str]]]] = []
+    cur_l = ""
+    cur_hdr = ""
+    cur_items: list[tuple[str, str]] = []
+    for line in tpl_text.splitlines(keepends=True):
+        st = line.strip()
+        if st.startswith("[") and "]" in st:
+            if cur_l:
+                sections.append((cur_l, cur_hdr, cur_items))
+            sec_raw = st[1 : st.index("]")].strip()
+            cur_l = sec_raw.lower()
+            cur_hdr = line if line.endswith("\n") else line + "\n"
+            cur_items = []
+            continue
+        if cur_l and "=" in line and st and st[0] not in (";", "#"):
+            k = line.split("=", 1)[0].strip().lower()
+            if k:
+                raw_ln = line if line.endswith("\n") else line + "\n"
+                cur_items.append((k, raw_ln))
+    if cur_l:
+        sections.append((cur_l, cur_hdr, cur_items))
+    return sections
+
+
+def _merge_parms_with_template(cur_text: str, tpl_text: str) -> str:
+    """Append missing sections and keys from tpl_text while preserving every existing value & secret."""
+    tpl_sections = _parse_template_sections(tpl_text)
+    if not tpl_sections:
+        return cur_text
+
+    # Index existing sections and keys per section
+    existing_keys: dict[str, set[str]] = {}
+    cur_sec = ""
+    lines = cur_text.splitlines(keepends=True)
+    for line in lines:
+        st = line.strip()
+        if st.startswith("[") and "]" in st:
+            cur_sec = st[1 : st.index("]")].strip().lower()
+            existing_keys.setdefault(cur_sec, set())
+            continue
+        if cur_sec and "=" in line and st and st[0] not in (";", "#"):
+            k = line.split("=", 1)[0].strip().lower()
+            if k:
+                existing_keys[cur_sec].add(k)
+
+    tpl_by_sec = {sec_l: items for sec_l, _hdr, items in tpl_sections}
+    out_lines: list[str] = []
+    cur_sec = ""
+    changed = False
+
+    def _flush_missing(sec_l: str) -> None:
+        nonlocal changed
+        if not sec_l or sec_l not in tpl_by_sec:
+            return
+        have = existing_keys.get(sec_l, set())
+        missing = [raw_ln for k_l, raw_ln in tpl_by_sec[sec_l] if k_l not in have]
+        if missing:
+            # Insert before trailing blank lines of the section
+            trailing_blanks: list[str] = []
+            while out_lines and not out_lines[-1].strip():
+                trailing_blanks.append(out_lines.pop())
+            if out_lines and not out_lines[-1].endswith("\n"):
+                out_lines[-1] += "\n"
+            out_lines.extend(missing)
+            existing_keys.setdefault(sec_l, set()).update(
+                k_l for k_l, _ln in tpl_by_sec[sec_l]
+            )
+            while trailing_blanks:
+                out_lines.append(trailing_blanks.pop())
+            changed = True
+
+    for line in lines:
+        st = line.strip()
+        if st.startswith("[") and "]" in st:
+            _flush_missing(cur_sec)
+            cur_sec = st[1 : st.index("]")].strip().lower()
+        out_lines.append(line)
+    _flush_missing(cur_sec)
+
+    # Append brand-new sections from template
+    for sec_l, hdr_ln, items in tpl_sections:
+        if sec_l not in existing_keys:
+            if out_lines and not out_lines[-1].endswith("\n"):
+                out_lines[-1] += "\n"
+            if out_lines and out_lines[-1].strip():
+                out_lines.append("\n")
+            out_lines.append(hdr_ln)
+            for _k_l, raw_ln in items:
+                out_lines.append(raw_ln)
+            changed = True
+
+    return "".join(out_lines) if changed else cur_text
+
+
 def ensure_parms_file() -> Path:
-    """Ensure persistent PARMS_PATH exists (seeding or upgrading [sms_alerts] if absent)."""
+    """Ensure persistent PARMS_PATH exists, non-destructively merging new template keys/sections."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     PARMS_PATH.parent.mkdir(parents=True, exist_ok=True)
     if not PARMS_PATH.exists() and PARMS_TEMPLATE_PATH.exists():
@@ -110,37 +206,10 @@ def ensure_parms_file() -> Path:
     elif PARMS_TEMPLATE_PATH.exists():
         try:
             cur_text = PARMS_PATH.read_text(encoding="utf-8-sig")
-            if "[sms_alerts]" not in cur_text.lower():
-                tpl_text = PARMS_TEMPLATE_PATH.read_text(encoding="utf-8-sig")
-                idx = tpl_text.find("[sms_alerts]")
-                if idx != -1:
-                    sep = "\n\n" if not cur_text.endswith("\n\n") else ""
-                    PARMS_PATH.write_text(cur_text.rstrip() + sep + tpl_text[idx:], encoding="utf-8")
-            elif "send_window" not in cur_text.lower() or "alert_log_retention_days" not in cur_text.lower():
-                lower_text = cur_text.lower()
-                missing_send_win = "send_window" not in lower_text
-                missing_ret_days = "alert_log_retention_days" not in lower_text
-                lines = cur_text.splitlines(keepends=True)
-                out_lines: list[str] = []
-                inserted = False
-                for line in lines:
-                    out_lines.append(line)
-                    if not inserted and line.strip().lower().startswith("[sms_alerts]"):
-                        if missing_send_win:
-                            out_lines.append("send_window = 09:00-19:00            ; Allowed time window (HH:MM-HH:MM) for sending dry alerts (default 9am-7pm)\n")
-                            out_lines.append("send_window_timezone = America/Los_Angeles ; Timezone for send_window (PST / America/Los_Angeles)\n")
-                        if missing_ret_days:
-                            out_lines.append("alert_log_retention_days = 90        ; Int 1-3650 — Days of sent alert log entries retained in SQLite\n")
-                        inserted = True
-                if inserted:
-                    PARMS_PATH.write_text("".join(out_lines), encoding="utf-8")
-            cur_text = PARMS_PATH.read_text(encoding="utf-8-sig")
-            if "[ha_update]" not in cur_text.lower():
-                tpl_text = PARMS_TEMPLATE_PATH.read_text(encoding="utf-8-sig")
-                ha_idx = tpl_text.find("[ha_update]")
-                if ha_idx != -1:
-                    sep = "\n\n" if not cur_text.endswith("\n\n") else ""
-                    PARMS_PATH.write_text(cur_text.rstrip() + sep + tpl_text[ha_idx:], encoding="utf-8")
+            tpl_text = PARMS_TEMPLATE_PATH.read_text(encoding="utf-8-sig")
+            merged = _merge_parms_with_template(cur_text, tpl_text)
+            if merged != cur_text:
+                PARMS_PATH.write_text(merged, encoding="utf-8")
         except OSError:
             pass
     return PARMS_PATH

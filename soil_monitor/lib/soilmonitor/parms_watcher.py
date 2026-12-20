@@ -198,6 +198,16 @@ def validate_parms_text(text: str) -> None:
         except ValueError:
             errors.append({"section": "sms_alerts", "key": "alert_log_retention_days", "reason": "Retention days must be between 1 and 3650."})
 
+    if parser.has_option("ha_update", "ha_ssh_port"):
+        raw_ssh_p = _split_value_and_comment(parser.get("ha_update", "ha_ssh_port"))[1]
+        if raw_ssh_p.strip():
+            try:
+                ssh_p = int(raw_ssh_p)
+                if not (1 <= ssh_p <= 65535):
+                    raise ValueError
+            except ValueError:
+                errors.append({"section": "ha_update", "key": "ha_ssh_port", "reason": "HA SSH port must be between 1 and 65535."})
+
     if errors:
         raise ParmsValidationError(errors)
 
