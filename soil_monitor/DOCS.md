@@ -31,7 +31,7 @@ Multi-sensor soil moisture collector, SQLite WAL time-series engine, and React +
 
 ## Automated Sync, Backup & Update (`sh/getlatest.sh`)
 
-- Running `bash sh/getlatest.sh` on the RHEL NUC pulls the latest release and pushes `soil_monitor/` + tag to GitHub (`--haupdate` is **off by default**).
+- Running `bash sh/getlatest.sh` on the RHEL NUC prints the script version, displays the full local path of every downloaded file (`~/.cache/soilnode_studio/...`), updates `soil_monitor/` and `sh/getlatest.sh` (preserving your `WIN_USER`/`WIN_HOST`/`HA_USER`/`HA_HOST`), and pushes `soil_monitor/` + tag to GitHub (`--haupdate` is **off by default**).
 - Pass `bash sh/getlatest.sh --haupdate` to also connect to Home Assistant via SSH (`HA_USER@HA_HOST`, defaulting to `root@homeassistant.local`, or locally if `ha` is on `PATH`) and run:
   1. `ha store reload` (with `ha addons list --raw-json` check) to detect the pushed update.
   2. `ha backups new --name "soil_monitor_pre_<tag>_<timestamp>" --addons <slug>` to create a pre-update partial backup of the add-on first.

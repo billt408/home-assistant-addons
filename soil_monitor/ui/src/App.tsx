@@ -700,6 +700,22 @@ export function App() {
     return map;
   }, [state?.sensors]);
 
+  // Shared wall-clock right edge so stacked Moisture and Battery charts always align vertically
+  const sharedMaxTs = useMemo(() => {
+    let latest = Math.max(Math.floor(nowMs / 1000), state?.server_ts ?? 0);
+    Object.values(history).forEach((pts) => {
+      pts.forEach((p) => {
+        if (p.ts > latest) latest = p.ts;
+      });
+    });
+    Object.values(batteryHistory).forEach((pts) => {
+      pts.forEach((p) => {
+        if (p.ts > latest) latest = p.ts;
+      });
+    });
+    return latest;
+  }, [nowMs, state?.server_ts, history, batteryHistory]);
+
   // Build aligned SVG chart geometry
   const chartModel = useMemo(() => {
     const visibleSensors = (state?.sensors || []).filter((s) => !hiddenNodes[s.device_id]);
@@ -714,8 +730,7 @@ export function App() {
       .filter((entry) => entry.points.length > 0);
 
     const allTs = seriesList.flatMap((e) => e.points.map((p) => p.ts));
-    const wallNowSec = Math.max(Math.floor(nowMs / 1000), state?.server_ts ?? 0);
-    const maxTs = allTs.length ? Math.max(wallNowSec, ...allTs) : wallNowSec;
+    const maxTs = sharedMaxTs;
     const minTs = maxTs - hours * 3600;
     const tsSpan = Math.max(60, maxTs - minTs);
 
@@ -759,7 +774,7 @@ export function App() {
       toX,
       toY,
     };
-  }, [state?.sensors, state?.server_ts, sensorStyleMap, hiddenNodes, history, metric, hours, nowMs]);
+  }, [state?.sensors, sharedMaxTs, sensorStyleMap, hiddenNodes, history, metric, hours]);
 
   const hoverTs =
     hoverIdx !== null && chartModel.uniqueSortedTs[hoverIdx] !== undefined
@@ -780,8 +795,7 @@ export function App() {
       .filter((entry) => entry.points.length > 0);
 
     const allTs = seriesList.flatMap((e) => e.points.map((p) => p.ts));
-    const wallNowSec = Math.max(Math.floor(nowMs / 1000), state?.server_ts ?? 0);
-    const maxTs = allTs.length ? Math.max(wallNowSec, ...allTs) : wallNowSec;
+    const maxTs = sharedMaxTs;
     const minTs = maxTs - batteryHours * 3600;
     const tsSpan = Math.max(60, maxTs - minTs);
 
@@ -825,7 +839,7 @@ export function App() {
       toX,
       toY,
     };
-  }, [state?.sensors, state?.server_ts, sensorStyleMap, hiddenBatteryNodes, batteryHistory, batteryMetric, batteryHours, nowMs]);
+  }, [state?.sensors, sharedMaxTs, sensorStyleMap, hiddenBatteryNodes, batteryHistory, batteryMetric, batteryHours]);
 
   const batteryHoverTs =
     batteryHoverIdx !== null && batteryChartModel.uniqueSortedTs[batteryHoverIdx] !== undefined
@@ -1637,7 +1651,7 @@ export function App() {
                         </td>
                         <td className="py-2.5 px-4 whitespace-nowrap">
                           <div className="font-mono tabular-nums text-slate-700 text-[11px]">
-                            {s.last_dry_sms_ts ? formatClock(s.last_dry_sms_ts) : 'Never'}
+                            {s.last_dry_sms_ts ? formatClock(s.last_dry_sms_ts, state?.timezone) : 'Never'}
                           </div>
                           <div className="flex items-center gap-2 mt-0.5 text-[11px]">
                             <span
@@ -2315,7 +2329,7 @@ export function App() {
                 <span className="text-[11px] font-mono text-slate-500">
                   Last SMS Sent:{' '}
                   <strong className="text-slate-700">
-                    {state?.sms_alerts?.last_alert_ts ? formatClock(state.sms_alerts.last_alert_ts) : 'Never'}
+                    {state?.sms_alerts?.last_alert_ts ? formatClock(state.sms_alerts.last_alert_ts, state?.timezone) : 'Never'}
                   </strong>
                 </span>
               </div>
@@ -2334,7 +2348,7 @@ export function App() {
                             <span className="font-mono text-[11px] text-slate-500">({s.device_id})</span>
                           </div>
                           <div className="text-[11px] text-slate-500 font-mono">
-                            Last SMS: {s.last_dry_sms_ts ? formatClock(s.last_dry_sms_ts) : 'Never'} ·{' '}
+                            Last SMS: {s.last_dry_sms_ts ? formatClock(s.last_dry_sms_ts, state?.timezone) : 'Never'} ·{' '}
                             <span className={cooldownLeft > 0 ? 'text-amber-700 font-semibold' : 'text-emerald-700'}>
                               {cooldownLeft > 0
                                 ? formatCooldownRemaining(cooldownLeft)
