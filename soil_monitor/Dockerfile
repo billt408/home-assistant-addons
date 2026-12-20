@@ -6,7 +6,13 @@ FROM node:22-alpine AS ui-builder
 
 WORKDIR /ui
 COPY ui/package.json ./
-RUN npm install --no-audit --no-fund
+RUN NODE_OPTIONS="--dns-result-order=ipv4first --no-network-family-autoselection" \
+    npm install --no-audit --no-fund \
+      --maxsockets=3 \
+      --fetch-retries=6 \
+      --fetch-retry-mintimeout=10000 \
+      --fetch-retry-maxtimeout=120000 \
+      --fetch-timeout=300000
 COPY ui/ ./
 RUN npm run build
 
