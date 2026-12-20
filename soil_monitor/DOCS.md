@@ -31,7 +31,7 @@ Multi-sensor soil moisture collector, SQLite WAL time-series engine, and React +
 
 ## Automated Sync, Backup & Update (`sh/getlatest.sh`)
 
-- `sh/getlatest.sh` reads all sync and Home Assistant update credentials directly from the `[ha_update]` section of `~/.config/soil_monitor/parms.ini` or `./parms.ini` (outside `soil_monitor/lib/parms.ini`, which is reset in Step 4 and never pushed to GitHub; interactive first-time setup writes them automatically to `~/.config/soil_monitor/parms.ini` with `chmod 600`):
+- `sh/getlatest.sh` reads all sync and Home Assistant update credentials directly from `[ha_update]` inside **`~/.config/soil_monitor/parms.ini`** or **`./parms.ini`** (auto-created at the repo root and hidden from git via `.git/info/exclude`, outside `soil_monitor/lib/parms.ini`). If you accidentally edit `soil_monitor/lib/parms.ini` before updating, `sh/getlatest.sh` automatically rescues any custom non-template edits into both `~/.config/soil_monitor/parms.ini` and `./parms.ini` (`chmod 600`) before resetting `soil_monitor/lib/parms.ini` for GitHub push:
   - `win_user` — Windows SSH/SCP username owning `Downloads\..._cookies.txt`
   - `win_host` — Windows LAN IP or hostname for `scp`
   - `ha_user` — Home Assistant SSH username (default `root`, e.g. `billt`)

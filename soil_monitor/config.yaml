@@ -1,5 +1,5 @@
 name: Yard Soil Monitor
-version: "0.1.60"
+version: "0.1.61"
 slug: soil_monitor
 description: "Multi-sensor ESP32 soil moisture monitor with SQLite storage, ProcessPool analytics, and React UI"
 url: "https://github.com/billt408/home-assistant-addons"
