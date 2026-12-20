@@ -35,7 +35,7 @@ Multi-sensor soil moisture collector, SQLite WAL time-series engine, and React +
   - `win_user` — Windows SSH/SCP username owning `Downloads\..._cookies.txt`
   - `win_host` — Windows LAN IP or hostname for `scp`
   - `ha_user` — Home Assistant SSH username (default `root`, e.g. `billt`)
-  - `ha_host` — Home Assistant hostname or IP (default `homeassistant.local`)
+  - `ha_host` — Home Assistant hostname or LAN IP for SSH CLI updates (default `homeassistant.local`, e.g. `192.168.0.x`; `sh/getlatest.sh` also accepts `ha_ip_address`/`ha_ip` as aliases, picks the newer-modified of `./parms.ini` vs `~/.config/soil_monitor/parms.ini`, and auto-heals `v0.1.55` tab-shifted `ha_host == ha_user_password` values)
   - `ha_ssh_port` — Home Assistant SSH port (default `22`)
   - `ha_user_password` — Password for `ha_user` used for `sudo -S` token lookup & optional `sshpass` SSH login (masked as `<REDACTED>` in the UI editor)
   - `ha_addon_slug` — Optional explicit HA add-on slug override (blank for auto-discovery)
