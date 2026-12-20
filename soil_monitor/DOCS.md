@@ -28,3 +28,11 @@ Multi-sensor soil moisture collector, SQLite WAL time-series engine, and React +
 - **`send_window` (default `09:00-19:00` in `America/Los_Angeles` / PST):** Automatic dry-soil alerts only send during your configured time window. Dry readings outside the window hold cleanly without burning cooldown so the alert fires once the window opens (manual **Send Test** buttons always send immediately).
 - **Sent Alert Log & `alert_log_retention_days` (default `90`):** Every dry-soil and manual test alert dispatch attempt (`ok`, `partial`, or `error`) is persisted in the SQLite `alert_logs` table and viewable via **Alert Log** in the dashboard (`GET /api/sms-alerts/logs`). Adjust **Alert Log Retention (days)** in **SMS Alerts** (or `alert_log_retention_days` under `[sms_alerts]` in `/data/parms.ini`) to automatically prune older entries on save and hourly.
 - The **Yard Sensor Fleet** table and **SMS Alerts** modal display each sensor's **Last SMS** timestamp, **Cooldown Time Left**, and a per-sensor **Reset** button (`POST /api/sensors/{device_id}/sms-cooldown/reset`) to immediately re-arm dry-soil alerts for that node while preserving its last alert history.
+
+## Automated Sync, Backup & Update (`sh/getlatest.sh`)
+
+- Running `bash sh/getlatest.sh` on the RHEL NUC pulls the latest release and pushes `soil_monitor/` + tag to GitHub (`--haupdate` is **off by default**).
+- Pass `bash sh/getlatest.sh --haupdate` to also connect to Home Assistant via SSH (`HA_USER@HA_HOST`, defaulting to `root@homeassistant.local`, or locally if `ha` is on `PATH`) and run:
+  1. `ha store reload` (with `ha addons list --raw-json` check) to detect the pushed update.
+  2. `ha backups new --name "soil_monitor_pre_<tag>_<timestamp>" --addons <slug>` to create a pre-update partial backup of the add-on first.
+  3. `ha addons update <slug>` to upgrade the running Yard Soil Monitor add-on.
