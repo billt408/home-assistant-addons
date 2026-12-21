@@ -45,3 +45,9 @@ Multi-sensor soil moisture collector, SQLite WAL time-series engine, and React +
   1. `ha store reload` (with `ha apps list --raw-json` match by slug, `Yard Soil Monitor` name, or repo URL — printing installed add-on slugs or uninstalled store matches if not found) to detect the pushed update.
   2. `ha backups new --name "soil_monitor_pre_<tag>_<timestamp>" --app <slug>` to create a pre-update partial backup first (`--addons` on legacy Supervisor CLI).
   3. `ha apps update <slug>` to upgrade the running Yard Soil Monitor app.
+
+## Standalone Podman Container (`sh/build_and_package.sh`)
+
+- Run `bash sh/build_and_package.sh [rhel|windows|both]` (default: `both`) to verify imports + first-startup DB/config initialization, compile the React UI (`ui/dist`) in Stage 1 (`node:22-alpine`), and build a standalone rootless RHEL 9.8 (`ubi9/ubi-minimal:9.8`, Python 3.12, non-root `soilmonitor` UID/GID `1001`) Podman image (`yard-soil-monitor:<version>`) that mounts `/data` read-write and supports exit-code `75` dashboard restarts without requiring `bashio` or Home Assistant Supervisor.
+- On 1st startup inside the container, `load_settings()` -> `ensure_parms_file()` and `SoilStorage._init_schema()` automatically seed `/data/parms.ini` and initialize `/data/soil_monitor.db` (SQLite WAL + all tables/indexes).
+- Outputs `dist/soil_monitor/run_rhel.sh` for RHEL Podman hosts and `dist/soil_monitor/windows_package/` (`yard-soil-monitor-<version>-windows-amd64.tar` + `run_windows.bat`) for Windows Podman/Docker Desktop.
