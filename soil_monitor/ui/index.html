@@ -16,6 +16,7 @@
           <nav class="top-nav" aria-label="Dashboard sections">
             <button type="button" id="nav-sms-btn" class="nav-link">SMS Alerts</button>
             <button type="button" id="nav-logs-btn" class="nav-link">Alert Log</button>
+            <button type="button" id="nav-flash-btn" class="nav-link">Flash Firmware</button>
             <button type="button" id="nav-parms-btn" class="nav-link">parms.ini</button>
             <button type="button" id="nav-docs-btn" class="nav-link">Docs</button>
             <button type="button" id="nav-refresh-btn" class="nav-link">Refresh</button>
@@ -75,6 +76,12 @@
                 <path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"></path>
               </svg>
               <span id="btn-alert-log-label">Alert Log</span>
+            </button>
+            <button type="button" id="btn-flash-firmware" class="btn-cyan-soft">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"></path>
+              </svg>
+              Flash Firmware
             </button>
             <button type="button" id="btn-test-reading" class="btn-secondary">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -309,6 +316,7 @@
       <div id="docs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="docs-modal-title"></div>
       <div id="sms-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sms-modal-title"></div>
       <div id="alert-logs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="alert-logs-modal-title"></div>
+      <div id="flash-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="flash-modal-title"></div>
     </div>
 
     <script src="./charts.js"></script>

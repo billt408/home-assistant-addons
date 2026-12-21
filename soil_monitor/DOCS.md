@@ -12,6 +12,7 @@ Multi-sensor soil moisture collector, SQLite WAL time-series engine, and zero-de
   - `STALE_WATCHDOG`: Flags nodes silent longer than `sleep_minutes * stale_multiplier + grace`.
   - `PARMS_WATCHER`: Monitors `/data/parms.ini` SHA-256 checksums and supports secret-preserving `<REDACTED>` live edits.
   - `SMS_ALERTER`: Dispatches text alerts to configured phone numbers when a registered active sensor drops into dry territory (`moisture_pct <= dry_alert_pct`), with per-sensor SQLite cooldown and hysteresis tracking.
+  - `ESPHOME_FLASHER`: Self-contained `esphome` YAML compiler and USB/OTA firmware flasher (`lib/soilmonitor/esphome_flasher.py`) running on Debian Bookworm (`glibc`) with persistent `/data/esphome/` configs (`<node>.yaml` + masked `secrets.yaml`) and persistent `/data/.platformio` toolchain cache.
 
 ## MQTT Authentication & Auto-Discovery
 
@@ -52,3 +53,11 @@ Multi-sensor soil moisture collector, SQLite WAL time-series engine, and zero-de
 - Run `bash sh/build_and_package.sh [rhel|windows|both]` (default: `both`) to verify imports, plain `ui/` assets, and first-startup DB/config initialization, then build a single-stage rootless RHEL 9.8 (`ubi9/ubi-minimal:9.8`, Python 3.12, zero Node/npm, non-root `soilmonitor` UID/GID `1001`) Podman image (`yard-soil-monitor:<version>`) that mounts `/data` read-write and supports exit-code `75` dashboard restarts without requiring `bashio` or Home Assistant Supervisor.
 - On 1st startup inside the container, `load_settings()` -> `ensure_parms_file()` and `SoilStorage._init_schema()` automatically seed `/data/parms.ini` and initialize `/data/soil_monitor.db` (SQLite WAL + all tables/indexes).
 - Outputs `dist/soil_monitor/run_rhel.sh` for RHEL Podman hosts and `dist/soil_monitor/windows_package/` (`yard-soil-monitor-<version>-windows-amd64.tar` + `run_windows.bat`) for Windows Podman/Docker Desktop.
+
+## Self-Contained ESPHome YAML Compiler & USB / OTA Flasher (`Flash Firmware`)
+
+- Click **Flash Firmware** in the dashboard toolbar to compile and flash brand-new or existing **XIAO ESP32-S3** / **XIAO ESP32-C3** nodes directly inside Yard Soil Monitor (no external ESPHome add-on required):
+  1. **Target Method**: Select **USB Serial (Pi 4B)** (`/dev/ttyACM*` or `/dev/ttyUSB*`, exposed via `uart: true` in `config.yaml`, with **Rescan USB**) or **Wi-Fi OTA** (`<node>.local` / IP).
+  2. **Device YAML (`<node>.yaml`)**: Pick a built-in preset (`moisture4.yaml`, `c3-moisture4.yaml`, `device1.yaml`), reload a previously saved file from `/data/esphome/`, upload a `.yaml` file, or paste your YAML directly.
+  3. **`secrets.yaml` (`/data/esphome/secrets.yaml`, `chmod 600`)**: Upload, paste, or edit your Wi-Fi / MQTT / API / OTA secrets. Secret values are masked as `<REDACTED>` on read and preserved automatically on save. Leaving **Auto-generate missing `*_api_key` / `*_ota_password` & seed MQTT/webserver** checked automatically generates any missing keys referenced by `!secret` tags and seeds MQTT credentials from `[mqtt]` in `/data/parms.ini`.
+  4. **Compile & Flash**: Click **Compile Only**, **Upload Only**, or **Build & Flash Device** (`esphome run --no-logs`) and watch live streaming build/esptool progress in the terminal panel. The first compile caches PlatformIO ESP32 toolchains under `/data/.platformio` (~1–3 minutes on Pi 4B); subsequent builds and OTA updates finish much faster.

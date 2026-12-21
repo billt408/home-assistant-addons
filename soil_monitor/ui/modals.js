@@ -80,6 +80,8 @@
     '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path></svg>';
   var ICON_REFRESH =
     '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></svg>';
+  var ICON_ZAP =
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e7490" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"></path></svg>';
 
   function createModalsController(deps) {
     var sensorBackdrop = document.getElementById('sensor-modal-backdrop');
@@ -87,6 +89,7 @@
     var docsBackdrop = document.getElementById('docs-modal-backdrop');
     var smsBackdrop = document.getElementById('sms-modal-backdrop');
     var logsBackdrop = document.getElementById('alert-logs-modal-backdrop');
+    var flashBackdrop = document.getElementById('flash-modal-backdrop');
 
     var sensorNotesCarry = '';
     var smsState = {
@@ -107,6 +110,30 @@
       filter: 'all',
       deviceFilter: 'ALL',
       expandedId: null,
+    };
+
+    var flashState = {
+      open: false,
+      busy: false,
+      esphomeAvailable: false,
+      esphomeVersion: '',
+      platformioDir: '/data/.platformio',
+      usbPorts: [],
+      presets: [],
+      savedDevices: [],
+      targetMode: 'usb', // usb | ota
+      selectedUsbPort: '',
+      otaTarget: '',
+      filename: 'moisture4.yaml',
+      selectedTemplateKey: '',
+      deviceYaml: '',
+      secretsYaml: '',
+      secretsRedactedCount: 0,
+      missingWifi: [],
+      autoFillSecrets: true,
+      errorMsg: '',
+      activeJob: null,
+      pollTimer: null,
     };
 
     // ------------------------------------------------------------------
@@ -1251,12 +1278,643 @@
       await fetchAlertLogs();
     }
 
+    // ------------------------------------------------------------------
+    // 6. ESPHome YAML Compiler & USB / OTA Flasher Modal
+    // ------------------------------------------------------------------
+    function stopFlashPoll() {
+      if (flashState.pollTimer) {
+        global.clearTimeout(flashState.pollTimer);
+        flashState.pollTimer = null;
+      }
+    }
+
+    function closeFlashModal() {
+      stopFlashPoll();
+      flashState.open = false;
+      flashBackdrop.classList.add('hidden');
+      flashBackdrop.innerHTML = '';
+    }
+
+    function syncFlashInputsToState() {
+      if (!flashState.open) return;
+      var el = function (id) {
+        return document.getElementById(id);
+      };
+      if (el('flash-usb-select')) flashState.selectedUsbPort = el('flash-usb-select').value;
+      if (el('flash-ota-input')) flashState.otaTarget = el('flash-ota-input').value;
+      if (el('flash-filename-input')) flashState.filename = el('flash-filename-input').value;
+      if (el('flash-device-yaml')) flashState.deviceYaml = el('flash-device-yaml').value;
+      if (el('flash-secrets-yaml')) flashState.secretsYaml = el('flash-secrets-yaml').value;
+      if (el('flash-auto-secrets')) flashState.autoFillSecrets = el('flash-auto-secrets').checked;
+    }
+
+    function applyFlashStateSnapshot(json, keepEdits) {
+      flashState.esphomeAvailable = !!json.esphome_available;
+      flashState.esphomeVersion = json.esphome_version || '';
+      flashState.platformioDir = json.platformio_dir || '/data/.platformio';
+      flashState.usbPorts = Array.isArray(json.usb_ports) ? json.usb_ports : [];
+      flashState.presets = Array.isArray(json.presets) ? json.presets : [];
+      flashState.savedDevices = Array.isArray(json.devices) ? json.devices : [];
+
+      if (flashState.usbPorts.length > 0) {
+        var stillPresent = flashState.usbPorts.some(function (p) {
+          return p.port === flashState.selectedUsbPort;
+        });
+        if (!flashState.selectedUsbPort || !stillPresent) {
+          flashState.selectedUsbPort = flashState.usbPorts[0].port;
+        }
+      } else if (!flashState.usbPorts.length) {
+        flashState.selectedUsbPort = '';
+      }
+
+      if (json.secrets) {
+        flashState.secretsRedactedCount = Number(json.secrets.redacted_count || 0);
+        flashState.missingWifi = Array.isArray(json.secrets.missing_wifi)
+          ? json.secrets.missing_wifi
+          : [];
+        if (!keepEdits || !flashState.secretsYaml) {
+          flashState.secretsYaml = String(json.secrets.content || '');
+        }
+      }
+
+      if (!keepEdits || !flashState.deviceYaml) {
+        if (flashState.savedDevices.length > 0) {
+          flashState.filename = flashState.savedDevices[0].filename;
+          flashState.deviceYaml = flashState.savedDevices[0].content;
+          flashState.selectedTemplateKey = 'saved:' + flashState.savedDevices[0].filename;
+        } else if (flashState.presets.length > 0) {
+          flashState.filename = flashState.presets[0].filename;
+          flashState.deviceYaml = flashState.presets[0].content;
+          flashState.selectedTemplateKey = 'preset:' + flashState.presets[0].id;
+        }
+      }
+
+      if (json.active_job) {
+        flashState.activeJob = json.active_job;
+      }
+    }
+
+    function updateFlashJobConsoleOnly() {
+      var job = flashState.activeJob;
+      var statusEl = document.getElementById('flash-job-status-line');
+      var preEl = document.getElementById('flash-log-pre');
+      var cancelBtn = document.getElementById('flash-cancel-btn');
+      var buildBtn = document.getElementById('flash-build-flash-btn');
+      var compileBtn = document.getElementById('flash-compile-only-btn');
+      var uploadBtn = document.getElementById('flash-upload-only-btn');
+      var running = !!(job && job.status === 'running');
+
+      if (statusEl) {
+        statusEl.innerHTML = renderFlashJobStatusInner(job);
+      }
+      if (preEl) {
+        var lines = job && Array.isArray(job.logs) ? job.logs : [];
+        preEl.textContent = lines.length
+          ? lines.join('\n')
+          : 'Ready. Load or paste your Device YAML and verify secrets.yaml, then click Compile Only or Build & Flash.';
+        preEl.scrollTop = preEl.scrollHeight;
+      }
+      if (cancelBtn) cancelBtn.disabled = !running;
+      if (buildBtn) buildBtn.disabled = running || flashState.busy || !flashState.esphomeAvailable;
+      if (compileBtn) compileBtn.disabled = running || flashState.busy || !flashState.esphomeAvailable;
+      if (uploadBtn) uploadBtn.disabled = running || flashState.busy || !flashState.esphomeAvailable;
+    }
+
+    function renderFlashJobStatusInner(job) {
+      if (!job) {
+        return '<span class="font-mono text-slate-500">Idle · No compile/flash job started in this session.</span>';
+      }
+      var tone =
+        job.status === 'ok'
+          ? 'text-emerald-700 font-semibold'
+          : job.status === 'running'
+          ? 'text-cyan-700 font-semibold'
+          : job.status === 'cancelled'
+          ? 'text-amber-700 font-semibold'
+          : 'text-rose-700 font-semibold';
+      var seeded =
+        job.seeded_secrets && job.seeded_secrets.length
+          ? ' · Auto-seeded: ' + escapeHtml(job.seeded_secrets.join(', '))
+          : '';
+      var errTail = job.error ? ' · ' + escapeHtml(job.error) : '';
+      return (
+        '<span class="font-mono">' +
+        'Job <strong class="text-slate-900">' +
+        escapeHtml(job.job_id) +
+        '</strong> · <span class="' +
+        tone +
+        '">' +
+        escapeHtml(String(job.status || '').toUpperCase()) +
+        ' (' +
+        escapeHtml(job.phase || '') +
+        ')</span> · ' +
+        escapeHtml(job.filename) +
+        ' &rarr; ' +
+        escapeHtml(job.target_device) +
+        ' · ' +
+        escapeHtml(job.elapsed_s != null ? job.elapsed_s + 's' : '0s') +
+        seeded +
+        errTail +
+        '</span>'
+      );
+    }
+
+    function scheduleFlashJobPoll(jobId) {
+      stopFlashPoll();
+      if (!flashState.open || !jobId) return;
+      flashState.pollTimer = global.setTimeout(async function () {
+        if (!flashState.open) return;
+        try {
+          var res = await fetch('api/esphome/jobs/' + encodeURIComponent(jobId));
+          if (res.ok) {
+            var json = await res.json();
+            if (json.job) {
+              flashState.activeJob = json.job;
+              updateFlashJobConsoleOnly();
+              if (json.job.status === 'running') {
+                scheduleFlashJobPoll(jobId);
+                return;
+              }
+              if (json.job.status === 'ok') {
+                deps.notify('ok', 'ESPHome ' + json.job.mode + ' finished for ' + json.job.filename);
+                refreshFlashSecretsAndDevices();
+              } else if (json.job.status === 'error') {
+                deps.notify('err', json.job.error || 'ESPHome job failed');
+              }
+            }
+          }
+        } catch (_err) {
+          if (flashState.open && flashState.activeJob && flashState.activeJob.status === 'running') {
+            scheduleFlashJobPoll(jobId);
+          }
+        }
+      }, 1000);
+    }
+
+    async function refreshFlashSecretsAndDevices() {
+      try {
+        var res = await fetch('api/esphome/state');
+        if (!res.ok) return;
+        var json = await res.json();
+        flashState.savedDevices = Array.isArray(json.devices) ? json.devices : [];
+        if (json.secrets) {
+          flashState.secretsRedactedCount = Number(json.secrets.redacted_count || 0);
+          flashState.missingWifi = Array.isArray(json.secrets.missing_wifi)
+            ? json.secrets.missing_wifi
+            : [];
+          flashState.secretsYaml = String(json.secrets.content || '');
+          var secArea = document.getElementById('flash-secrets-yaml');
+          if (secArea && document.activeElement !== secArea) {
+            secArea.value = flashState.secretsYaml;
+          }
+        }
+      } catch (_err) {
+        // Non-fatal refresh error
+      }
+    }
+
+    async function rescanUsbPorts() {
+      syncFlashInputsToState();
+      try {
+        var res = await fetch('api/esphome/usb-ports');
+        var json = await res.json();
+        if (!res.ok) throw new Error(json.message || 'Scan failed');
+        flashState.usbPorts = Array.isArray(json.usb_ports) ? json.usb_ports : [];
+        if (flashState.usbPorts.length > 0) {
+          var exists = flashState.usbPorts.some(function (p) {
+            return p.port === flashState.selectedUsbPort;
+          });
+          if (!exists) flashState.selectedUsbPort = flashState.usbPorts[0].port;
+          deps.notify('ok', 'Detected ' + flashState.usbPorts.length + ' USB serial port(s)');
+        } else {
+          flashState.selectedUsbPort = '';
+          deps.notify('err', 'No /dev/ttyACM* or /dev/ttyUSB* ports detected');
+        }
+        renderFlashModal();
+      } catch (err) {
+        deps.notify('err', err && err.message ? err.message : 'USB scan failed');
+      }
+    }
+
+    async function saveSecretsFromFlashModal() {
+      syncFlashInputsToState();
+      flashState.busy = true;
+      flashState.errorMsg = '';
+      renderFlashModal();
+      try {
+        var res = await fetch('api/esphome/secrets', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: flashState.secretsYaml }),
+        });
+        var json = await res.json();
+        if (!res.ok) throw new Error(json.message || 'Failed to save secrets.yaml');
+        if (json.secrets) {
+          flashState.secretsYaml = String(json.secrets.content || '');
+          flashState.secretsRedactedCount = Number(json.secrets.redacted_count || 0);
+          flashState.missingWifi = Array.isArray(json.secrets.missing_wifi)
+            ? json.secrets.missing_wifi
+            : [];
+        }
+        deps.notify('ok', 'Saved /data/esphome/secrets.yaml');
+      } catch (err) {
+        flashState.errorMsg = err && err.message ? err.message : 'Save secrets.yaml failed';
+      } finally {
+        flashState.busy = false;
+        renderFlashModal();
+      }
+    }
+
+    async function startFlashJob(mode) {
+      syncFlashInputsToState();
+      flashState.errorMsg = '';
+      var target = '';
+      if (mode !== 'compile_only') {
+        target =
+          flashState.targetMode === 'ota'
+            ? flashState.otaTarget.trim()
+            : flashState.selectedUsbPort.trim();
+        if (!target) {
+          flashState.errorMsg =
+            flashState.targetMode === 'ota'
+              ? 'Enter an OTA hostname or IP (e.g. moisture4.local or 192.168.1.85).'
+              : 'No USB serial port selected. Plug the ESP32 into Pi 4B USB and click Rescan USB, or switch to Wi-Fi OTA.';
+          renderFlashModal();
+          return;
+        }
+      }
+      flashState.busy = true;
+      renderFlashModal();
+      try {
+        var res = await fetch('api/esphome/jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mode: mode,
+            filename: flashState.filename.trim() || 'moisture4.yaml',
+            device_yaml: flashState.deviceYaml,
+            secrets_yaml: flashState.secretsYaml,
+            target_device: target,
+            auto_fill_secrets: flashState.autoFillSecrets,
+          }),
+        });
+        var json = await res.json();
+        if (!res.ok) throw new Error(json.message || 'Could not start ESPHome job');
+        flashState.activeJob = json.job;
+        flashState.busy = false;
+        renderFlashModal();
+        if (json.job && json.job.job_id) {
+          scheduleFlashJobPoll(json.job.job_id);
+        }
+      } catch (err) {
+        flashState.busy = false;
+        flashState.errorMsg = err && err.message ? err.message : 'Could not start ESPHome job';
+        renderFlashModal();
+      }
+    }
+
+    async function cancelActiveFlashJob() {
+      var job = flashState.activeJob;
+      if (!job || job.status !== 'running') return;
+      try {
+        var res = await fetch('api/esphome/jobs/' + encodeURIComponent(job.job_id) + '/cancel', {
+          method: 'POST',
+        });
+        var json = await res.json();
+        if (res.ok && json.job) {
+          flashState.activeJob = json.job;
+          updateFlashJobConsoleOnly();
+        }
+      } catch (_err) {
+        deps.notify('err', 'Cancel request failed');
+      }
+    }
+
+    function renderFlashModal() {
+      if (!flashState.open) return;
+      var job = flashState.activeJob;
+      var running = !!(job && job.status === 'running');
+
+      var templateOptions = [];
+      flashState.savedDevices.forEach(function (d) {
+        var key = 'saved:' + d.filename;
+        templateOptions.push(
+          '<option value="' +
+            escapeHtml(key) +
+            '"' +
+            (flashState.selectedTemplateKey === key ? ' selected' : '') +
+            '>Saved: ' +
+            escapeHtml(d.filename) +
+            '</option>'
+        );
+      });
+      flashState.presets.forEach(function (p) {
+        var key = 'preset:' + p.id;
+        templateOptions.push(
+          '<option value="' +
+            escapeHtml(key) +
+            '"' +
+            (flashState.selectedTemplateKey === key ? ' selected' : '') +
+            '>Preset: ' +
+            escapeHtml(p.label) +
+            '</option>'
+        );
+      });
+
+      var usbOptions = flashState.usbPorts.length
+        ? flashState.usbPorts
+            .map(function (p) {
+              return (
+                '<option value="' +
+                escapeHtml(p.port) +
+                '"' +
+                (flashState.selectedUsbPort === p.port ? ' selected' : '') +
+                '>' +
+                escapeHtml(p.label) +
+                '</option>'
+              );
+            })
+            .join('')
+        : '<option value="">No USB serial ports detected (/dev/ttyACM* / /dev/ttyUSB*)</option>';
+
+      var envBannerHtml = flashState.esphomeAvailable
+        ? '<div class="subcard-slate" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-size:11px;">' +
+          '<span>ESPHome CLI: <strong class="font-mono text-emerald-700">' +
+          escapeHtml(flashState.esphomeVersion ? 'v' + flashState.esphomeVersion : 'Available') +
+          '</strong> · PlatformIO Cache: <span class="font-mono text-slate-700">' +
+          escapeHtml(flashState.platformioDir) +
+          '</span></span>' +
+          '<span class="text-slate-500">First compile caches ESP32 toolchains (~1–3 min); subsequent builds reuse cache.</span>' +
+          '</div>'
+        : '<div class="alert-box-rose">esphome CLI not found in runtime. Rebuild add-on image with Debian Bookworm + esphome package.</div>';
+
+      var wifiWarnHtml =
+        flashState.missingWifi && flashState.missingWifi.length > 0
+          ? '<div class="alert-box-amber">Set your real <strong>' +
+            escapeHtml(flashState.missingWifi.join(', ')) +
+            '</strong> in secrets.yaml on the right before flashing so new devices join your Wi-Fi immediately.</div>'
+          : '';
+
+      var errHtml = flashState.errorMsg
+        ? '<div class="alert-box-rose">' + escapeHtml(flashState.errorMsg) + '</div>'
+        : '';
+
+      flashBackdrop.innerHTML =
+        '<div class="modal-panel modal-6xl">' +
+        '  <div class="modal-header">' +
+        '    <div>' +
+        '      <h3 id="flash-modal-title" class="modal-title">' +
+        ICON_ZAP +
+        ' ESPHome Firmware Builder &amp; USB / OTA Flasher</h3>' +
+        '      <p class="modal-sub">Compile your node YAML + secrets.yaml directly inside Soil Monitor and flash via Pi 4B USB or Wi-Fi OTA.</p>' +
+        '    </div>' +
+        '    <button type="button" id="flash-modal-close" class="modal-close-btn">' +
+        ICON_X +
+        '</button>' +
+        '  </div>' +
+        envBannerHtml +
+        wifiWarnHtml +
+        errHtml +
+        '  <div class="subcard-slate" style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px;font-size:12px;">' +
+        '    <div>' +
+        '      <span class="field-label">Target Method</span>' +
+        '      <div class="segmented-bar">' +
+        '        <button type="button" data-flash-target-mode="usb" class="seg-btn' +
+        (flashState.targetMode === 'usb' ? ' active' : '') +
+        '">USB Serial (Pi 4B)</button>' +
+        '        <button type="button" data-flash-target-mode="ota" class="seg-btn' +
+        (flashState.targetMode === 'ota' ? ' active' : '') +
+        '">Wi-Fi OTA</button>' +
+        '      </div>' +
+        '    </div>' +
+        (flashState.targetMode === 'usb'
+          ? '    <div style="flex:1;min-width:240px;">' +
+            '      <label class="field-label">USB Serial Port (XIAO ESP32-S3 / C3)</label>' +
+            '      <div style="display:flex;gap:8px;">' +
+            '        <select id="flash-usb-select" class="field-select font-mono" style="flex:1;">' +
+            usbOptions +
+            '        </select>' +
+            '        <button type="button" id="flash-rescan-usb-btn" class="btn-secondary">' +
+            ICON_REFRESH +
+            ' Rescan USB</button>' +
+            '      </div>' +
+            '    </div>'
+          : '    <div style="flex:1;min-width:240px;">' +
+            '      <label class="field-label">OTA Hostname or IP Address</label>' +
+            '      <input id="flash-ota-input" value="' +
+            escapeHtml(flashState.otaTarget) +
+            '" placeholder="moisture4.local or 192.168.1.85" class="field-input font-mono" />' +
+            '    </div>') +
+        '  </div>' +
+        '  <div class="flash-grid-2">' +
+        '    <div class="flash-editor-col">' +
+        '      <div class="flash-editor-hdr">' +
+        '        <span class="font-semibold text-slate-800" style="font-size:12px;">1. Device YAML (e.g. device1.yaml)</span>' +
+        '        <div style="display:flex;align-items:center;gap:6px;">' +
+        '          <select id="flash-template-select" class="field-select" style="width:auto;max-width:230px;padding:4px 8px;font-size:11px;">' +
+        templateOptions.join('') +
+        '          </select>' +
+        '          <label class="flash-file-label">Upload .yaml' +
+        '            <input id="flash-device-file" type="file" accept=".yaml,.yml,text/yaml" style="display:none;" />' +
+        '          </label>' +
+        '        </div>' +
+        '      </div>' +
+        '      <div style="display:flex;align-items:center;gap:8px;">' +
+        '        <label style="font-size:11px;color:#475569;white-space:nowrap;">Save as:</label>' +
+        '        <input id="flash-filename-input" value="' +
+        escapeHtml(flashState.filename) +
+        '" placeholder="moisture4.yaml" class="field-input font-mono" style="flex:1;" />' +
+        '      </div>' +
+        '      <textarea id="flash-device-yaml" rows="13" spellcheck="false" class="dark-textarea"></textarea>' +
+        '    </div>' +
+        '    <div class="flash-editor-col">' +
+        '      <div class="flash-editor-hdr">' +
+        '        <span class="font-semibold text-slate-800" style="font-size:12px;">2. secrets.yaml <span class="font-mono" style="font-weight:400;color:#64748b;">(' +
+        flashState.secretsRedactedCount +
+        ' &lt;REDACTED&gt;)</span></span>' +
+        '        <div style="display:flex;align-items:center;gap:6px;">' +
+        '          <label class="flash-file-label">Upload secrets.yaml' +
+        '            <input id="flash-secrets-file" type="file" accept=".yaml,.yml,text/yaml" style="display:none;" />' +
+        '          </label>' +
+        '          <button type="button" id="flash-save-secrets-btn"' +
+        (flashState.busy ? ' disabled' : '') +
+        ' class="btn-secondary" style="padding:4px 10px;font-size:11px;">Save Secrets</button>' +
+        '        </div>' +
+        '      </div>' +
+        '      <label style="display:inline-flex;align-items:center;gap:8px;font-size:11px;color:#475569;cursor:pointer;min-height:29px;">' +
+        '        <input id="flash-auto-secrets" type="checkbox"' +
+        (flashState.autoFillSecrets ? ' checked' : '') +
+        ' />' +
+        '        <span>Auto-generate missing *_api_key / *_ota_password &amp; seed MQTT/webserver</span>' +
+        '      </label>' +
+        '      <textarea id="flash-secrets-yaml" rows="13" spellcheck="false" class="dark-textarea"></textarea>' +
+        '    </div>' +
+        '  </div>' +
+        '  <div style="display:flex;flex-direction:column;gap:6px;">' +
+        '    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-size:12px;">' +
+        '      <span class="font-semibold text-slate-800">Build &amp; Flash Output</span>' +
+        '      <div id="flash-job-status-line">' +
+        renderFlashJobStatusInner(job) +
+        '</div>' +
+        '    </div>' +
+        '    <pre id="flash-log-pre" class="flash-log-pre"></pre>' +
+        '  </div>' +
+        '  <div class="modal-footer">' +
+        '    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">' +
+        '      <button type="button" id="flash-compile-only-btn"' +
+        (running || flashState.busy || !flashState.esphomeAvailable ? ' disabled' : '') +
+        ' class="btn-secondary">Compile Only</button>' +
+        '      <button type="button" id="flash-upload-only-btn"' +
+        (running || flashState.busy || !flashState.esphomeAvailable ? ' disabled' : '') +
+        ' class="btn-secondary">Upload Only</button>' +
+        '      <button type="button" id="flash-cancel-btn"' +
+        (!running ? ' disabled' : '') +
+        ' class="btn-rose-soft">Cancel Job</button>' +
+        '    </div>' +
+        '    <div style="display:flex;align-items:center;gap:8px;">' +
+        '      <button type="button" id="flash-close-btn" class="btn-secondary">Close</button>' +
+        '      <button type="button" id="flash-build-flash-btn"' +
+        (running || flashState.busy || !flashState.esphomeAvailable ? ' disabled' : '') +
+        ' class="btn-cyan">Build &amp; Flash Device</button>' +
+        '    </div>' +
+        '  </div>' +
+        '</div>';
+
+      document.getElementById('flash-device-yaml').value = flashState.deviceYaml;
+      document.getElementById('flash-secrets-yaml').value = flashState.secretsYaml;
+      flashBackdrop.classList.remove('hidden');
+      updateFlashJobConsoleOnly();
+      bindFlashEvents();
+    }
+
+    function bindFlashEvents() {
+      document.getElementById('flash-modal-close').addEventListener('click', closeFlashModal);
+      document.getElementById('flash-close-btn').addEventListener('click', closeFlashModal);
+
+      flashBackdrop.querySelectorAll('button[data-flash-target-mode]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          syncFlashInputsToState();
+          flashState.targetMode = btn.getAttribute('data-flash-target-mode');
+          renderFlashModal();
+        });
+      });
+
+      var rescanBtn = document.getElementById('flash-rescan-usb-btn');
+      if (rescanBtn) {
+        rescanBtn.addEventListener('click', rescanUsbPorts);
+      }
+
+      var tplSelect = document.getElementById('flash-template-select');
+      if (tplSelect) {
+        tplSelect.addEventListener('change', function () {
+          syncFlashInputsToState();
+          var val = tplSelect.value;
+          flashState.selectedTemplateKey = val;
+          if (val.indexOf('saved:') === 0) {
+            var fn = val.slice(6);
+            var sMatch = flashState.savedDevices.find(function (d) {
+              return d.filename === fn;
+            });
+            if (sMatch) {
+              flashState.filename = sMatch.filename;
+              flashState.deviceYaml = sMatch.content;
+            }
+          } else if (val.indexOf('preset:') === 0) {
+            var pid = val.slice(7);
+            var pMatch = flashState.presets.find(function (p) {
+              return p.id === pid;
+            });
+            if (pMatch) {
+              flashState.filename = pMatch.filename;
+              flashState.deviceYaml = pMatch.content;
+            }
+          }
+          renderFlashModal();
+        });
+      }
+
+      var devFile = document.getElementById('flash-device-file');
+      if (devFile) {
+        devFile.addEventListener('change', function () {
+          var f = devFile.files && devFile.files[0];
+          if (!f) return;
+          var reader = new FileReader();
+          reader.onload = function () {
+            syncFlashInputsToState();
+            flashState.filename = f.name || flashState.filename;
+            flashState.deviceYaml = String(reader.result || '');
+            flashState.selectedTemplateKey = '';
+            renderFlashModal();
+          };
+          reader.readAsText(f);
+        });
+      }
+
+      var secFile = document.getElementById('flash-secrets-file');
+      if (secFile) {
+        secFile.addEventListener('change', function () {
+          var f = secFile.files && secFile.files[0];
+          if (!f) return;
+          var reader = new FileReader();
+          reader.onload = function () {
+            syncFlashInputsToState();
+            flashState.secretsYaml = String(reader.result || '');
+            renderFlashModal();
+          };
+          reader.readAsText(f);
+        });
+      }
+
+      document
+        .getElementById('flash-save-secrets-btn')
+        .addEventListener('click', saveSecretsFromFlashModal);
+      document
+        .getElementById('flash-compile-only-btn')
+        .addEventListener('click', function () {
+          startFlashJob('compile_only');
+        });
+      document
+        .getElementById('flash-upload-only-btn')
+        .addEventListener('click', function () {
+          startFlashJob('upload_only');
+        });
+      document
+        .getElementById('flash-build-flash-btn')
+        .addEventListener('click', function () {
+          startFlashJob('compile_and_flash');
+        });
+      document
+        .getElementById('flash-cancel-btn')
+        .addEventListener('click', cancelActiveFlashJob);
+    }
+
+    async function openFlashModal() {
+      flashState.errorMsg = '';
+      try {
+        var res = await fetch('api/esphome/state');
+        var json = await res.json();
+        if (!res.ok) throw new Error(json.message || 'HTTP ' + res.status);
+        applyFlashStateSnapshot(json, false);
+        flashState.open = true;
+        renderFlashModal();
+        if (flashState.activeJob && flashState.activeJob.status === 'running') {
+          scheduleFlashJobPoll(flashState.activeJob.job_id);
+        }
+      } catch (err) {
+        deps.notify(
+          'err',
+          'Could not open ESPHome Flasher: ' + (err && err.message ? err.message : 'Unknown error')
+        );
+      }
+    }
+
     return {
       openSensorModal: openSensorModal,
       openParmsModal: openParmsModal,
       openDocsModal: openDocsModal,
       openSmsModal: openSmsModal,
       openAlertLogsModal: openAlertLogsModal,
+      openFlashModal: openFlashModal,
       updateSmsCooldownsIfOpen: updateSmsCooldownsIfOpen,
     };
   }

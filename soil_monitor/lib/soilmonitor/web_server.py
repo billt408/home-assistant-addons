@@ -14,6 +14,12 @@ from typing import Callable, Optional
 from aiohttp import web
 
 from lib.soilmonitor import config as _cfg
+from lib.soilmonitor.esphome_flasher import (
+    EspHomeFlasherManager,
+    EspHomeValidationError,
+    list_usb_ports,
+    save_secrets_yaml,
+)
 from lib.soilmonitor.parms_watcher import (
     ParmsValidationError,
     read_redacted_parms_ini,
@@ -45,11 +51,12 @@ class SoilWebServer:
         self.host = host
         self.port = int(port)
         self.request_restart_fn = request_restart_fn
+        self.flasher = EspHomeFlasherManager()
         plain_ui = _cfg.APP_ROOT / "ui"
         self.ui_dist = plain_ui if (plain_ui / "index.html").is_file() else plain_ui / "dist"
 
     def create_app(self) -> web.Application:
-        app = web.Application(client_max_size=512 * 1024)
+        app = web.Application(client_max_size=2 * 1024 * 1024)
         app.router.add_get("/api/health", self.handle_health)
         app.router.add_get("/api/state", self.handle_state)
         app.router.add_get("/api/history", self.handle_history)
@@ -66,6 +73,12 @@ class SoilWebServer:
         app.router.add_put("/api/sms-alerts", self.handle_save_sms_alerts)
         app.router.add_get("/api/sms-alerts/logs", self.handle_get_sms_alert_logs)
         app.router.add_post("/api/sms-alerts/test", self.handle_test_sms_alert)
+        app.router.add_get("/api/esphome/state", self.handle_esphome_state)
+        app.router.add_get("/api/esphome/usb-ports", self.handle_esphome_usb_ports)
+        app.router.add_post("/api/esphome/secrets", self.handle_esphome_save_secrets)
+        app.router.add_post("/api/esphome/jobs", self.handle_esphome_start_job)
+        app.router.add_get("/api/esphome/jobs/{job_id}", self.handle_esphome_get_job)
+        app.router.add_post("/api/esphome/jobs/{job_id}/cancel", self.handle_esphome_cancel_job)
         app.router.add_get("/api/docs", self.handle_docs)
         app.router.add_post("/api/restart", self.handle_restart)
         app.router.add_post("/api/simulate", self.handle_simulate)
@@ -343,6 +356,72 @@ class SoilWebServer:
                 },
                 status=400,
             )
+
+    async def handle_esphome_state(self, _request: web.Request) -> web.Response:
+        try:
+            snap = await asyncio.to_thread(self.flasher.state_snapshot)
+            return web.json_response({"status": "ok", **snap})
+        except Exception as exc:
+            logging.error("ESPHOME_STATE_ERROR detail=%s", exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    async def handle_esphome_usb_ports(self, _request: web.Request) -> web.Response:
+        ports = await asyncio.to_thread(list_usb_ports)
+        return web.json_response({"status": "ok", "usb_ports": ports})
+
+    async def handle_esphome_save_secrets(self, request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+            text = str((payload or {}).get("content") or "")
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON body."}, status=400)
+        try:
+            saved = await asyncio.to_thread(save_secrets_yaml, text)
+            return web.json_response({"status": "ok", "secrets": saved})
+        except EspHomeValidationError as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        except Exception as exc:
+            logging.error("ESPHOME_SAVE_SECRETS_ERROR detail=%s", exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    async def handle_esphome_start_job(self, request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Expected JSON object.")
+        except Exception as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        try:
+            job = await self.flasher.start_job(
+                mode=str(payload.get("mode") or "compile_and_flash"),
+                filename=str(payload.get("filename") or "moisture4.yaml"),
+                device_yaml=str(payload.get("device_yaml") or ""),
+                secrets_yaml=payload.get("secrets_yaml"),
+                target_device=str(payload.get("target_device") or ""),
+                auto_fill_secrets=bool(payload.get("auto_fill_secrets", True)),
+            )
+            return web.json_response({"status": "ok", "job": job})
+        except EspHomeValidationError as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        except RuntimeError as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=409)
+        except Exception as exc:
+            logging.error("ESPHOME_START_JOB_ERROR detail=%s", exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    async def handle_esphome_get_job(self, request: web.Request) -> web.Response:
+        job_id = request.match_info.get("job_id", "").strip()
+        job = self.flasher.get_job(job_id)
+        if job is None:
+            return web.json_response({"status": "error", "message": "Job not found."}, status=404)
+        return web.json_response({"status": "ok", "job": job})
+
+    async def handle_esphome_cancel_job(self, request: web.Request) -> web.Response:
+        job_id = request.match_info.get("job_id", "").strip()
+        cancelled = await self.flasher.cancel_job(job_id)
+        if not cancelled:
+            return web.json_response({"status": "error", "message": "No running job with that ID."}, status=404)
+        return web.json_response({"status": "ok", "job": self.flasher.get_job(job_id)})
 
     async def handle_docs(self, _request: web.Request) -> web.Response:
         docs: list[dict[str, str]] = []

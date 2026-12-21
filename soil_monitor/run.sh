@@ -9,11 +9,13 @@ export PORT
 export SOIL_DATA_DIR="/data"
 export SOIL_PARMS_PATH="/data/parms.ini"
 export SOIL_DB_PATH="/data/soil_monitor.db"
+export PLATFORMIO_CORE_DIR="/data/.platformio"
+[ -d "/opt/venv/bin" ] && export PATH="/opt/venv/bin:${PATH}"
 export SOIL_MQTT_TOPIC_PREFIX=$(bashio::config 'mqtt_topic_prefix')
 export SOIL_TIMEZONE=$(bashio::config 'timezone')
 export SOIL_RETENTION_DAYS=$(bashio::config 'retention_days')
 
-mkdir -p /data
+mkdir -p /data /data/esphome /data/.platformio
 cd /app
 
 # Support graceful dashboard-triggered restarts (exit code 75)

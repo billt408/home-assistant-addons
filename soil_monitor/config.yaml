@@ -1,13 +1,14 @@
 name: Yard Soil Monitor
-version: "0.1.71"
+version: "0.1.72"
 slug: soil_monitor
-description: "Multi-sensor ESP32 soil moisture monitor with SQLite storage, ProcessPool analytics, and plain HTML/JS UI"
+description: "Multi-sensor ESP32 soil moisture monitor with SQLite storage, ProcessPool analytics, ESPHome USB flasher, and plain HTML/JS UI"
 url: "https://github.com/billt408/home-assistant-addons"
 arch:
   - amd64
   - aarch64
 startup: application
 init: false
+uart: true
 ingress: true
 ingress_port: 7124
 panel_icon: mdi:sprout

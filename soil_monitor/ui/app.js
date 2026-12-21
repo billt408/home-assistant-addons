@@ -964,6 +964,12 @@
     document.getElementById('btn-alert-log').addEventListener('click', function () {
       modals.openAlertLogsModal();
     });
+    document.getElementById('nav-flash-btn').addEventListener('click', function () {
+      modals.openFlashModal();
+    });
+    document.getElementById('btn-flash-firmware').addEventListener('click', function () {
+      modals.openFlashModal();
+    });
     document.getElementById('nav-parms-btn').addEventListener('click', function () {
       modals.openParmsModal();
     });
