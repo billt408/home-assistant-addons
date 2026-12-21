@@ -514,14 +514,9 @@
       return sensors
         .map(function (s) {
           var cooldownLeft = s.sms_cooldown_remaining_s != null ? s.sms_cooldown_remaining_s : 0;
-          var needsReset = cooldownLeft > 0 || s.sms_armed === false;
+          var needsReset = cooldownLeft > 0;
           var isResetting = resettingId === s.device_id;
-          var statusText =
-            cooldownLeft > 0
-              ? formatCooldownRemaining(cooldownLeft)
-              : s.sms_armed === false
-              ? 'Needs hysteresis recovery'
-              : 'Ready';
+          var statusText = cooldownLeft > 0 ? formatCooldownRemaining(cooldownLeft) : 'Ready';
           var statusClass = cooldownLeft > 0 ? 'text-amber-700 font-semibold' : 'text-emerald-700';
           return (
             '<div style="padding:8px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;background:#ffffff;">' +

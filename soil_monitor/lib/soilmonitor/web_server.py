@@ -164,6 +164,7 @@ class SoilWebServer:
             self.coordinator.storage.update_sensor_sms_state,
             device_id,
             sms_armed=True,
+            sms_cooldown_ts=0,
         )
         logging.info("SMS_COOLDOWN_RESET device=%s", device_id)
         return web.json_response(
@@ -171,6 +172,7 @@ class SoilWebServer:
                 "status": "ok",
                 "device_id": device_id,
                 "sms_armed": True,
+                "sms_cooldown_ts": None,
                 "sms_cooldown_remaining_s": 0,
             }
         )

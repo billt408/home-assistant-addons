@@ -232,11 +232,13 @@ class SoilCoordinator:
             max_age_s = sleep_s * float(_cfg.STALE_MULTIPLIER) + float(_cfg.STALE_GRACE_SECONDS)
             is_stale = bool(s.get("active")) and (last_ts is None or (now_ts - int(last_ts)) > max_age_s)
             last_sms_ts = int(s.get("last_dry_sms_ts") or 0)
+            raw_cooldown_ts = s.get("sms_cooldown_ts")
+            cooldown_ts = int(raw_cooldown_ts) if raw_cooldown_ts is not None else last_sms_ts
             sms_armed = bool(s.get("sms_armed") if s.get("sms_armed") is not None else 1)
-            if sms_armed or last_sms_ts <= 0:
+            if cooldown_ts <= 0:
                 cooldown_left_s = 0
             else:
-                cooldown_left_s = max(0, (last_sms_ts + cooldown_s) - now_ts)
+                cooldown_left_s = max(0, (cooldown_ts + cooldown_s) - now_ts)
             last_rssi_ts = s.get("last_rssi_ts") or (last_ts if s.get("last_rssi_dbm") is not None else None)
             row = dict(s)
             row["active"] = bool(s.get("active"))
@@ -245,6 +247,7 @@ class SoilCoordinator:
             row["last_rssi_ts"] = int(last_rssi_ts) if last_rssi_ts else None
             row["last_rssi_age_seconds"] = (now_ts - int(last_rssi_ts)) if last_rssi_ts else None
             row["last_dry_sms_ts"] = last_sms_ts if last_sms_ts > 0 else None
+            row["sms_cooldown_ts"] = cooldown_ts if cooldown_ts > 0 else None
             row["sms_armed"] = sms_armed
             row["sms_cooldown_remaining_s"] = cooldown_left_s
             row["analytics"] = self.analytics_by_sensor.get(dev_id, {})

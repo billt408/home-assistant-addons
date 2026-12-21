@@ -724,7 +724,7 @@
     var rowsHtml = filtered
       .map(function (s) {
         var cooldownLeft = s.sms_cooldown_remaining_s != null ? s.sms_cooldown_remaining_s : 0;
-        var needsReset = cooldownLeft > 0 || s.sms_armed === false;
+        var needsReset = cooldownLeft > 0;
         var batPct = s.last_battery_pct;
         var batTone =
           batPct === null || batPct === undefined
@@ -756,18 +756,8 @@
             : '--';
 
         var isResettingCooldown = appState.resettingCooldownId === s.device_id;
-        var cooldownClass =
-          cooldownLeft > 0
-            ? 'text-amber-700 font-semibold'
-            : s.sms_armed === false
-            ? 'text-slate-600'
-            : 'text-emerald-700';
-        var cooldownLabel =
-          cooldownLeft > 0
-            ? formatCooldownRemaining(cooldownLeft)
-            : s.sms_armed === false
-            ? 'Needs recovery'
-            : 'Ready';
+        var cooldownClass = cooldownLeft > 0 ? 'text-amber-700 font-semibold' : 'text-emerald-700';
+        var cooldownLabel = cooldownLeft > 0 ? formatCooldownRemaining(cooldownLeft) : 'Ready';
 
         return (
           '<tr class="' +

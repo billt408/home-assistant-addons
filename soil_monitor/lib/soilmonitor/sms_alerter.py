@@ -136,7 +136,12 @@ class SmsAlerterWorker:
             "last_error": self.last_error,
         }
 
-    async def evaluate_reading(self, outcome: dict[str, Any]) -> None:
+    async def evaluate_reading(
+        self,
+        outcome: dict[str, Any],
+        *,
+        now_ts: Optional[int] = None,
+    ) -> None:
         """Check whether an ingested reading crossed into dry territory or recovered."""
         if not outcome.get("registered") or not outcome.get("active", True):
             return
@@ -145,45 +150,53 @@ class SmsAlerterWorker:
         if not dev_id or pct is None:
             return
 
-        dry_thresh = float(outcome.get("dry_alert_pct") or 28.0)
         hysteresis = max(0.0, float(_cfg.SMS_HYSTERESIS_PCT))
-        armed = bool(outcome.get("sms_armed", True))
-        last_sms_ts = int(outcome.get("last_dry_sms_ts") or 0)
-        now_ts = int(outcome.get("ts") or time.time())
+        eval_ts = int(now_ts if now_ts is not None else time.time())
         cooldown_s = max(900.0, float(_cfg.SMS_COOLDOWN_HOURS) * 3600.0)
+        in_window = self.is_within_send_window(eval_ts)
 
-        # Recover above dry threshold + hysteresis -> re-arm for next drying event
-        if float(pct) >= (dry_thresh + hysteresis):
-            if not armed:
-                await asyncio.to_thread(
-                    self.coordinator.storage.update_sensor_sms_state,
-                    dev_id,
-                    sms_armed=True,
-                )
+        decision = await asyncio.to_thread(
+            self.coordinator.storage.evaluate_and_update_sms_state,
+            dev_id,
+            moisture_pct=float(pct),
+            hysteresis_pct=hysteresis,
+            cooldown_s=cooldown_s,
+            eval_ts=eval_ts,
+            sms_enabled=bool(_cfg.SMS_ENABLED),
+            has_recipients=bool(_cfg.SMS_RECIPIENTS),
+            in_send_window=in_window,
+        )
+
+        action = decision.get("action")
+        if action == "outside_window":
+            logging.debug(
+                "SMS_OUTSIDE_SEND_WINDOW device=%s window=%s tz=%s",
+                dev_id,
+                _cfg.SMS_SEND_WINDOW,
+                _cfg.SMS_SEND_WINDOW_TZ_NAME,
+            )
             return
 
-        # Below or equal to dry alert threshold -> hold silently outside send_window so it fires when window opens
-        if float(pct) <= dry_thresh and _cfg.SMS_ENABLED and _cfg.SMS_RECIPIENTS:
-            if not self.is_within_send_window(now_ts):
-                logging.debug(
-                    "SMS_OUTSIDE_SEND_WINDOW device=%s window=%s tz=%s",
-                    dev_id,
-                    _cfg.SMS_SEND_WINDOW,
-                    _cfg.SMS_SEND_WINDOW_TZ_NAME,
-                )
-                return
-            cooldown_elapsed = (now_ts - last_sms_ts) >= cooldown_s
-            if armed or cooldown_elapsed:
-                await asyncio.to_thread(
-                    self.coordinator.storage.update_sensor_sms_state,
-                    dev_id,
-                    sms_armed=False,
-                    last_dry_sms_ts=now_ts,
-                )
-                try:
-                    self._queue.put_nowait(dict(outcome))
-                except asyncio.QueueFull:
-                    logging.warning("SMS_ALERT_QUEUE_FULL dropping alert for %s", dev_id)
+        if action == "cooldown_active":
+            logging.debug(
+                "SMS_COOLDOWN_ACTIVE device=%s remaining_s=%s",
+                dev_id,
+                decision.get("remaining_s"),
+            )
+            return
+
+        if action == "send":
+            logging.info(
+                "SMS_ALERT_QUEUED device=%s moisture_pct=%.1f dry_alert_pct=%.1f cooldown_hours=%g",
+                dev_id,
+                float(pct),
+                float(decision.get("dry_alert_pct") or outcome.get("dry_alert_pct") or 28.0),
+                float(_cfg.SMS_COOLDOWN_HOURS),
+            )
+            try:
+                self._queue.put_nowait(dict(outcome))
+            except asyncio.QueueFull:
+                logging.warning("SMS_ALERT_QUEUE_FULL dropping alert for %s", dev_id)
 
     async def _send_via_twilio(self, recipients: list[str], body: str) -> dict[str, Any]:
         sid = _cfg.SMS_TWILIO_ACCOUNT_SID.strip()

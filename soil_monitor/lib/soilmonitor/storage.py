@@ -87,6 +87,7 @@ class SoilStorage:
                     active INTEGER NOT NULL DEFAULT 1,
                     notes TEXT NOT NULL DEFAULT '',
                     last_dry_sms_ts INTEGER NOT NULL DEFAULT 0,
+                    sms_cooldown_ts INTEGER NOT NULL DEFAULT 0,
                     sms_armed INTEGER NOT NULL DEFAULT 1,
                     last_rssi_dbm INTEGER,
                     last_rssi_ts INTEGER,
@@ -102,6 +103,11 @@ class SoilStorage:
             }
             if "last_dry_sms_ts" not in cols:
                 cur.execute("ALTER TABLE sensors ADD COLUMN last_dry_sms_ts INTEGER NOT NULL DEFAULT 0;")
+            if "sms_cooldown_ts" not in cols:
+                cur.execute("ALTER TABLE sensors ADD COLUMN sms_cooldown_ts INTEGER NOT NULL DEFAULT 0;")
+                cur.execute(
+                    "UPDATE sensors SET sms_cooldown_ts = last_dry_sms_ts WHERE last_dry_sms_ts > 0;"
+                )
             if "sms_armed" not in cols:
                 cur.execute("ALTER TABLE sensors ADD COLUMN sms_armed INTEGER NOT NULL DEFAULT 1;")
             if "last_rssi_dbm" not in cols:
@@ -388,6 +394,7 @@ class SoilStorage:
                 "dry_alert_pct": float(sensor["dry_alert_pct"]),
                 "active": bool(sensor["active"]),
                 "last_dry_sms_ts": int(sensor["last_dry_sms_ts"] or 0),
+                "sms_cooldown_ts": int(sensor["sms_cooldown_ts"] or 0),
                 "sms_armed": bool(sensor["sms_armed"] if sensor["sms_armed"] is not None else 1),
                 "ts": eff_ts,
                 "voltage": voltage,
@@ -531,6 +538,7 @@ class SoilStorage:
         *,
         sms_armed: Optional[bool] = None,
         last_dry_sms_ts: Optional[int] = None,
+        sms_cooldown_ts: Optional[int] = None,
     ) -> None:
         clean_id = str(device_id or "").strip()
         if not clean_id:
@@ -543,12 +551,107 @@ class SoilStorage:
         if last_dry_sms_ts is not None:
             updates.append("last_dry_sms_ts = ?")
             params.append(int(last_dry_sms_ts))
+        if sms_cooldown_ts is not None:
+            updates.append("sms_cooldown_ts = ?")
+            params.append(int(sms_cooldown_ts))
         if not updates:
             return
         params.append(clean_id)
         with self._lock:
             self._conn.execute(f"UPDATE sensors SET {', '.join(updates)} WHERE device_id = ?", params)
             self._conn.commit()
+
+    def evaluate_and_update_sms_state(
+        self,
+        device_id: str,
+        *,
+        moisture_pct: float,
+        hysteresis_pct: float,
+        cooldown_s: float,
+        eval_ts: int,
+        sms_enabled: bool,
+        has_recipients: bool,
+        in_send_window: bool,
+    ) -> dict[str, Any]:
+        """Atomically evaluate recovery/cooldown against authoritative SQLite sensor state."""
+        clean_id = str(device_id or "").strip()
+        if not clean_id:
+            return {"action": "skip", "reason": "missing_device_id"}
+
+        pct = float(moisture_pct)
+        hyst = max(0.0, float(hysteresis_pct))
+        eff_eval_ts = int(eval_ts)
+
+        with self._lock:
+            sensor = self._conn.execute(
+                """
+                SELECT device_id, active, dry_alert_pct, sms_armed, last_dry_sms_ts, sms_cooldown_ts
+                FROM sensors
+                WHERE device_id = ?
+                """,
+                (clean_id,),
+            ).fetchone()
+            if sensor is None or not bool(sensor["active"]):
+                return {"action": "skip", "reason": "inactive_or_missing"}
+
+            dry_thresh = float(sensor["dry_alert_pct"] or 28.0)
+            armed = bool(sensor["sms_armed"] if sensor["sms_armed"] is not None else 1)
+            cooldown_anchor = int(sensor["sms_cooldown_ts"] or 0)
+
+            # Recovery marks sms_armed=1 WITHOUT resetting active sms_cooldown_ts
+            if pct >= (dry_thresh + hyst):
+                if not armed:
+                    self._conn.execute(
+                        "UPDATE sensors SET sms_armed = 1 WHERE device_id = ?;",
+                        (clean_id,),
+                    )
+                    self._conn.commit()
+                return {
+                    "action": "recovered",
+                    "dry_alert_pct": dry_thresh,
+                    "sms_armed": True,
+                    "sms_cooldown_ts": cooldown_anchor,
+                }
+
+            if pct <= dry_thresh and sms_enabled and has_recipients:
+                if not in_send_window:
+                    return {
+                        "action": "outside_window",
+                        "dry_alert_pct": dry_thresh,
+                        "sms_cooldown_ts": cooldown_anchor,
+                    }
+
+                cooldown_elapsed = (cooldown_anchor <= 0) or ((eff_eval_ts - cooldown_anchor) >= float(cooldown_s))
+                if not cooldown_elapsed:
+                    remaining_s = max(0, int(math.ceil((cooldown_anchor + float(cooldown_s)) - eff_eval_ts)))
+                    return {
+                        "action": "cooldown_active",
+                        "dry_alert_pct": dry_thresh,
+                        "sms_cooldown_ts": cooldown_anchor,
+                        "remaining_s": remaining_s,
+                    }
+
+                self._conn.execute(
+                    """
+                    UPDATE sensors
+                    SET sms_armed = 0, last_dry_sms_ts = ?, sms_cooldown_ts = ?
+                    WHERE device_id = ?;
+                    """,
+                    (eff_eval_ts, eff_eval_ts, clean_id),
+                )
+                self._conn.commit()
+                return {
+                    "action": "send",
+                    "dry_alert_pct": dry_thresh,
+                    "eval_ts": eff_eval_ts,
+                    "prev_cooldown_ts": cooldown_anchor,
+                }
+
+            return {
+                "action": "deadband",
+                "dry_alert_pct": dry_thresh,
+                "sms_cooldown_ts": cooldown_anchor,
+            }
 
     def query_history(
         self,
