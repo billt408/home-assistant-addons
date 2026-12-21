@@ -206,6 +206,96 @@ function SeriesSwatch({ style }: { style: SeriesStyle }) {
   );
 }
 
+interface RssiSignalMeta {
+  label: 'Strong' | 'VGood' | 'Good' | 'Fair' | 'Weak';
+  bars: number;
+  barColor: string;
+  textClass: string;
+  boxClass: string;
+  rangeTitle: string;
+}
+
+function getRssiSignalMeta(rssiDbm: number): RssiSignalMeta {
+  if (rssiDbm >= -50) {
+    return {
+      label: 'Strong',
+      bars: 4,
+      barColor: '#059669',
+      textClass: 'text-emerald-700 font-semibold',
+      boxClass: 'bg-emerald-50 text-emerald-800 border-emerald-300 shadow-sm',
+      rangeTitle: 'Excellent / Strong (>= -50 dBm)',
+    };
+  }
+  if (rssiDbm >= -67) {
+    return {
+      label: 'VGood',
+      bars: 4,
+      barColor: '#0d9488',
+      textClass: 'text-teal-700 font-semibold',
+      boxClass: 'bg-teal-50 text-teal-800 border-teal-300 shadow-sm',
+      rangeTitle: 'Very Good (-51 to -67 dBm)',
+    };
+  }
+  if (rssiDbm >= -75) {
+    return {
+      label: 'Good',
+      bars: 3,
+      barColor: '#0284c7',
+      textClass: 'text-sky-700 font-semibold',
+      boxClass: 'bg-sky-50 text-sky-800 border-sky-300 shadow-sm',
+      rangeTitle: 'Good / Reliable (-68 to -75 dBm)',
+    };
+  }
+  if (rssiDbm >= -84) {
+    return {
+      label: 'Fair',
+      bars: 2,
+      barColor: '#d97706',
+      textClass: 'text-amber-700 font-semibold',
+      boxClass: 'bg-amber-50 text-amber-800 border-amber-300 shadow-sm',
+      rangeTitle: 'Fair / Marginal (-76 to -84 dBm)',
+    };
+  }
+  return {
+    label: 'Weak',
+    bars: 1,
+    barColor: '#e11d48',
+    textClass: 'text-rose-700 font-semibold',
+    boxClass: 'bg-rose-50 text-rose-800 border-rose-300 shadow-sm',
+    rangeTitle: 'Weak / Unreliable (<= -85 dBm)',
+  };
+}
+
+function RssiStrengthBadge({ rssiDbm }: { rssiDbm: number | null | undefined }) {
+  if (rssiDbm === null || rssiDbm === undefined) return null;
+  const meta = getRssiSignalMeta(rssiDbm);
+  return (
+    <span
+      title={`${meta.rangeTitle} · Measured ${rssiDbm} dBm`}
+      className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold rounded border whitespace-nowrap shrink-0 ${meta.boxClass}`}
+    >
+      <svg width="13" height="11" viewBox="0 0 13 11" className="shrink-0" aria-hidden="true">
+        {[0, 1, 2, 3].map((idx) => {
+          const h = 3 + idx * 2.2;
+          const active = idx < meta.bars;
+          return (
+            <rect
+              key={idx}
+              x={idx * 3.2}
+              y={10.5 - h}
+              width="2.2"
+              height={h}
+              rx="0.5"
+              fill={active ? meta.barColor : '#cbd5e1'}
+            />
+          );
+        })}
+      </svg>
+      <span>{meta.label}</span>
+    </span>
+  );
+}
+
 function formatRelativeAge(seconds: number | null): string {
   if (seconds === null || seconds < 0) return 'Never';
   if (seconds < 60) return `${Math.round(seconds)}s ago`;
@@ -1316,8 +1406,9 @@ export function App() {
                     <span aria-hidden="true">·</span>
                     <span className="font-mono tabular-nums">{u.last_voltage !== null ? `${u.last_voltage.toFixed(3)} V` : '--'}</span>
                     <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums">
+                    <span className="inline-flex items-center gap-1.5 font-mono tabular-nums">
                       {u.last_rssi_dbm !== null ? `${u.last_rssi_dbm} dBm (${formatClock(u.last_seen_ts, state?.timezone, true)})` : '--'}
+                      <RssiStrengthBadge rssiDbm={u.last_rssi_dbm} />
                     </span>
                     <span aria-hidden="true">·</span>
                     <span className="text-slate-500">{u.message_count} msgs</span>
@@ -2215,11 +2306,7 @@ export function App() {
                             const rssiTone =
                               s.last_rssi_dbm === null || s.last_rssi_dbm === undefined
                                 ? 'text-slate-400'
-                                : s.last_rssi_dbm >= -65
-                                ? 'text-emerald-700 font-semibold'
-                                : s.last_rssi_dbm >= -75
-                                ? 'text-slate-700 font-semibold'
-                                : 'text-amber-700 font-semibold';
+                                : getRssiSignalMeta(s.last_rssi_dbm).textClass;
                             return (
                               <div>
                                 <div className="flex items-center gap-2">
@@ -2236,6 +2323,7 @@ export function App() {
                                     <RefreshCw className={`w-2.5 h-2.5 ${isChecking ? 'animate-spin' : ''}`} />
                                     {isChecking ? 'Checking...' : 'Check'}
                                   </button>
+                                  <RssiStrengthBadge rssiDbm={s.last_rssi_dbm} />
                                 </div>
                                 <div className="text-[10px] font-mono tabular-nums text-slate-500 mt-0.5">
                                   {rssiTs
