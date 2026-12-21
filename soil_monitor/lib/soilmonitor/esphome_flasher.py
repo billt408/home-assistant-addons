@@ -40,6 +40,7 @@ _YAML_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.ya?ml$")
 _SECRET_TAG_RE = re.compile(r"!secret\s+([A-Za-z0-9_.-]+)")
 _YAML_KV_RE = re.compile(r"^(\s*)([A-Za-z0-9_.-]+)\s*:\s*(.*)$")
 _TARGET_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,128}$")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
 _SECRET_KEY_TOKENS = ("password", "passwd", "secret", "token", "api_key", "apikey", "_key")
 
 _USB_VENDOR_NAMES = {
@@ -530,6 +531,7 @@ substitutions:
 esphome:
   name: "${{device_name}}"
   friendly_name: "${{device_name}}"
+  compile_process_limit: 1
   on_boot:
     priority: -100
     then:
@@ -622,6 +624,7 @@ substitutions:
 esphome:
   name: "${{device_name}}"
   friendly_name: "${{device_name}}"
+  compile_process_limit: 1
 
 esp32:
   board: seeed_xiao_esp32c3
@@ -710,6 +713,7 @@ time:
 esphome:
   name: "${{device_name}}"
   friendly_name: "${{device_name}}"
+  compile_process_limit: 1
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -1083,13 +1087,23 @@ class EspHomeFlasherManager:
     async def _run_subprocess_job(self, job: BuildFlashJob, cmd: list[str]) -> None:
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
+        env["NO_COLOR"] = "1"
+        env["TERM"] = "dumb"
         env["PLATFORMIO_CORE_DIR"] = str(_pio_dir())
         env["ESPHOME_DATA_DIR"] = str(_esphome_dir())
+        # Prevent OOM killer terminating cc1plus on low-RAM Pi 4B hosts
+        env.setdefault("ESPHOME_DEFAULT_COMPILE_PROCESS_LIMIT", "1")
+        env.setdefault("MAKEFLAGS", "-j1")
+        env.setdefault("CMAKE_BUILD_PARALLEL_LEVEL", "1")
         if Path("/opt/esphome-venv/bin").is_dir():
             env["PATH"] = f"/opt/esphome-venv/bin:{env.get('PATH', '')}"
 
+        job.logs.append(
+            f"[soilmonitor] Compiler limit: {env['ESPHOME_DEFAULT_COMPILE_PROCESS_LIMIT']} process(es) (low-RAM Pi OOM protection)"
+        )
         job.logs.append(f"[soilmonitor] $ {' '.join(cmd)}")
         job.phase = "uploading" if job.mode == "upload_only" else "compiling"
+        saw_oom = False
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -1104,11 +1118,19 @@ class EspHomeFlasherManager:
                 raw_line = await proc.stdout.readline()
                 if not raw_line:
                     break
-                text = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                text = _ANSI_ESCAPE_RE.sub(
+                    "", raw_line.decode("utf-8", errors="replace")
+                ).rstrip("\r\n")
                 if not text:
                     continue
                 job.logs.append(text)
                 low = text.lower()
+                if (
+                    "killed signal terminated program" in low
+                    or "out of memory" in low
+                    or "cannot allocate memory" in low
+                ):
+                    saw_oom = True
                 if "uploading" in low or "connecting..." in low or "writing at 0x" in low:
                     job.phase = "uploading"
                 elif "compiling" in low or "linking" in low:
@@ -1127,7 +1149,13 @@ class EspHomeFlasherManager:
             else:
                 job.status = "error"
                 job.phase = "error"
-                job.error = f"esphome exited with status {rc}"
+                if saw_oom:
+                    job.error = (
+                        "Linux OOM killer terminated compiler (cc1plus ran out of RAM). "
+                        "Single-process limit (compile_process_limit: 1) is enabled for retries; close heavy add-ons or add host swap if it persists."
+                    )
+                else:
+                    job.error = f"esphome exited with status {rc}"
                 job.logs.append(f"[soilmonitor] FAILED (exit code {rc})")
         except Exception as exc:
             job.status = "error"

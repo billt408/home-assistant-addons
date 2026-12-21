@@ -10,7 +10,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:/opt/esphome-venv/bin:${PATH}" \
     PLATFORMIO_CORE_DIR="/data/.platformio" \
-    ESPHOME_IS_HA_ADDON=true
+    ESPHOME_IS_HA_ADDON=true \
+    ESPHOME_DEFAULT_COMPILE_PROCESS_LIMIT="1"
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 \

@@ -1644,6 +1644,94 @@
       }
     }
 
+    function extractYamlNodeName(yamlText) {
+      var text = String(yamlText || '');
+      var m = text.match(/^[ \t]*device_name[ \t]*:[ \t]*["']?([A-Za-z0-9._-]+)["']?/m);
+      if (m && m[1]) return m[1];
+      var em = text.match(/^esphome:\s*(?:\r?\n[ \t]+[^\r\n]*)*?\r?\n[ \t]+name:[ \t]*["']?([A-Za-z0-9._-]+)["']?/m);
+      if (em && em[1] && em[1].indexOf('${') === -1) return em[1];
+      return '';
+    }
+
+    function filenameStem(fname) {
+      return String(fname || '')
+        .trim()
+        .replace(/\.ya?ml$/i, '');
+    }
+
+    function buildFlashNodeMismatchHtml(fname, yamlText) {
+      var stem = filenameStem(fname);
+      var yamlNode = extractYamlNodeName(yamlText);
+      if (!stem || !yamlNode || stem === yamlNode) {
+        return '';
+      }
+      return (
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px;border-radius:4px;border:1px solid #fde68a;background:#fffbeb;color:#92400e;font-size:11px;">' +
+        '<span>YAML defines node <strong class="font-mono">' +
+        escapeHtml(yamlNode) +
+        '</strong> (not <strong class="font-mono">' +
+        escapeHtml(stem) +
+        '</strong>).</span>' +
+        '<button type="button" id="flash-sync-nodename-btn" class="btn-secondary" style="padding:2px 8px;font-size:11px;">Sync YAML to ' +
+        escapeHtml(stem) +
+        '</button>' +
+        '</div>'
+      );
+    }
+
+    function syncYamlNodeName(yamlText, newStem) {
+      var clean = String(newStem || '').trim().replace(/[^A-Za-z0-9_-]/g, '-');
+      if (!clean) return yamlText;
+      var oldNode = extractYamlNodeName(yamlText);
+      var updated = String(yamlText || '');
+      if (oldNode) {
+        var oldSafe = oldNode.replace(/-/g, '_');
+        var newSafe = clean.replace(/-/g, '_');
+        updated = updated.replace(
+          /^([ \t]*device_name[ \t]*:[ \t]*["']?)([A-Za-z0-9._-]+)(["']?)/m,
+          '$1' + clean + '$3'
+        );
+        updated = updated.replace(
+          new RegExp('(!secret\\s+)' + oldSafe.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(_api_key|_ota_password)', 'g'),
+          '$1' + newSafe + '$2'
+        );
+        updated = updated.replace(
+          new RegExp('(!secret\\s+)' + oldNode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(_api_key|_ota_password)', 'g'),
+          '$1' + newSafe + '$2'
+        );
+      }
+      updated = updated.replace(
+        /^(esphome:\s*(?:\r?\n[ \t]+[^\r\n]*)*?\r?\n[ \t]+name:[ \t]*["']?)([A-Za-z0-9._-]+)(["']?)/m,
+        function (full, p1, cur, p3) {
+          return cur.indexOf('${') >= 0 ? full : p1 + clean + p3;
+        }
+      );
+      return updated;
+    }
+
+    function updateFlashMismatchBannerOnly() {
+      var wrap = document.getElementById('flash-node-mismatch-wrap');
+      if (!wrap) return;
+      var fnEl = document.getElementById('flash-filename-input');
+      var ymEl = document.getElementById('flash-device-yaml');
+      var fn = fnEl ? fnEl.value : flashState.filename;
+      var ym = ymEl ? ymEl.value : flashState.deviceYaml;
+      wrap.innerHTML = buildFlashNodeMismatchHtml(fn, ym);
+      var syncBtn = document.getElementById('flash-sync-nodename-btn');
+      if (syncBtn) {
+        syncBtn.addEventListener('click', function () {
+          syncFlashInputsToState();
+          var targetStem = filenameStem(flashState.filename);
+          if (!targetStem) return;
+          flashState.deviceYaml = syncYamlNodeName(flashState.deviceYaml, targetStem);
+          var ymArea = document.getElementById('flash-device-yaml');
+          if (ymArea) ymArea.value = flashState.deviceYaml;
+          updateFlashMismatchBannerOnly();
+          deps.notify('ok', 'Synced YAML device_name & secret keys to "' + targetStem + '"');
+        });
+      }
+    }
+
     function buildFlashEnvBannerHtml() {
       if (!flashState.esphomeAvailable) {
         return '<div class="alert-box-rose">esphome CLI not found in runtime. Rebuild add-on image with Debian Bookworm + esphome package.</div>';
@@ -1889,6 +1977,9 @@
         escapeHtml(flashState.filename) +
         '" placeholder="moisture4.yaml" class="field-input font-mono" style="flex:1;" />' +
         '      </div>' +
+        '      <div id="flash-node-mismatch-wrap">' +
+        buildFlashNodeMismatchHtml(flashState.filename, flashState.deviceYaml) +
+        '</div>' +
         '      <textarea id="flash-device-yaml" rows="13" spellcheck="false" class="dark-textarea"></textarea>' +
         '    </div>' +
         '    <div class="flash-editor-col">' +
@@ -1948,12 +2039,17 @@
       document.getElementById('flash-secrets-yaml').value = flashState.secretsYaml;
       flashBackdrop.classList.remove('hidden');
       updateFlashJobConsoleOnly();
+      updateFlashMismatchBannerOnly();
       bindFlashEvents();
     }
 
     function bindFlashEvents() {
       document.getElementById('flash-modal-close').addEventListener('click', closeFlashModal);
       document.getElementById('flash-close-btn').addEventListener('click', closeFlashModal);
+      var fnInput = document.getElementById('flash-filename-input');
+      var ymInput = document.getElementById('flash-device-yaml');
+      if (fnInput) fnInput.addEventListener('input', updateFlashMismatchBannerOnly);
+      if (ymInput) ymInput.addEventListener('input', updateFlashMismatchBannerOnly);
 
       flashBackdrop.querySelectorAll('button[data-flash-target-mode]').forEach(function (btn) {
         btn.addEventListener('click', function () {
