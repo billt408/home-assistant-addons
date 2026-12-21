@@ -9,6 +9,7 @@ Mirrors multiStreamRSI's MinuteCoordinator design:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -41,10 +42,15 @@ class SoilCoordinator:
         self.last_mqtt_ingest_ts: Optional[int] = None
         self.last_analytics_duration_ms: Optional[float] = None
         self.sms_worker: Any = None
+        self.mqtt_worker: Any = None
+        self._rssi_waiters: dict[str, list[asyncio.Future[dict[str, Any]]]] = {}
         self._ingest_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2048)
 
     def attach_sms_worker(self, sms_worker: Any) -> None:
         self.sms_worker = sms_worker
+
+    def attach_mqtt_worker(self, mqtt_worker: Any) -> None:
+        self.mqtt_worker = mqtt_worker
 
     def set_connected(self, worker_name: str, state: bool, error_msg: str = "") -> None:
         self.connected[worker_name] = bool(state)
@@ -86,6 +92,9 @@ class SoilCoordinator:
                         if kind == "battery":
                             res = self.storage.ingest_battery_reading(**payload)
                             res["kind"] = "battery"
+                        elif kind == "signal":
+                            res = self.storage.ingest_signal_reading(**payload)
+                            res["kind"] = "signal"
                         else:
                             res = self.storage.ingest_reading(**payload)
                             res["kind"] = "moisture"
@@ -96,7 +105,20 @@ class SoilCoordinator:
                 for res in outcomes:
                     self.messages_ingested += 1
                     self.last_mqtt_ingest_ts = max(self.last_mqtt_ingest_ts or 0, int(res.get("ts") or 0))
-                    if self.sms_worker is not None and res.get("kind") != "battery":
+                    dev_id = res.get("device_id")
+                    if dev_id and res.get("rssi_dbm") is not None:
+                        waiters = self._rssi_waiters.get(dev_id)
+                        if waiters:
+                            reply = {
+                                "device_id": dev_id,
+                                "rssi_dbm": int(res["rssi_dbm"]),
+                                "ts": int(res.get("ts") or int(time.time())),
+                                "source": str(res.get("source") or res.get("kind") or "mqtt"),
+                            }
+                            for fut in waiters:
+                                if not fut.done():
+                                    fut.set_result(reply)
+                    if self.sms_worker is not None and res.get("kind") not in ("battery", "signal"):
                         try:
                             await self.sms_worker.evaluate_reading(res)
                         except Exception as sms_exc:
@@ -215,10 +237,13 @@ class SoilCoordinator:
                 cooldown_left_s = 0
             else:
                 cooldown_left_s = max(0, (last_sms_ts + cooldown_s) - now_ts)
+            last_rssi_ts = s.get("last_rssi_ts") or (last_ts if s.get("last_rssi_dbm") is not None else None)
             row = dict(s)
             row["active"] = bool(s.get("active"))
             row["is_stale"] = is_stale
             row["age_seconds"] = (now_ts - int(last_ts)) if last_ts else None
+            row["last_rssi_ts"] = int(last_rssi_ts) if last_rssi_ts else None
+            row["last_rssi_age_seconds"] = (now_ts - int(last_rssi_ts)) if last_rssi_ts else None
             row["last_dry_sms_ts"] = last_sms_ts if last_sms_ts > 0 else None
             row["sms_armed"] = sms_armed
             row["sms_cooldown_remaining_s"] = cooldown_left_s
@@ -251,3 +276,72 @@ class SoilCoordinator:
             "sensors": enriched_sensors,
             "unregistered": unregistered,
         }
+
+    async def request_sensor_rssi(self, device_id: str, timeout_s: float = 4.5) -> dict[str, Any]:
+        clean_id = str(device_id or "").strip()
+        sensor = await asyncio.to_thread(self.storage.get_sensor, clean_id)
+        if sensor is None:
+            raise KeyError("Sensor not found.")
+
+        if self.mqtt_worker is None or not self.connected.get("MQTT_INGESTOR"):
+            return {
+                "status": "error",
+                "immediate": False,
+                "device_id": clean_id,
+                "message": "MQTT broker is disconnected; cannot send Wi-Fi signal request.",
+            }
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._rssi_waiters.setdefault(clean_id, []).append(fut)
+        req_topic = f"{_cfg.MQTT_TOPIC_PREFIX}/{clean_id}/rssi_request"
+        req_payload = json.dumps(
+            {"device_id": clean_id, "command": "rssi_request", "ts": int(time.time())}
+        )
+        try:
+            published = await self.mqtt_worker.publish_message(req_topic, req_payload, retain=False)
+            if not published:
+                return {
+                    "status": "error",
+                    "immediate": False,
+                    "device_id": clean_id,
+                    "message": f"Failed to publish MQTT signal request to {req_topic}.",
+                }
+            reply = await asyncio.wait_for(fut, timeout=timeout_s)
+            logging.info(
+                "ON_DEMAND_RSSI_REPLY device=%s rssi_dbm=%s source=%s",
+                clean_id,
+                reply.get("rssi_dbm"),
+                reply.get("source"),
+            )
+            return {
+                "status": "ok",
+                "immediate": True,
+                "device_id": clean_id,
+                "rssi_dbm": reply["rssi_dbm"],
+                "ts": reply["ts"],
+                "source": reply.get("source", "on_demand"),
+            }
+        except asyncio.TimeoutError:
+            sensors = await asyncio.to_thread(self.storage.list_sensors, True)
+            matched = next((x for x in sensors if x["device_id"] == clean_id), None)
+            sleep_m = int(sensor.get("sleep_minutes") or 30)
+            return {
+                "status": "timeout",
+                "immediate": False,
+                "device_id": clean_id,
+                "sleep_minutes": sleep_m,
+                "last_rssi_dbm": matched.get("last_rssi_dbm") if matched else None,
+                "last_rssi_ts": matched.get("last_rssi_ts") if matched else None,
+                "message": (
+                    f"Request sent to {req_topic}, no reply within {timeout_s:.1f}s "
+                    f"(node may be in deep sleep — will report on next wake)."
+                ),
+            }
+        finally:
+            waiters = self._rssi_waiters.get(clean_id)
+            if waiters:
+                if fut in waiters:
+                    waiters.remove(fut)
+                if not waiters:
+                    self._rssi_waiters.pop(clean_id, None)

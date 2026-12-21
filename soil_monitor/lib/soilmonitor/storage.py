@@ -88,6 +88,8 @@ class SoilStorage:
                     notes TEXT NOT NULL DEFAULT '',
                     last_dry_sms_ts INTEGER NOT NULL DEFAULT 0,
                     sms_armed INTEGER NOT NULL DEFAULT 1,
+                    last_rssi_dbm INTEGER,
+                    last_rssi_ts INTEGER,
                     created_ts INTEGER NOT NULL,
                     updated_ts INTEGER NOT NULL
                 );
@@ -102,6 +104,10 @@ class SoilStorage:
                 cur.execute("ALTER TABLE sensors ADD COLUMN last_dry_sms_ts INTEGER NOT NULL DEFAULT 0;")
             if "sms_armed" not in cols:
                 cur.execute("ALTER TABLE sensors ADD COLUMN sms_armed INTEGER NOT NULL DEFAULT 1;")
+            if "last_rssi_dbm" not in cols:
+                cur.execute("ALTER TABLE sensors ADD COLUMN last_rssi_dbm INTEGER;")
+            if "last_rssi_ts" not in cols:
+                cur.execute("ALTER TABLE sensors ADD COLUMN last_rssi_ts INTEGER;")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS readings (
@@ -198,7 +204,8 @@ class SoilStorage:
                     r.voltage AS last_voltage,
                     r.moisture_pct AS last_moisture_pct,
                     r.level AS last_level,
-                    r.rssi_dbm AS last_rssi_dbm,
+                    COALESCE(s.last_rssi_dbm, r.rssi_dbm) AS last_rssi_dbm,
+                    COALESCE(s.last_rssi_ts, CASE WHEN r.rssi_dbm IS NOT NULL THEN r.ts ELSE NULL END) AS last_rssi_ts,
                     r.source AS last_source,
                     b.ts AS last_battery_ts,
                     b.battery_pct AS last_battery_pct,
@@ -355,6 +362,11 @@ class SoilStorage:
                 """,
                 (clean_id, eff_ts, voltage, pct, eff_level, rssi_dbm, chip, source, raw_payload[:1000]),
             )
+            if rssi_dbm is not None:
+                self._conn.execute(
+                    "UPDATE sensors SET last_rssi_dbm = ?, last_rssi_ts = ? WHERE device_id = ?;",
+                    (int(rssi_dbm), eff_ts, clean_id),
+                )
             if eff_bat_pct is not None or battery_v is not None:
                 self._conn.execute(
                     """
@@ -437,6 +449,11 @@ class SoilStorage:
                 """,
                 (clean_id, eff_ts, eff_bat_pct, battery_v, source, raw_payload[:1000]),
             )
+            if rssi_dbm is not None:
+                self._conn.execute(
+                    "UPDATE sensors SET last_rssi_dbm = ?, last_rssi_ts = ? WHERE device_id = ?;",
+                    (int(rssi_dbm), eff_ts, clean_id),
+                )
             self._conn.commit()
             return {
                 "registered": True,
@@ -444,6 +461,67 @@ class SoilStorage:
                 "ts": eff_ts,
                 "battery_pct": eff_bat_pct,
                 "battery_v": battery_v,
+                "rssi_dbm": int(rssi_dbm) if rssi_dbm is not None else None,
+                "recorded": True,
+            }
+
+    def ingest_signal_reading(
+        self,
+        *,
+        device_id: str,
+        rssi_dbm: Optional[int],
+        chip: str = "XIAO ESP32-S3",
+        source: str = "mqtt_signal",
+        ts: Optional[int] = None,
+        topic: str = "",
+        raw_payload: str = "",
+    ) -> dict[str, Any]:
+        clean_id = str(device_id or "").strip()
+        eff_ts = int(ts) if ts and int(ts) > 1_600_000_000 else int(time.time())
+        if not clean_id or rssi_dbm is None:
+            return {"registered": False, "device_id": clean_id, "ts": eff_ts, "recorded": False}
+        eff_rssi = int(rssi_dbm)
+        with self._lock:
+            sensor = self._conn.execute(
+                "SELECT * FROM sensors WHERE device_id = ?", (clean_id,)
+            ).fetchone()
+            if sensor is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO discovered_unregistered (
+                        device_id, chip, last_voltage, last_level, last_rssi_dbm,
+                        topic, last_seen_ts, message_count
+                    ) VALUES (?, ?, NULL, 'signal', ?, ?, ?, 1)
+                    ON CONFLICT(device_id) DO UPDATE SET
+                        chip = excluded.chip,
+                        last_rssi_dbm = excluded.last_rssi_dbm,
+                        topic = excluded.topic,
+                        last_seen_ts = excluded.last_seen_ts,
+                        message_count = discovered_unregistered.message_count + 1;
+                    """,
+                    (clean_id, chip, eff_rssi, topic, eff_ts),
+                )
+                self._conn.commit()
+                return {
+                    "registered": False,
+                    "device_id": clean_id,
+                    "ts": eff_ts,
+                    "rssi_dbm": eff_rssi,
+                    "source": source,
+                    "recorded": False,
+                }
+
+            self._conn.execute(
+                "UPDATE sensors SET last_rssi_dbm = ?, last_rssi_ts = ? WHERE device_id = ?;",
+                (eff_rssi, eff_ts, clean_id),
+            )
+            self._conn.commit()
+            return {
+                "registered": True,
+                "device_id": clean_id,
+                "ts": eff_ts,
+                "rssi_dbm": eff_rssi,
+                "source": source,
                 "recorded": True,
             }
 

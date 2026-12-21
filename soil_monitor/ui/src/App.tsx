@@ -43,6 +43,8 @@ export interface SensorRow {
   last_moisture_pct: number | null;
   last_level: string | null;
   last_rssi_dbm: number | null;
+  last_rssi_ts?: number | null;
+  last_rssi_age_seconds?: number | null;
   is_stale: boolean;
   age_seconds: number | null;
   last_battery_ts?: number | null;
@@ -403,6 +405,7 @@ export function App() {
   const [sendTestOnAdd, setSendTestOnAdd] = useState(true);
   const [smsBusy, setSmsBusy] = useState(false);
   const [resettingCooldownId, setResettingCooldownId] = useState<string | null>(null);
+  const [checkingRssiId, setCheckingRssiId] = useState<string | null>(null);
   const [smsTestOutput, setSmsTestOutput] = useState<string | null>(null);
   const [alertLogsModalOpen, setAlertLogsModalOpen] = useState(false);
   const [alertLogs, setAlertLogs] = useState<AlertLogEntry[]>([]);
@@ -564,6 +567,46 @@ export function App() {
       notify('err', err instanceof Error ? err.message : 'Could not reset cooldown');
     } finally {
       setResettingCooldownId(null);
+    }
+  };
+
+  const handleCheckSensorRssi = async (deviceId: string) => {
+    setCheckingRssiId(deviceId);
+    try {
+      const res = await fetch(`api/sensors/${encodeURIComponent(deviceId)}/rssi-check`, {
+        method: 'POST',
+      });
+      const json = await res.json();
+      if (!res.ok || json.status === 'error') {
+        throw new Error(json.message || 'Wi-Fi signal request failed');
+      }
+      if (json.status === 'ok') {
+        setState((prev) =>
+          prev
+            ? {
+                ...prev,
+                sensors: prev.sensors.map((row) =>
+                  row.device_id === deviceId
+                    ? {
+                        ...row,
+                        last_rssi_dbm: json.rssi_dbm,
+                        last_rssi_ts: json.ts,
+                        last_rssi_age_seconds: 0,
+                      }
+                    : row
+                ),
+              }
+            : prev
+        );
+        notify('ok', `${deviceId} Wi-Fi signal: ${json.rssi_dbm} dBm`);
+        fetchAll();
+      } else {
+        notify('err', json.message || `No immediate reply from ${deviceId} (node may be sleeping)`);
+      }
+    } catch (err) {
+      notify('err', err instanceof Error ? err.message : 'Wi-Fi signal check failed');
+    } finally {
+      setCheckingRssiId(null);
     }
   };
 
@@ -1273,7 +1316,9 @@ export function App() {
                     <span aria-hidden="true">·</span>
                     <span className="font-mono tabular-nums">{u.last_voltage !== null ? `${u.last_voltage.toFixed(3)} V` : '--'}</span>
                     <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums">{u.last_rssi_dbm !== null ? `${u.last_rssi_dbm} dBm` : '--'}</span>
+                    <span className="font-mono tabular-nums">
+                      {u.last_rssi_dbm !== null ? `${u.last_rssi_dbm} dBm (${formatClock(u.last_seen_ts, state?.timezone, true)})` : '--'}
+                    </span>
                     <span aria-hidden="true">·</span>
                     <span className="text-slate-500">{u.message_count} msgs</span>
                   </div>
@@ -2108,7 +2153,7 @@ export function App() {
                     <th className="py-2.5 px-4 font-semibold text-right">Battery</th>
                     <th className="py-2.5 px-4 font-semibold">State</th>
                     <th className="py-2.5 px-4 font-semibold text-right">Drying Rate</th>
-                    <th className="py-2.5 px-4 font-semibold text-right">Wi-Fi RSSI</th>
+                    <th className="py-2.5 px-4 font-semibold">Wi-Fi RSSI</th>
                     <th className="py-2.5 px-4 font-semibold text-right">Last Seen</th>
                     <th className="py-2.5 px-4 font-semibold">Last SMS / Cooldown</th>
                     <th className="py-2.5 px-4 font-semibold text-right">Actions</th>
@@ -2157,8 +2202,49 @@ export function App() {
                             ? `${s.analytics.drying_rate_pct_per_hr > 0 ? '+' : ''}${s.analytics.drying_rate_pct_per_hr.toFixed(2)}%/h`
                             : '--'}
                         </td>
-                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-700">
-                          {s.last_rssi_dbm !== null ? `${s.last_rssi_dbm} dBm` : '--'}
+                        <td className="py-2.5 px-4 whitespace-nowrap">
+                          {(() => {
+                            const rssiTs = s.last_rssi_ts || (s.last_rssi_dbm !== null ? s.last_ts : null);
+                            const rssiAge =
+                              s.last_rssi_age_seconds !== undefined && s.last_rssi_age_seconds !== null
+                                ? s.last_rssi_age_seconds
+                                : rssiTs
+                                ? Math.max(0, Math.floor(nowMs / 1000) - rssiTs)
+                                : null;
+                            const isChecking = checkingRssiId === s.device_id;
+                            const rssiTone =
+                              s.last_rssi_dbm === null || s.last_rssi_dbm === undefined
+                                ? 'text-slate-400'
+                                : s.last_rssi_dbm >= -65
+                                ? 'text-emerald-700 font-semibold'
+                                : s.last_rssi_dbm >= -75
+                                ? 'text-slate-700 font-semibold'
+                                : 'text-amber-700 font-semibold';
+                            return (
+                              <div>
+                                <div className="flex items-center gap-2">
+                                  <span className={`font-mono tabular-nums ${rssiTone}`}>
+                                    {s.last_rssi_dbm !== null && s.last_rssi_dbm !== undefined ? `${s.last_rssi_dbm} dBm` : '--'}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={isChecking || !s.active}
+                                    onClick={() => handleCheckSensorRssi(s.device_id)}
+                                    title="Request current Wi-Fi RSSI from node over MQTT"
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium text-cyan-800 bg-cyan-50 border border-cyan-300 rounded hover:bg-cyan-100 disabled:opacity-45 cursor-pointer whitespace-nowrap shrink-0"
+                                  >
+                                    <RefreshCw className={`w-2.5 h-2.5 ${isChecking ? 'animate-spin' : ''}`} />
+                                    {isChecking ? 'Checking...' : 'Check'}
+                                  </button>
+                                </div>
+                                <div className="text-[10px] font-mono tabular-nums text-slate-500 mt-0.5">
+                                  {rssiTs
+                                    ? `${formatClock(rssiTs, state?.timezone, true)} · ${formatRelativeAge(rssiAge)}`
+                                    : 'No signal yet'}
+                                </div>
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="py-2.5 px-4 text-right font-mono tabular-nums text-slate-600">
                           {formatRelativeAge(s.age_seconds)}

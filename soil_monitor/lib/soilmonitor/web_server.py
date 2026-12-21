@@ -53,6 +53,7 @@ class SoilWebServer:
         app.router.add_post("/api/sensors", self.handle_upsert_sensor)
         app.router.add_put("/api/sensors/{device_id}", self.handle_upsert_sensor)
         app.router.add_post("/api/sensors/{device_id}/sms-cooldown/reset", self.handle_reset_sensor_sms_cooldown)
+        app.router.add_post("/api/sensors/{device_id}/rssi-check", self.handle_rssi_check)
         app.router.add_delete("/api/sensors/{device_id}", self.handle_delete_sensor)
         app.router.add_get("/api/parms", self.handle_get_parms)
         app.router.add_post("/api/parms", self.handle_save_parms)
@@ -168,6 +169,24 @@ class SoilWebServer:
                 "sms_cooldown_remaining_s": 0,
             }
         )
+
+    async def handle_rssi_check(self, request: web.Request) -> web.Response:
+        device_id = request.match_info.get("device_id", "").strip()
+        try:
+            timeout_s = float(request.query.get("timeout_s", "4.5"))
+            timeout_s = max(1.0, min(10.0, timeout_s))
+        except ValueError:
+            timeout_s = 4.5
+        try:
+            res = await self.coordinator.request_sensor_rssi(device_id, timeout_s=timeout_s)
+            if res.get("status") == "error":
+                return web.json_response(res, status=503)
+            return web.json_response(res)
+        except KeyError:
+            return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
+        except Exception as exc:
+            logging.error("RSSI_CHECK_ERROR device=%s detail=%s", device_id, exc)
+            return web.json_response({"status": "error", "message": "Wi-Fi signal check failed."}, status=500)
 
     async def handle_delete_sensor(self, request: web.Request) -> web.Response:
         device_id = request.match_info.get("device_id", "")

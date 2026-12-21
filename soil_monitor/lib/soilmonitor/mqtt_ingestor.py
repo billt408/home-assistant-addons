@@ -17,12 +17,13 @@ except ImportError:  # pragma: no cover
 
 
 class MqttIngestorWorker:
-    """Subscribes to <topic_prefix>/+/moisture and pushes parsed readings to Coordinator."""
+    """Subscribes to <topic_prefix>/+/(moisture|battery|signal) and handles outgoing requests."""
 
     provider = "MQTT_INGESTOR"
 
     def __init__(self, coordinator):
         self.coordinator = coordinator
+        self._active_client = None
 
     @staticmethod
     def _parse_float(raw: object) -> Optional[float]:
@@ -36,7 +37,7 @@ class MqttIngestorWorker:
 
     @classmethod
     def parse_moisture_payload(cls, topic: str, raw_text: str) -> Optional[dict]:
-        """Validate & normalize tumi/<device_id>/moisture or tumi/<device_id>/battery payloads."""
+        """Validate & normalize tumi/<id>/(moisture|battery|signal) payloads."""
         parts = [p for p in str(topic or "").split("/") if p]
         topic_dev = parts[1] if len(parts) >= 2 else ""
         topic_kind = parts[-1].lower() if parts else "moisture"
@@ -51,12 +52,20 @@ class MqttIngestorWorker:
                     data = {"device_id": topic_dev, "battery_pct": num}
                 else:
                     return None
+            elif topic_kind == "signal":
+                num = cls._parse_float(str(raw_text).strip())
+                if num is not None and topic_dev:
+                    data = {"device_id": topic_dev, "rssi_dbm": num}
+                else:
+                    return None
             else:
                 return None
 
         if not isinstance(data, dict):
             if topic_kind == "battery" and isinstance(data, (int, float)) and topic_dev:
                 data = {"device_id": topic_dev, "battery_pct": float(data)}
+            elif topic_kind == "signal" and isinstance(data, (int, float)) and topic_dev:
+                data = {"device_id": topic_dev, "rssi_dbm": float(data)}
             else:
                 return None
 
@@ -64,7 +73,15 @@ class MqttIngestorWorker:
         if not device_id:
             return None
 
-        raw_rssi = data.get("rssi_dbm")
+        raw_rssi = (
+            data.get("rssi_dbm")
+            if data.get("rssi_dbm") is not None
+            else data.get("rssi")
+            if data.get("rssi") is not None
+            else data.get("wifi_rssi")
+            if data.get("wifi_rssi") is not None
+            else data.get("signal_dbm")
+        )
         try:
             rssi_dbm = int(round(float(raw_rssi))) if raw_rssi is not None else None
         except (TypeError, ValueError):
@@ -106,6 +123,20 @@ class MqttIngestorWorker:
         if bat_v is not None:
             bat_v = round(bat_v, 4)
 
+        if topic_kind == "signal":
+            if rssi_dbm is None:
+                return None
+            return {
+                "kind": "signal",
+                "device_id": device_id,
+                "chip": str(data.get("chip") or "XIAO ESP32-S3").strip(),
+                "rssi_dbm": rssi_dbm,
+                "source": str(data.get("source") or "mqtt_signal").strip(),
+                "ts": ts,
+                "topic": topic,
+                "raw_payload": raw_text,
+            }
+
         if topic_kind == "battery":
             if bat_pct is None and bat_v is None:
                 return None
@@ -142,6 +173,20 @@ class MqttIngestorWorker:
             "raw_payload": raw_text,
         }
 
+    async def publish_message(self, topic: str, payload: str, retain: bool = False) -> bool:
+        client = self._active_client
+        if client is None or not _cfg.MQTT_ENABLED:
+            return False
+        try:
+            await asyncio.wait_for(
+                client.publish(topic, payload=payload, qos=0, retain=retain),
+                timeout=3.0,
+            )
+            return True
+        except Exception as exc:
+            logging.warning("MQTT_PUBLISH_ERROR topic=%s detail=%s", topic, exc)
+            return False
+
     async def run(self) -> None:
         if not _cfg.MQTT_ENABLED:
             self.coordinator.set_connected(self.provider, False, "Disabled in parms.ini")
@@ -155,6 +200,7 @@ class MqttIngestorWorker:
 
         moisture_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/moisture"
         battery_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/battery"
+        signal_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/signal"
         backoff = 2.0
         while True:
             try:
@@ -169,28 +215,37 @@ class MqttIngestorWorker:
                     client_kwargs["password"] = _cfg.MQTT_PASSWORD
 
                 async with aiomqtt.Client(**client_kwargs) as client:
-                    await client.subscribe([(moisture_filter, 0), (battery_filter, 0)])
-                    self.coordinator.set_connected(self.provider, True)
-                    backoff = 2.0
-                    logging.info(
-                        "MQTT_SUBSCRIBED host=%s port=%d topics=%s,%s",
-                        _cfg.MQTT_HOST,
-                        _cfg.MQTT_PORT,
-                        moisture_filter,
-                        battery_filter,
-                    )
+                    self._active_client = client
+                    try:
+                        await client.subscribe(
+                            [(moisture_filter, 0), (battery_filter, 0), (signal_filter, 0)]
+                        )
+                        self.coordinator.set_connected(self.provider, True)
+                        backoff = 2.0
+                        logging.info(
+                            "MQTT_SUBSCRIBED host=%s port=%d topics=%s,%s,%s",
+                            _cfg.MQTT_HOST,
+                            _cfg.MQTT_PORT,
+                            moisture_filter,
+                            battery_filter,
+                            signal_filter,
+                        )
 
-                    async for message in client.messages:
-                        try:
-                            payload_str = message.payload.decode("utf-8", errors="replace")
-                            parsed = self.parse_moisture_payload(str(message.topic), payload_str)
-                            if parsed is not None:
-                                await self.coordinator.enqueue_mqtt_reading(parsed)
-                        except Exception as exc:
-                            logging.warning("MQTT_MESSAGE_PARSE_ERROR topic=%s detail=%s", message.topic, exc)
+                        async for message in client.messages:
+                            try:
+                                payload_str = message.payload.decode("utf-8", errors="replace")
+                                parsed = self.parse_moisture_payload(str(message.topic), payload_str)
+                                if parsed is not None:
+                                    await self.coordinator.enqueue_mqtt_reading(parsed)
+                            except Exception as exc:
+                                logging.warning("MQTT_MESSAGE_PARSE_ERROR topic=%s detail=%s", message.topic, exc)
+                    finally:
+                        self._active_client = None
             except asyncio.CancelledError:
+                self._active_client = None
                 raise
             except Exception as exc:
+                self._active_client = None
                 self.coordinator.set_connected(
                     self.provider,
                     False,

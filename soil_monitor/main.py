@@ -102,6 +102,7 @@ async def run_engine(port_override: int | None = None, ini_override: str | None 
     sms_worker = SmsAlerterWorker(coordinator)
     coordinator.attach_sms_worker(sms_worker)
     mqtt_worker = MqttIngestorWorker(coordinator)
+    coordinator.attach_mqtt_worker(mqtt_worker)
     parms_watcher = ParmsWatcher(coordinator, poll_interval_seconds=2.0)
     web_server = SoilWebServer(
         coordinator,
