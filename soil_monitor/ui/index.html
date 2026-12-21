@@ -4,15 +4,315 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Yard Soil Monitor — Home Assistant</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
-    />
+    <link rel="stylesheet" href="./styles.css" />
   </head>
-  <body class="bg-slate-50 text-slate-900 antialiased">
-    <div id="root"></div>
-    <script type="module" src="./src/main.tsx"></script>
+  <body class="app-body">
+    <div class="app-shell">
+      <!-- Three-Zone Top Bar -->
+      <header class="top-header">
+        <div class="top-header-inner">
+          <span id="header-site-name" class="site-brand">Yard Soil Monitor</span>
+
+          <nav class="top-nav" aria-label="Dashboard sections">
+            <button type="button" id="nav-sms-btn" class="nav-link">SMS Alerts</button>
+            <button type="button" id="nav-logs-btn" class="nav-link">Alert Log</button>
+            <button type="button" id="nav-parms-btn" class="nav-link">parms.ini</button>
+            <button type="button" id="nav-docs-btn" class="nav-link">Docs</button>
+            <button type="button" id="nav-refresh-btn" class="nav-link">Refresh</button>
+          </nav>
+
+          <div class="header-actions">
+            <span id="header-live-clock" class="header-clock font-mono tabular-nums">--</span>
+            <button type="button" id="header-add-sensor-btn" class="btn-primary">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12h14"></path>
+                <path d="M12 5v14"></path>
+              </svg>
+              Add Sensor
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main class="main-container">
+        <div id="toast-banner" class="toast-banner hidden" role="status" aria-live="polite"></div>
+
+        <!-- Workspace Toolbar & Runtime Metadata -->
+        <section class="toolbar-strip">
+          <div id="meta-strip" class="meta-strip">
+            <span>Version: <strong id="meta-version" class="font-mono text-slate-900">--</strong></span>
+            <span aria-hidden="true">·</span>
+            <span>Now: <strong id="meta-now" class="font-mono text-slate-900 tabular-nums">--</strong></span>
+            <span aria-hidden="true">·</span>
+            <span>MQTT: <strong id="meta-mqtt" class="font-mono text-slate-900">tumi/+/moisture</strong></span>
+            <span aria-hidden="true">·</span>
+            <span>Broker: <strong id="meta-broker" class="font-mono text-slate-900">--</strong></span>
+            <span aria-hidden="true">·</span>
+            <span>TZ: <strong id="meta-tz" class="font-mono text-slate-900">--</strong></span>
+            <span aria-hidden="true">·</span>
+            <span>Parms: <strong id="meta-parms" class="font-mono text-emerald-700">In Sync</strong></span>
+            <span aria-hidden="true">·</span>
+            <span>SMS: <strong id="meta-sms" class="font-mono text-slate-500">Off (0 num)</strong></span>
+          </div>
+
+          <div class="toolbar-actions">
+            <button type="button" id="btn-apply-restart" class="btn-amber hidden">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>
+                <path d="M3 3v5h5"></path>
+              </svg>
+              Apply Restart
+            </button>
+            <button type="button" id="btn-text-alerts" class="btn-secondary">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+              </svg>
+              Text Alerts
+            </button>
+            <button type="button" id="btn-alert-log" class="btn-secondary">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M19 17V5a2 2 0 0 0-2-2H4"></path>
+                <path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"></path>
+              </svg>
+              <span id="btn-alert-log-label">Alert Log</span>
+            </button>
+            <button type="button" id="btn-test-reading" class="btn-secondary">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path>
+              </svg>
+              Test Reading
+            </button>
+          </div>
+        </section>
+
+        <!-- Full-Width 4-Column KPI Strip -->
+        <section class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">Active Yard Nodes</div>
+            <div id="kpi-active" class="kpi-value font-mono tabular-nums">0 / 0</div>
+            <div id="kpi-readings" class="kpi-sub tabular-nums">0 stored readings · 0 KB</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-label">Dry / Fault Alerts</div>
+            <div id="kpi-alerts" class="kpi-value font-mono tabular-nums text-emerald-700">0</div>
+            <div class="kpi-sub">Threshold &lt; node dry_alert_pct or &lt; 0.40V</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-label">Stale Watchdog</div>
+            <div id="kpi-stale" class="kpi-value font-mono tabular-nums">0</div>
+            <div id="kpi-unreg" class="kpi-sub">Missed wake window (0 unregistered)</div>
+          </div>
+
+          <div class="kpi-card">
+            <div class="kpi-label">Async Worker Health</div>
+            <div id="kpi-workers" class="kpi-value font-mono tabular-nums">0 / 6</div>
+            <div id="kpi-pool" class="kpi-sub font-mono tabular-nums">Pool: --</div>
+          </div>
+        </section>
+
+        <!-- Unregistered MQTT Auto-Discovery Banner -->
+        <section id="unregistered-section" class="unregistered-card hidden"></section>
+
+        <!-- Historical Multi-Sensor Interactive Chart -->
+        <section class="panel-card">
+          <div class="panel-header-row">
+            <div>
+              <h2 class="panel-title">Multi-Sensor Historical Timeline</h2>
+              <p class="panel-subtitle">
+                Drag to zoom (or pan when zoomed) · Scroll wheel zooms down to 1m · Double-click resets.
+              </p>
+            </div>
+
+            <div class="chart-controls-wrap">
+              <div class="segmented-bar">
+                <button type="button" id="m-pan-left" title="Pan earlier" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m15 18-6-6 6-6"></path>
+                  </svg>
+                </button>
+                <button type="button" id="m-zoom-out" title="Zoom out" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <path d="m21 21-4.3-4.3"></path>
+                    <path d="M8 11h6"></path>
+                  </svg>
+                </button>
+                <span id="m-zoom-label" class="zoom-span-label font-mono tabular-nums">24h</span>
+                <button type="button" id="m-zoom-in" title="Zoom in (1m min)" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <path d="m21 21-4.3-4.3"></path>
+                    <path d="M11 8v6"></path>
+                    <path d="M8 11h6"></path>
+                  </svg>
+                </button>
+                <button type="button" id="m-pan-right" title="Pan later" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m9 18 6-6-6-6"></path>
+                  </svg>
+                </button>
+                <button type="button" id="m-zoom-reset" class="zoom-reset-btn hidden">Reset</button>
+              </div>
+
+              <div id="m-hours-group" class="segmented-bar">
+                <button type="button" data-hours="6" class="seg-btn">6h</button>
+                <button type="button" data-hours="24" class="seg-btn active">24h</button>
+                <button type="button" data-hours="168" class="seg-btn">7d</button>
+                <button type="button" data-hours="720" class="seg-btn">30d</button>
+              </div>
+
+              <div id="m-metric-group" class="segmented-bar">
+                <button type="button" data-metric="moisture_pct" class="seg-btn active">Moisture %</button>
+                <button type="button" data-metric="voltage" class="seg-btn">Voltage (V)</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="moisture-empty" class="chart-empty hidden">
+            <p class="empty-title">No time-series readings in this window</p>
+            <p id="moisture-empty-sub" class="empty-sub">
+              Register an ESP32 node publishing to tumi/+/moisture or click Test Reading above.
+            </p>
+          </div>
+
+          <div id="moisture-chart-wrap" class="chart-body-wrap">
+            <div class="svg-scroll-wrap">
+              <svg id="moisture-svg" viewBox="0 0 920 280" class="chart-svg chart-svg-moisture cursor-crosshair"></svg>
+            </div>
+            <div class="legend-footer">
+              <div id="moisture-legend" class="legend-items"></div>
+              <span id="moisture-cursor" class="cursor-readout font-mono tabular-nums hidden"></span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Separate Battery Power Remaining (%) Chart -->
+        <section class="panel-card">
+          <div class="panel-header-row">
+            <div>
+              <h2 class="panel-title">Battery Power Remaining (%)</h2>
+              <p class="panel-subtitle">
+                Tracks LiPo % remaining &amp; cell voltage published to <span id="battery-topic-prefix" class="font-mono">tumi</span>/+/battery · Drag or scroll to zoom (1m min).
+              </p>
+            </div>
+
+            <div class="chart-controls-wrap">
+              <div class="segmented-bar">
+                <button type="button" id="b-pan-left" title="Pan earlier" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m15 18-6-6 6-6"></path>
+                  </svg>
+                </button>
+                <button type="button" id="b-zoom-out" title="Zoom out" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <path d="m21 21-4.3-4.3"></path>
+                    <path d="M8 11h6"></path>
+                  </svg>
+                </button>
+                <span id="b-zoom-label" class="zoom-span-label font-mono tabular-nums">24h</span>
+                <button type="button" id="b-zoom-in" title="Zoom in (1m min)" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <path d="m21 21-4.3-4.3"></path>
+                    <path d="M11 8v6"></path>
+                    <path d="M8 11h6"></path>
+                  </svg>
+                </button>
+                <button type="button" id="b-pan-right" title="Pan later" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m9 18 6-6-6-6"></path>
+                  </svg>
+                </button>
+                <button type="button" id="b-zoom-reset" class="zoom-reset-btn hidden">Reset</button>
+              </div>
+
+              <div id="b-hours-group" class="segmented-bar">
+                <button type="button" data-hours="6" class="seg-btn">6h</button>
+                <button type="button" data-hours="24" class="seg-btn active">24h</button>
+                <button type="button" data-hours="168" class="seg-btn">7d</button>
+                <button type="button" data-hours="720" class="seg-btn">30d</button>
+              </div>
+
+              <div id="b-metric-group" class="segmented-bar">
+                <button type="button" data-metric="battery_pct" class="seg-btn active">Battery %</button>
+                <button type="button" data-metric="battery_v" class="seg-btn">Voltage (V)</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="battery-empty" class="chart-empty chart-empty-sm hidden">
+            <p class="empty-title">No battery telemetry recorded in this window</p>
+            <p id="battery-empty-sub" class="empty-sub">
+              Publish <span class="font-mono">battery_pct</span> / <span class="font-mono">battery_v</span> to <span class="font-mono">tumi/+/battery</span> (or include in moisture JSON) or click Test Reading above.
+            </p>
+          </div>
+
+          <div id="battery-chart-wrap" class="chart-body-wrap">
+            <div class="svg-scroll-wrap">
+              <svg id="battery-svg" viewBox="0 0 920 250" class="chart-svg chart-svg-battery cursor-crosshair"></svg>
+            </div>
+            <div class="legend-footer">
+              <div id="battery-legend" class="legend-items"></div>
+              <span id="battery-cursor" class="cursor-readout font-mono tabular-nums hidden"></span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Yard Sensor Fleet Table + CRUD -->
+        <section class="table-card">
+          <div class="table-card-header">
+            <div>
+              <h2 class="panel-title">Yard Sensor Fleet</h2>
+              <p class="panel-subtitle">
+                Calibrate dry/wet thresholds, sleep cadence, and inspect ProcessPool drying slopes without reflashing nodes.
+              </p>
+            </div>
+
+            <div class="fleet-filters-wrap">
+              <div id="zone-filter-group" class="segmented-bar">
+                <button type="button" data-zone="ALL" class="seg-btn active">ALL</button>
+              </div>
+              <input
+                type="search"
+                id="fleet-search-input"
+                placeholder="Filter nodes..."
+                class="search-input"
+              />
+            </div>
+          </div>
+
+          <div id="fleet-body">
+            <div class="table-loading">Loading sensor telemetry...</div>
+          </div>
+        </section>
+
+        <!-- Worker Health Registry Strip -->
+        <section class="panel-card">
+          <h3 class="workers-title">Parallel Async Worker &amp; ProcessPool Telemetry</h3>
+          <div id="workers-grid" class="workers-grid"></div>
+        </section>
+      </main>
+
+      <footer class="app-footer">
+        <div class="app-footer-inner">
+          <span id="footer-site-name">Yard Soil Monitor</span>
+          <span id="footer-version" class="font-mono">--</span>
+        </div>
+      </footer>
+
+      <!-- Modal Host Containers -->
+      <div id="sensor-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sensor-modal-title"></div>
+      <div id="parms-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="parms-modal-title"></div>
+      <div id="docs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="docs-modal-title"></div>
+      <div id="sms-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sms-modal-title"></div>
+      <div id="alert-logs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="alert-logs-modal-title"></div>
+    </div>
+
+    <script src="./charts.js"></script>
+    <script src="./modals.js"></script>
+    <script src="./app.js"></script>
   </body>
 </html>

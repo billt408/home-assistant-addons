@@ -1,4 +1,4 @@
-"""aiohttp Web Server serving compiled React UI (dist/) and /api/* routes for HA Ingress."""
+"""aiohttp Web Server serving plain HTML/CSS/JS UI (ui/) and /api/* routes for HA Ingress."""
 
 from __future__ import annotations
 
@@ -23,6 +23,10 @@ from lib.soilmonitor.parms_watcher import (
 )
 from lib.soilmonitor.sms_alerter import format_dry_alert_message
 
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("text/html", ".html")
+
 
 class SoilWebServer:
     """Async HTTP server compatible with Home Assistant Ingress & direct port access."""
@@ -41,7 +45,8 @@ class SoilWebServer:
         self.host = host
         self.port = int(port)
         self.request_restart_fn = request_restart_fn
-        self.ui_dist = _cfg.APP_ROOT / "ui" / "dist"
+        plain_ui = _cfg.APP_ROOT / "ui"
+        self.ui_dist = plain_ui if (plain_ui / "index.html").is_file() else plain_ui / "dist"
 
     def create_app(self) -> web.Application:
         app = web.Application(client_max_size=512 * 1024)
@@ -386,7 +391,7 @@ class SoilWebServer:
                 headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
             )
         return web.Response(
-            text="Yard Soil Monitor backend running. Build ui/dist to serve frontend.",
+            text="Yard Soil Monitor backend running. Expected ui/index.html to serve frontend.",
             content_type="text/plain",
         )
 
@@ -399,7 +404,10 @@ class SoilWebServer:
             dist_resolved = self.ui_dist.resolve()
             if str(candidate).startswith(str(dist_resolved)) and candidate.is_file():
                 ctype, _ = mimetypes.guess_type(str(candidate))
-                return web.FileResponse(candidate, headers={"Content-Type": ctype or "application/octet-stream"})
+                headers = {"Content-Type": ctype or "application/octet-stream"}
+                if candidate.suffix in (".html", ".js", ".css"):
+                    headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+                return web.FileResponse(candidate, headers=headers)
         except Exception:
             pass
         return await self.handle_index(request)

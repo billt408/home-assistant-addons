@@ -1,0 +1,1063 @@
+(function (global) {
+  'use strict';
+
+  var SoilCharts = global.SoilCharts;
+  var SoilModals = global.SoilModals;
+  var escapeHtml = SoilModals.escapeHtml;
+  var formatClock = SoilModals.formatClock;
+  var formatLiveDateTime = SoilModals.formatLiveDateTime;
+  var formatCooldownRemaining = SoilModals.formatCooldownRemaining;
+
+  var ICON_REFRESH_SM =
+    '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path>' +
+    '<path d="M21 3v5h-5"></path>' +
+    '<path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path>' +
+    '<path d="M8 16H3v5"></path>' +
+    '</svg>';
+
+  var ICON_TRASH_SM =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M3 6h18"></path>' +
+    '<path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path>' +
+    '<path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path>' +
+    '</svg>';
+
+  var appState = {
+    data: null,
+    history: {},
+    batteryHistory: {},
+    hours: 24,
+    batteryHours: 24,
+    metric: 'moisture_pct',
+    batteryMetric: 'battery_pct',
+    zoneFilter: 'ALL',
+    searchText: '',
+    hiddenNodes: {},
+    hiddenBatteryNodes: {},
+    moistureZoom: null,
+    batteryZoom: null,
+    loading: true,
+    nowMs: Date.now(),
+    resettingCooldownId: null,
+    checkingRssiId: null,
+    lastZonesKey: '',
+  };
+
+  var toastTimer = null;
+  var pollTimer = null;
+  var zoomFetchTimer = null;
+
+  function notify(kind, text) {
+    var banner = document.getElementById('toast-banner');
+    if (!banner) return;
+    banner.textContent = text;
+    banner.className = 'toast-banner ' + (kind === 'ok' ? 'toast-ok' : 'toast-err');
+    if (toastTimer) {
+      global.clearTimeout(toastTimer);
+    }
+    toastTimer = global.setTimeout(function () {
+      banner.classList.add('hidden');
+    }, 4000);
+  }
+
+  function getRssiSignalMeta(rssiDbm) {
+    if (rssiDbm >= -50) {
+      return {
+        label: 'Strong',
+        bars: 4,
+        barColor: '#059669',
+        textClass: 'text-emerald-700 font-semibold',
+        badgeClass: 'rssi-badge rssi-badge-strong',
+        rangeTitle: 'Excellent / Strong (>= -50 dBm)',
+      };
+    }
+    if (rssiDbm >= -67) {
+      return {
+        label: 'VGood',
+        bars: 4,
+        barColor: '#0d9488',
+        textClass: 'text-teal-700 font-semibold',
+        badgeClass: 'rssi-badge rssi-badge-vgood',
+        rangeTitle: 'Very Good (-51 to -67 dBm)',
+      };
+    }
+    if (rssiDbm >= -75) {
+      return {
+        label: 'Good',
+        bars: 3,
+        barColor: '#0284c7',
+        textClass: 'text-sky-700 font-semibold',
+        badgeClass: 'rssi-badge rssi-badge-good',
+        rangeTitle: 'Good / Reliable (-68 to -75 dBm)',
+      };
+    }
+    if (rssiDbm >= -84) {
+      return {
+        label: 'Fair',
+        bars: 2,
+        barColor: '#d97706',
+        textClass: 'text-amber-700 font-semibold',
+        badgeClass: 'rssi-badge rssi-badge-fair',
+        rangeTitle: 'Fair / Marginal (-76 to -84 dBm)',
+      };
+    }
+    return {
+      label: 'Weak',
+      bars: 1,
+      barColor: '#e11d48',
+      textClass: 'text-rose-700 font-semibold',
+      badgeClass: 'rssi-badge rssi-badge-weak',
+      rangeTitle: 'Weak / Unreliable (<= -85 dBm)',
+    };
+  }
+
+  function renderRssiStrengthBadge(rssiDbm) {
+    if (rssiDbm === null || rssiDbm === undefined) return '';
+    var meta = getRssiSignalMeta(rssiDbm);
+    var rects = [0, 1, 2, 3]
+      .map(function (idx) {
+        var h = 3 + idx * 2.2;
+        var active = idx < meta.bars;
+        return (
+          '<rect x="' +
+          (idx * 3.2).toFixed(1) +
+          '" y="' +
+          (10.5 - h).toFixed(1) +
+          '" width="2.2" height="' +
+          h.toFixed(1) +
+          '" rx="0.5" fill="' +
+          (active ? meta.barColor : '#cbd5e1') +
+          '"></rect>'
+        );
+      })
+      .join('');
+    return (
+      '<span title="' +
+      escapeHtml(meta.rangeTitle + ' · Measured ' + rssiDbm + ' dBm') +
+      '" class="' +
+      meta.badgeClass +
+      '">' +
+      '<svg width="13" height="11" viewBox="0 0 13 11" style="flex-shrink:0;" aria-hidden="true">' +
+      rects +
+      '</svg>' +
+      '<span>' +
+      escapeHtml(meta.label) +
+      '</span></span>'
+    );
+  }
+
+  function formatRelativeAge(seconds) {
+    if (seconds === null || seconds === undefined || seconds < 0) return 'Never';
+    if (seconds < 60) return Math.round(seconds) + 's ago';
+    if (seconds < 3600) return Math.round(seconds / 60) + 'm ago';
+    if (seconds < 86400) return (seconds / 3600).toFixed(1) + 'h ago';
+    return (seconds / 86400).toFixed(1) + 'd ago';
+  }
+
+  function levelTextClass(level, stale) {
+    if (stale) return 'text-amber-700 font-semibold';
+    if (level === 'fault' || level === 'dry') return 'text-rose-700 font-semibold';
+    if (level === 'wet') return 'text-cyan-700 font-semibold';
+    if (level === 'moist') return 'text-emerald-700 font-semibold';
+    return 'text-slate-600';
+  }
+
+  function buildSensorStyleMap(sensors) {
+    var map = {};
+    (sensors || []).forEach(function (s, idx) {
+      map[s.device_id] = SoilCharts.SERIES_STYLES[idx % SoilCharts.SERIES_STYLES.length];
+    });
+    return map;
+  }
+
+  function computeSharedMaxTs() {
+    var serverTs = appState.data && appState.data.server_ts ? appState.data.server_ts : 0;
+    var latest = Math.max(Math.floor(appState.nowMs / 1000), serverTs);
+    Object.keys(appState.history).forEach(function (k) {
+      (appState.history[k] || []).forEach(function (p) {
+        if (p.ts > latest) latest = p.ts;
+      });
+    });
+    Object.keys(appState.batteryHistory).forEach(function (k) {
+      (appState.batteryHistory[k] || []).forEach(function (p) {
+        if (p.ts > latest) latest = p.ts;
+      });
+    });
+    return latest;
+  }
+
+  var modals = SoilModals.createModalsController({
+    getState: function () {
+      return appState.data;
+    },
+    getResettingCooldownId: function () {
+      return appState.resettingCooldownId;
+    },
+    notify: notify,
+    fetchAll: fetchAll,
+    resetSensorCooldown: handleResetSensorCooldown,
+  });
+
+  var moistureChartCtrl = SoilCharts.createInteractiveChartController({
+    svgId: 'moisture-svg',
+    clipId: 'moisture-plot-clip',
+    emptyId: 'moisture-empty',
+    wrapId: 'moisture-chart-wrap',
+    legendId: 'moisture-legend',
+    cursorId: 'moisture-cursor',
+    panLeftId: 'm-pan-left',
+    zoomOutId: 'm-zoom-out',
+    zoomLabelId: 'm-zoom-label',
+    zoomInId: 'm-zoom-in',
+    panRightId: 'm-pan-right',
+    zoomResetId: 'm-zoom-reset',
+    lowBandTop: 28,
+    highBandBottom: 65,
+    showBatteryBadge: false,
+    onZoomChange: function (nextRange, shouldRefetch) {
+      appState.moistureZoom = nextRange;
+      renderMoistureChart();
+      if (shouldRefetch) scheduleZoomFetch();
+    },
+    onToggleNode: function (deviceId) {
+      appState.hiddenNodes[deviceId] = !appState.hiddenNodes[deviceId];
+      renderMoistureChart();
+    },
+  });
+
+  var batteryChartCtrl = SoilCharts.createInteractiveChartController({
+    svgId: 'battery-svg',
+    clipId: 'battery-plot-clip',
+    emptyId: 'battery-empty',
+    wrapId: 'battery-chart-wrap',
+    legendId: 'battery-legend',
+    cursorId: 'battery-cursor',
+    panLeftId: 'b-pan-left',
+    zoomOutId: 'b-zoom-out',
+    zoomLabelId: 'b-zoom-label',
+    zoomInId: 'b-zoom-in',
+    panRightId: 'b-pan-right',
+    zoomResetId: 'b-zoom-reset',
+    lowBandTop: 20,
+    highBandBottom: 80,
+    showBatteryBadge: true,
+    onZoomChange: function (nextRange, shouldRefetch) {
+      appState.batteryZoom = nextRange;
+      renderBatteryChart();
+      if (shouldRefetch) scheduleZoomFetch();
+    },
+    onToggleNode: function (deviceId) {
+      appState.hiddenBatteryNodes[deviceId] = !appState.hiddenBatteryNodes[deviceId];
+      renderBatteryChart();
+    },
+  });
+
+  function scheduleZoomFetch() {
+    if (zoomFetchTimer) global.clearTimeout(zoomFetchTimer);
+    zoomFetchTimer = global.setTimeout(fetchAll, 160);
+  }
+
+  function scheduleNextPoll() {
+    if (pollTimer) global.clearTimeout(pollTimer);
+    var sec = Math.max(3, (appState.data && appState.data.poll_seconds) || 5);
+    pollTimer = global.setTimeout(fetchAll, sec * 1000);
+  }
+
+  async function fetchAll() {
+    if (pollTimer) {
+      global.clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    try {
+      var mParams = new URLSearchParams({ hours: String(appState.hours) });
+      if (appState.moistureZoom) {
+        var mPad = Math.min(
+          1800,
+          Math.max(60, Math.round((appState.moistureZoom.endTs - appState.moistureZoom.startTs) * 0.35))
+        );
+        mParams.set('start_ts', String(Math.floor(appState.moistureZoom.startTs - mPad)));
+        mParams.set('end_ts', String(Math.ceil(appState.moistureZoom.endTs + mPad)));
+      }
+
+      var bParams = new URLSearchParams({ hours: String(appState.batteryHours) });
+      if (appState.batteryZoom) {
+        var bPad = Math.min(
+          1800,
+          Math.max(60, Math.round((appState.batteryZoom.endTs - appState.batteryZoom.startTs) * 0.35))
+        );
+        bParams.set('start_ts', String(Math.floor(appState.batteryZoom.startTs - bPad)));
+        bParams.set('end_ts', String(Math.ceil(appState.batteryZoom.endTs + bPad)));
+      }
+
+      var responses = await Promise.all([
+        fetch('api/state'),
+        fetch('api/history?' + mParams.toString()),
+        fetch('api/battery-history?' + bParams.toString()),
+      ]);
+      var stRes = responses[0];
+      var hRes = responses[1];
+      var bRes = responses[2];
+
+      if (!stRes.ok) throw new Error('HTTP ' + stRes.status);
+      appState.data = await stRes.json();
+      if (hRes.ok) {
+        var hJson = await hRes.json();
+        appState.history = hJson.series || {};
+      }
+      if (bRes.ok) {
+        var bJson = await bRes.json();
+        appState.batteryHistory = bJson.series || {};
+      }
+    } catch (err) {
+      notify('err', 'Backend sync failed: ' + (err && err.message ? err.message : 'Unknown error'));
+    } finally {
+      appState.loading = false;
+      renderAll();
+      modals.updateSmsCooldownsIfOpen();
+      scheduleNextPoll();
+    }
+  }
+
+  async function handleDeleteSensor(deviceId) {
+    try {
+      var res = await fetch('api/sensors/' + encodeURIComponent(deviceId), { method: 'DELETE' });
+      if (!res.ok) throw new Error('Delete failed');
+      notify('ok', 'Removed sensor ' + deviceId);
+      fetchAll();
+    } catch (err) {
+      notify('err', err && err.message ? err.message : 'Delete error');
+    }
+  }
+
+  async function handleResetSensorCooldown(deviceId) {
+    appState.resettingCooldownId = deviceId;
+    renderFleetTable();
+    try {
+      var res = await fetch('api/sensors/' + encodeURIComponent(deviceId) + '/sms-cooldown/reset', {
+        method: 'POST',
+      });
+      var json = await res.json();
+      if (!res.ok) throw new Error(json.message || 'Cooldown reset failed');
+      notify('ok', 'SMS cooldown reset for ' + deviceId);
+      await fetchAll();
+    } catch (err) {
+      notify('err', err && err.message ? err.message : 'Could not reset cooldown');
+    } finally {
+      appState.resettingCooldownId = null;
+      renderFleetTable();
+    }
+  }
+
+  async function handleCheckSensorRssi(deviceId) {
+    appState.checkingRssiId = deviceId;
+    renderFleetTable();
+    try {
+      var res = await fetch('api/sensors/' + encodeURIComponent(deviceId) + '/rssi-check', {
+        method: 'POST',
+      });
+      var json = await res.json();
+      if (!res.ok || json.status === 'error') {
+        throw new Error(json.message || 'Wi-Fi signal request failed');
+      }
+      if (json.status === 'ok') {
+        if (appState.data && Array.isArray(appState.data.sensors)) {
+          appState.data.sensors = appState.data.sensors.map(function (row) {
+            if (row.device_id !== deviceId) return row;
+            return Object.assign({}, row, {
+              last_rssi_dbm: json.rssi_dbm,
+              last_rssi_ts: json.ts,
+              last_rssi_age_seconds: 0,
+            });
+          });
+        }
+        notify('ok', deviceId + ' Wi-Fi signal: ' + json.rssi_dbm + ' dBm');
+        fetchAll();
+      } else {
+        notify('err', json.message || 'No immediate reply from ' + deviceId + ' (node may be sleeping)');
+      }
+    } catch (err) {
+      notify('err', err && err.message ? err.message : 'Wi-Fi signal check failed');
+    } finally {
+      appState.checkingRssiId = null;
+      renderFleetTable();
+    }
+  }
+
+  async function handleRestartEngine() {
+    try {
+      await fetch('api/restart', { method: 'POST' });
+      notify('ok', 'Graceful engine restart initiated (exit 75)');
+    } catch (_err) {
+      notify('err', 'Restart request failed');
+    }
+  }
+
+  async function handleSimulateTick() {
+    var firstId =
+      (appState.data &&
+        appState.data.sensors &&
+        appState.data.sensors[0] &&
+        appState.data.sensors[0].device_id) ||
+      'moisture1';
+    try {
+      await fetch('api/simulate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_id: firstId }),
+      });
+      notify('ok', 'Simulated reading pushed for ' + firstId);
+      fetchAll();
+    } catch (_err) {
+      notify('err', 'Simulation failed');
+    }
+  }
+
+  function renderClockAndMeta() {
+    var st = appState.data;
+    var tz = st ? st.timezone : undefined;
+    var liveStr = formatLiveDateTime(appState.nowMs, tz);
+    var headerClock = document.getElementById('header-live-clock');
+    var metaNow = document.getElementById('meta-now');
+    if (headerClock) headerClock.textContent = liveStr;
+    if (metaNow) metaNow.textContent = liveStr;
+  }
+
+  function renderHeaderToolbarKpis() {
+    var st = appState.data;
+    var siteName = (st && st.site_name) || 'Yard Soil Monitor';
+    document.getElementById('header-site-name').textContent = siteName;
+    document.getElementById('footer-site-name').textContent = siteName;
+    document.getElementById('footer-version').textContent = st && st.app_version ? 'v' + st.app_version : '--';
+
+    document.getElementById('meta-version').textContent = st && st.app_version ? 'v' + st.app_version : '--';
+    document.getElementById('meta-mqtt').textContent = ((st && st.topic_prefix) || 'tumi') + '/+/moisture';
+    document.getElementById('meta-broker').textContent = st ? st.mqtt_host + ':' + st.mqtt_port : '--';
+    document.getElementById('meta-tz').textContent = (st && st.timezone) || '--';
+
+    var parmsEl = document.getElementById('meta-parms');
+    var restartReq = !!(st && st.parms_status && st.parms_status.restart_required);
+    parmsEl.textContent = restartReq ? 'Restart Required' : 'In Sync';
+    parmsEl.className = 'font-mono ' + (restartReq ? 'text-amber-700' : 'text-emerald-700');
+
+    var restartBtn = document.getElementById('btn-apply-restart');
+    restartBtn.classList.toggle('hidden', !restartReq);
+
+    var smsInfo = st && st.sms_alerts;
+    var smsEl = document.getElementById('meta-sms');
+    if (smsInfo && smsInfo.enabled) {
+      smsEl.textContent =
+        'Active (' +
+        smsInfo.recipient_count +
+        ' num' +
+        (smsInfo.in_send_window === false ? ' · Quiet' : '') +
+        ')';
+      smsEl.className =
+        'font-mono ' + (smsInfo.in_send_window === false ? 'text-amber-700' : 'text-emerald-700');
+    } else {
+      smsEl.textContent = 'Off (' + (smsInfo ? smsInfo.recipient_count : 0) + ' num)';
+      smsEl.className = 'font-mono text-slate-500';
+    }
+
+    var logsCount = st && st.db_stats && st.db_stats.alert_logs_count;
+    document.getElementById('btn-alert-log-label').textContent = logsCount
+      ? 'Alert Log (' + logsCount + ')'
+      : 'Alert Log';
+
+    // KPIs
+    var sensors = (st && st.sensors) || [];
+    var active = sensors.filter(function (s) {
+      return s.active;
+    });
+    var dryOrFault = active.filter(function (s) {
+      return s.last_level === 'dry' || s.last_level === 'fault';
+    }).length;
+    var stale = active.filter(function (s) {
+      return s.is_stale;
+    }).length;
+    var unregCount = (st && st.unregistered && st.unregistered.length) || 0;
+
+    document.getElementById('kpi-active').textContent = active.length + ' / ' + sensors.length;
+    document.getElementById('kpi-readings').textContent =
+      ((st && st.db_stats && st.db_stats.readings_count) || 0) +
+      ' stored readings · ' +
+      ((st && st.db_stats && st.db_stats.db_size_kb) || 0) +
+      ' KB';
+
+    var alertsEl = document.getElementById('kpi-alerts');
+    alertsEl.textContent = String(dryOrFault);
+    alertsEl.className =
+      'kpi-value font-mono tabular-nums ' + (dryOrFault > 0 ? 'text-rose-700' : 'text-emerald-700');
+
+    var staleEl = document.getElementById('kpi-stale');
+    staleEl.textContent = String(stale);
+    staleEl.className =
+      'kpi-value font-mono tabular-nums ' + (stale > 0 ? 'text-amber-700' : 'text-slate-900');
+
+    document.getElementById('kpi-unreg').textContent = 'Missed wake window (' + unregCount + ' unregistered)';
+
+    var workers = (st && st.workers) || {};
+    var workerKeys = Object.keys(workers);
+    var connectedCount = workerKeys.filter(function (k) {
+      return workers[k] && workers[k].connected;
+    }).length;
+    document.getElementById('kpi-workers').textContent =
+      connectedCount + ' / ' + (workerKeys.length || 6);
+
+    var poolMs = st && st.last_analytics_duration_ms;
+    document.getElementById('kpi-pool').textContent =
+      'Pool: ' + (poolMs !== null && poolMs !== undefined ? poolMs + 'ms' : '--');
+
+    var prefix = (st && st.topic_prefix) || 'tumi';
+    document.getElementById('moisture-empty-sub').textContent =
+      'Register an ESP32 node publishing to ' + prefix + '/+/moisture or click Test Reading above.';
+    document.getElementById('battery-topic-prefix').textContent = prefix;
+    document.getElementById('battery-empty-sub').innerHTML =
+      'Publish <span class="font-mono">battery_pct</span> / <span class="font-mono">battery_v</span> to <span class="font-mono">' +
+      escapeHtml(prefix) +
+      '/+/battery</span> (or include in moisture JSON) or click Test Reading above.';
+
+    renderClockAndMeta();
+  }
+
+  function renderUnregisteredSection() {
+    var sec = document.getElementById('unregistered-section');
+    var st = appState.data;
+    var unreg = (st && st.unregistered) || [];
+    if (!unreg.length) {
+      sec.classList.add('hidden');
+      sec.innerHTML = '';
+      return;
+    }
+    var tz = st ? st.timezone : undefined;
+    var prefix = (st && st.topic_prefix) || 'tumi';
+    sec.innerHTML =
+      '<div>' +
+      '  <h2 class="unreg-title">Unregistered MQTT Nodes Detected (' +
+      unreg.length +
+      ')</h2>' +
+      '  <p class="unreg-sub">Nodes publishing valid payloads to <span class="font-mono">' +
+      escapeHtml(prefix) +
+      '/+/moisture</span> can be added with 1 click.</p>' +
+      '</div>' +
+      '<div class="unreg-list">' +
+      unreg
+        .map(function (u) {
+          var rssiPart =
+            u.last_rssi_dbm !== null && u.last_rssi_dbm !== undefined
+              ? escapeHtml(u.last_rssi_dbm + ' dBm (' + formatClock(u.last_seen_ts, tz, true) + ')')
+              : '--';
+          return (
+            '<div class="unreg-row">' +
+            '  <div class="unreg-meta">' +
+            '    <strong class="font-mono text-slate-900">' +
+            escapeHtml(u.device_id) +
+            '</strong>' +
+            '    <span aria-hidden="true">·</span>' +
+            '    <span class="text-slate-600">' +
+            escapeHtml(u.chip || 'ESP32') +
+            '</span>' +
+            '    <span aria-hidden="true">·</span>' +
+            '    <span class="font-mono tabular-nums">' +
+            (u.last_voltage !== null && u.last_voltage !== undefined
+              ? u.last_voltage.toFixed(3) + ' V'
+              : '--') +
+            '</span>' +
+            '    <span aria-hidden="true">·</span>' +
+            '    <span style="display:inline-flex;align-items:center;gap:6px;" class="font-mono tabular-nums">' +
+            rssiPart +
+            renderRssiStrengthBadge(u.last_rssi_dbm) +
+            '    </span>' +
+            '    <span aria-hidden="true">·</span>' +
+            '    <span class="text-slate-500">' +
+            escapeHtml(u.message_count) +
+            ' msgs</span>' +
+            '  </div>' +
+            '  <button type="button" data-register-unreg="' +
+            escapeHtml(u.device_id) +
+            '" class="btn-cyan">Register Sensor</button>' +
+            '</div>'
+          );
+        })
+        .join('') +
+      '</div>';
+    sec.classList.remove('hidden');
+
+    sec.querySelectorAll('button[data-register-unreg]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var devId = btn.getAttribute('data-register-unreg');
+        var found = unreg.find(function (u) {
+          return u.device_id === devId;
+        });
+        modals.openSensorModal({
+          device_id: devId,
+          friendly_name: devId,
+          chip: (found && found.chip) || 'XIAO ESP32-S3',
+        });
+      });
+    });
+  }
+
+  function renderMoistureChart() {
+    var sensors = (appState.data && appState.data.sensors) || [];
+    moistureChartCtrl.render({
+      sensors: sensors,
+      historyByDevice: appState.history,
+      hiddenNodes: appState.hiddenNodes,
+      sensorStyleMap: buildSensorStyleMap(sensors),
+      metric: appState.metric,
+      pctMetric: 'moisture_pct',
+      pctField: 'moisture_pct',
+      voltField: 'voltage',
+      hours: appState.hours,
+      zoomRange: appState.moistureZoom,
+      sharedMaxTs: computeSharedMaxTs(),
+      height: 280,
+      yMinPct: 0,
+      yMaxPct: 100,
+      yMinVolt: 0.6,
+      yMaxVolt: 2.8,
+      timezone: appState.data ? appState.data.timezone : undefined,
+    });
+  }
+
+  function renderBatteryChart() {
+    var sensors = (appState.data && appState.data.sensors) || [];
+    batteryChartCtrl.render({
+      sensors: sensors,
+      historyByDevice: appState.batteryHistory,
+      hiddenNodes: appState.hiddenBatteryNodes,
+      sensorStyleMap: buildSensorStyleMap(sensors),
+      metric: appState.batteryMetric,
+      pctMetric: 'battery_pct',
+      pctField: 'battery_pct',
+      voltField: 'battery_v',
+      hours: appState.batteryHours,
+      zoomRange: appState.batteryZoom,
+      sharedMaxTs: computeSharedMaxTs(),
+      height: 250,
+      yMinPct: 0,
+      yMaxPct: 100,
+      yMinVolt: 3.2,
+      yMaxVolt: 4.3,
+      timezone: appState.data ? appState.data.timezone : undefined,
+    });
+  }
+
+  function renderZoneButtons() {
+    var sensors = (appState.data && appState.data.sensors) || [];
+    var zones = ['ALL'];
+    sensors.forEach(function (x) {
+      var z = x.zone || 'Garden';
+      if (zones.indexOf(z) === -1) zones.push(z);
+    });
+    if (zones.indexOf(appState.zoneFilter) === -1) {
+      appState.zoneFilter = 'ALL';
+    }
+    var key = zones.join('|') + '::' + appState.zoneFilter;
+    if (key === appState.lastZonesKey) return;
+    appState.lastZonesKey = key;
+
+    var grp = document.getElementById('zone-filter-group');
+    grp.innerHTML = zones
+      .map(function (z) {
+        return (
+          '<button type="button" data-zone="' +
+          escapeHtml(z) +
+          '" class="seg-btn' +
+          (appState.zoneFilter === z ? ' active' : '') +
+          '">' +
+          escapeHtml(z) +
+          '</button>'
+        );
+      })
+      .join('');
+    grp.querySelectorAll('button[data-zone]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        appState.zoneFilter = btn.getAttribute('data-zone');
+        appState.lastZonesKey = '';
+        renderZoneButtons();
+        renderFleetTable();
+      });
+    });
+  }
+
+  function renderFleetTable() {
+    renderZoneButtons();
+    var container = document.getElementById('fleet-body');
+    if (appState.loading) {
+      container.innerHTML = '<div class="table-loading">Loading sensor telemetry...</div>';
+      return;
+    }
+
+    var st = appState.data;
+    var tz = st ? st.timezone : undefined;
+    var list = (st && st.sensors) || [];
+    var q = appState.searchText.trim().toLowerCase();
+    var filtered = list.filter(function (s) {
+      if (appState.zoneFilter !== 'ALL' && s.zone !== appState.zoneFilter) return false;
+      if (
+        q &&
+        (s.device_id + ' ' + s.friendly_name + ' ' + s.zone + ' ' + s.chip)
+          .toLowerCase()
+          .indexOf(q) === -1
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      container.innerHTML =
+        '<div class="table-empty">' +
+        '  <p class="empty-title">No sensors match the current filter</p>' +
+        '  <button type="button" id="empty-register-sensor-btn" class="btn-primary">Register First Sensor</button>' +
+        '</div>';
+      document
+        .getElementById('empty-register-sensor-btn')
+        .addEventListener('click', function () {
+          modals.openSensorModal();
+        });
+      return;
+    }
+
+    var rowsHtml = filtered
+      .map(function (s) {
+        var cooldownLeft = s.sms_cooldown_remaining_s != null ? s.sms_cooldown_remaining_s : 0;
+        var needsReset = cooldownLeft > 0 || s.sms_armed === false;
+        var batPct = s.last_battery_pct;
+        var batTone =
+          batPct === null || batPct === undefined
+            ? 'text-slate-400'
+            : batPct < 20
+            ? 'text-rose-700 font-semibold'
+            : batPct < 35
+            ? 'text-amber-700 font-semibold'
+            : 'text-emerald-700 font-semibold';
+
+        var rssiTs =
+          s.last_rssi_ts || (s.last_rssi_dbm !== null && s.last_rssi_dbm !== undefined ? s.last_ts : null);
+        var rssiAge =
+          s.last_rssi_age_seconds !== undefined && s.last_rssi_age_seconds !== null
+            ? s.last_rssi_age_seconds
+            : rssiTs
+            ? Math.max(0, Math.floor(appState.nowMs / 1000) - rssiTs)
+            : null;
+        var isChecking = appState.checkingRssiId === s.device_id;
+        var rssiTone =
+          s.last_rssi_dbm === null || s.last_rssi_dbm === undefined
+            ? 'text-slate-400'
+            : getRssiSignalMeta(s.last_rssi_dbm).textClass;
+
+        var dryRate = s.analytics && s.analytics.drying_rate_pct_per_hr;
+        var dryRateStr =
+          dryRate !== null && dryRate !== undefined
+            ? (dryRate > 0 ? '+' : '') + dryRate.toFixed(2) + '%/h'
+            : '--';
+
+        var isResettingCooldown = appState.resettingCooldownId === s.device_id;
+        var cooldownClass =
+          cooldownLeft > 0
+            ? 'text-amber-700 font-semibold'
+            : s.sms_armed === false
+            ? 'text-slate-600'
+            : 'text-emerald-700';
+        var cooldownLabel =
+          cooldownLeft > 0
+            ? formatCooldownRemaining(cooldownLeft)
+            : s.sms_armed === false
+            ? 'Needs recovery'
+            : 'Ready';
+
+        return (
+          '<tr class="' +
+          (!s.active ? 'is-inactive' : '') +
+          '">' +
+          '  <td>' +
+          '    <div class="font-medium text-slate-900">' +
+          escapeHtml(s.friendly_name) +
+          '</div>' +
+          '    <div class="node-sub font-mono">' +
+          escapeHtml(s.device_id + ' · ' + s.zone + ' · ' + s.chip) +
+          '</div>' +
+          '  </td>' +
+          '  <td class="text-right font-mono tabular-nums font-semibold text-slate-900">' +
+          (s.last_moisture_pct !== null && s.last_moisture_pct !== undefined
+            ? s.last_moisture_pct.toFixed(1) + '%'
+            : '--') +
+          '</td>' +
+          '  <td class="text-right font-mono tabular-nums text-slate-700">' +
+          (s.last_voltage !== null && s.last_voltage !== undefined
+            ? s.last_voltage.toFixed(3) + ' V'
+            : '--') +
+          '</td>' +
+          '  <td class="text-right font-mono tabular-nums">' +
+          '    <div class="' +
+          batTone +
+          '">' +
+          (batPct !== null && batPct !== undefined ? batPct.toFixed(0) + '%' : '--') +
+          '</div>' +
+          (s.last_battery_v !== null && s.last_battery_v !== undefined
+            ? '<div class="bat-volt-sub">' + s.last_battery_v.toFixed(2) + 'V</div>'
+            : '') +
+          '  </td>' +
+          '  <td class="state-cell ' +
+          levelTextClass(s.last_level, s.is_stale) +
+          '">' +
+          escapeHtml(s.is_stale ? 'STALE' : s.last_level || 'WAIT') +
+          '</td>' +
+          '  <td class="text-right font-mono tabular-nums text-slate-700">' +
+          escapeHtml(dryRateStr) +
+          '</td>' +
+          '  <td class="whitespace-nowrap">' +
+          '    <div class="rssi-row">' +
+          '      <span class="font-mono tabular-nums ' +
+          rssiTone +
+          '">' +
+          (s.last_rssi_dbm !== null && s.last_rssi_dbm !== undefined ? s.last_rssi_dbm + ' dBm' : '--') +
+          '</span>' +
+          '      <button type="button" data-check-rssi="' +
+          escapeHtml(s.device_id) +
+          '"' +
+          (isChecking || !s.active ? ' disabled' : '') +
+          ' title="Request current Wi-Fi RSSI from node over MQTT" class="btn-check-rssi">' +
+          '<span style="display:inline-flex;' +
+          (isChecking ? 'animation:spin 1s linear infinite;' : '') +
+          '">' +
+          ICON_REFRESH_SM +
+          '</span>' +
+          (isChecking ? 'Checking...' : 'Check') +
+          '</button>' +
+          renderRssiStrengthBadge(s.last_rssi_dbm) +
+          '    </div>' +
+          '    <div class="rssi-sub font-mono tabular-nums">' +
+          (rssiTs
+            ? escapeHtml(formatClock(rssiTs, tz, true) + ' · ' + formatRelativeAge(rssiAge))
+            : 'No signal yet') +
+          '</div>' +
+          '  </td>' +
+          '  <td class="text-right font-mono tabular-nums text-slate-600">' +
+          escapeHtml(formatRelativeAge(s.age_seconds)) +
+          '</td>' +
+          '  <td class="whitespace-nowrap">' +
+          '    <div class="font-mono tabular-nums text-slate-700" style="font-size:11px;">' +
+          (s.last_dry_sms_ts ? escapeHtml(formatClock(s.last_dry_sms_ts, tz)) : 'Never') +
+          '</div>' +
+          '    <div style="display:flex;align-items:center;gap:8px;margin-top:2px;font-size:11px;">' +
+          '      <span class="font-mono tabular-nums ' +
+          cooldownClass +
+          '">' +
+          escapeHtml(cooldownLabel) +
+          '</span>' +
+          (needsReset
+            ? '<button type="button" data-fleet-reset="' +
+              escapeHtml(s.device_id) +
+              '"' +
+              (isResettingCooldown ? ' disabled' : '') +
+              ' class="btn-cooldown-reset">' +
+              (isResettingCooldown ? '...' : 'Reset') +
+              '</button>'
+            : '') +
+          '    </div>' +
+          '  </td>' +
+          '  <td class="text-right whitespace-nowrap">' +
+          '    <button type="button" data-edit-sensor="' +
+          escapeHtml(s.device_id) +
+          '" class="btn-link-cyan">Edit</button>' +
+          '    <button type="button" data-delete-sensor="' +
+          escapeHtml(s.device_id) +
+          '" title="Delete sensor" class="btn-link-rose">' +
+          ICON_TRASH_SM +
+          '</button>' +
+          '  </td>' +
+          '</tr>'
+        );
+      })
+      .join('');
+
+    container.innerHTML =
+      '<div class="table-scroll">' +
+      '  <table class="fleet-table">' +
+      '    <thead>' +
+      '      <tr>' +
+      '        <th>Node / Zone</th>' +
+      '        <th class="text-right">Moisture</th>' +
+      '        <th class="text-right">Voltage</th>' +
+      '        <th class="text-right">Battery</th>' +
+      '        <th>State</th>' +
+      '        <th class="text-right">Drying Rate</th>' +
+      '        <th>Wi-Fi RSSI</th>' +
+      '        <th class="text-right">Last Seen</th>' +
+      '        <th>Last SMS / Cooldown</th>' +
+      '        <th class="text-right">Actions</th>' +
+      '      </tr>' +
+      '    </thead>' +
+      '    <tbody>' +
+      rowsHtml +
+      '    </tbody>' +
+      '  </table>' +
+      '</div>';
+
+    container.querySelectorAll('button[data-check-rssi]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        handleCheckSensorRssi(btn.getAttribute('data-check-rssi'));
+      });
+    });
+
+    container.querySelectorAll('button[data-fleet-reset]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        handleResetSensorCooldown(btn.getAttribute('data-fleet-reset'));
+      });
+    });
+
+    container.querySelectorAll('button[data-edit-sensor]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var devId = btn.getAttribute('data-edit-sensor');
+        var row = list.find(function (r) {
+          return r.device_id === devId;
+        });
+        if (row) modals.openSensorModal(row);
+      });
+    });
+
+    container.querySelectorAll('button[data-delete-sensor]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        handleDeleteSensor(btn.getAttribute('data-delete-sensor'));
+      });
+    });
+  }
+
+  function renderWorkersGrid() {
+    var grid = document.getElementById('workers-grid');
+    var workers = (appState.data && appState.data.workers) || {};
+    grid.innerHTML = Object.keys(workers)
+      .map(function (name) {
+        var info = workers[name] || {};
+        return (
+          '<div class="worker-card">' +
+          '  <div>' +
+          '    <div class="font-mono font-semibold text-slate-800">' +
+          escapeHtml(name) +
+          '</div>' +
+          (info.error ? '<div class="worker-error">' + escapeHtml(info.error) + '</div>' : '') +
+          '  </div>' +
+          '  <span class="font-mono font-semibold ' +
+          (info.connected ? 'text-emerald-700' : 'text-amber-700') +
+          '">' +
+          (info.connected ? 'RUNNING' : 'IDLE / ERR') +
+          '</span>' +
+          '</div>'
+        );
+      })
+      .join('');
+  }
+
+  function renderAll() {
+    renderHeaderToolbarKpis();
+    renderUnregisteredSection();
+    renderMoistureChart();
+    renderBatteryChart();
+    renderFleetTable();
+    renderWorkersGrid();
+  }
+
+  function bindStaticControls() {
+    document.getElementById('nav-sms-btn').addEventListener('click', function () {
+      modals.openSmsModal();
+    });
+    document.getElementById('btn-text-alerts').addEventListener('click', function () {
+      modals.openSmsModal();
+    });
+    document.getElementById('nav-logs-btn').addEventListener('click', function () {
+      modals.openAlertLogsModal();
+    });
+    document.getElementById('btn-alert-log').addEventListener('click', function () {
+      modals.openAlertLogsModal();
+    });
+    document.getElementById('nav-parms-btn').addEventListener('click', function () {
+      modals.openParmsModal();
+    });
+    document.getElementById('nav-docs-btn').addEventListener('click', function () {
+      modals.openDocsModal();
+    });
+    document.getElementById('nav-refresh-btn').addEventListener('click', fetchAll);
+    document.getElementById('header-add-sensor-btn').addEventListener('click', function () {
+      modals.openSensorModal();
+    });
+    document.getElementById('btn-apply-restart').addEventListener('click', handleRestartEngine);
+    document.getElementById('btn-test-reading').addEventListener('click', handleSimulateTick);
+
+    var mHoursGrp = document.getElementById('m-hours-group');
+    mHoursGrp.querySelectorAll('button[data-hours]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        mHoursGrp.querySelectorAll('button[data-hours]').forEach(function (b) {
+          b.classList.remove('active');
+        });
+        btn.classList.add('active');
+        appState.moistureZoom = null;
+        appState.hours = Number(btn.getAttribute('data-hours'));
+        renderMoistureChart();
+        fetchAll();
+      });
+    });
+
+    var mMetricGrp = document.getElementById('m-metric-group');
+    mMetricGrp.querySelectorAll('button[data-metric]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        mMetricGrp.querySelectorAll('button[data-metric]').forEach(function (b) {
+          b.classList.remove('active');
+        });
+        btn.classList.add('active');
+        appState.metric = btn.getAttribute('data-metric');
+        renderMoistureChart();
+      });
+    });
+
+    var bHoursGrp = document.getElementById('b-hours-group');
+    bHoursGrp.querySelectorAll('button[data-hours]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        bHoursGrp.querySelectorAll('button[data-hours]').forEach(function (b) {
+          b.classList.remove('active');
+        });
+        btn.classList.add('active');
+        appState.batteryZoom = null;
+        appState.batteryHours = Number(btn.getAttribute('data-hours'));
+        renderBatteryChart();
+        fetchAll();
+      });
+    });
+
+    var bMetricGrp = document.getElementById('b-metric-group');
+    bMetricGrp.querySelectorAll('button[data-metric]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        bMetricGrp.querySelectorAll('button[data-metric]').forEach(function (b) {
+          b.classList.remove('active');
+        });
+        btn.classList.add('active');
+        appState.batteryMetric = btn.getAttribute('data-metric');
+        renderBatteryChart();
+      });
+    });
+
+    document.getElementById('fleet-search-input').addEventListener('input', function (e) {
+      appState.searchText = e.target.value;
+      renderFleetTable();
+    });
+  }
+
+  function init() {
+    bindStaticControls();
+    renderClockAndMeta();
+    global.setInterval(function () {
+      appState.nowMs = Date.now();
+      renderClockAndMeta();
+    }, 1000);
+    fetchAll();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})(window);

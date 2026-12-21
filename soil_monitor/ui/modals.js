@@ -1,0 +1,1276 @@
+(function (global) {
+  'use strict';
+
+  function escapeHtml(raw) {
+    return String(raw == null ? '' : raw)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatClock(ts, timeZone, withSeconds) {
+    var opts = {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    };
+    if (withSeconds) opts.second = '2-digit';
+    try {
+      if (timeZone) {
+        return new Date(ts * 1000).toLocaleString(undefined, Object.assign({}, opts, { timeZone: timeZone }));
+      }
+      return new Date(ts * 1000).toLocaleString(undefined, opts);
+    } catch (_err) {
+      return new Date(ts * 1000).toLocaleString(undefined, opts);
+    }
+  }
+
+  function formatLiveDateTime(ms, timeZone) {
+    var opts = {
+      weekday: 'short',
+      month: 'short',
+      day: 'numeric',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    };
+    try {
+      if (timeZone) {
+        return new Date(ms).toLocaleString(undefined, Object.assign({}, opts, { timeZone: timeZone }));
+      }
+      return new Date(ms).toLocaleString(undefined, opts);
+    } catch (_err) {
+      return new Date(ms).toLocaleString(undefined, opts);
+    }
+  }
+
+  function formatCooldownRemaining(seconds) {
+    if (!seconds || seconds <= 0) return 'Ready';
+    if (seconds < 60) return Math.ceil(seconds) + 's left';
+    var totalMins = Math.ceil(seconds / 60);
+    if (totalMins < 60) return totalMins + 'm left';
+    var hrs = Math.floor(seconds / 3600);
+    var mins = Math.floor((seconds % 3600) / 60);
+    return mins > 0 ? hrs + 'h ' + mins + 'm left' : hrs + 'h left';
+  }
+
+  function splitSendWindow(win) {
+    var parts = String(win || '09:00-19:00').split('-');
+    var norm = function (v, fb) {
+      return v && /^\d{2}:\d{2}$/.test(v.trim()) ? v.trim() : fb;
+    };
+    return [norm(parts[0], '09:00'), norm(parts[1], '19:00')];
+  }
+
+  var ICON_X =
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"></path><path d="m6 6 12 12"></path></svg>';
+  var ICON_FILE =
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e7490" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"></path><path d="M14 2v4a2 2 0 0 0 2 2h4"></path><path d="M10 12.5 8 15l2 2.5"></path><path d="m14 12.5 2 2.5-2 2.5"></path></svg>';
+  var ICON_BOOK =
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e7490" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 7v14"></path><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"></path></svg>';
+  var ICON_MSG =
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e7490" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>';
+  var ICON_SCROLL =
+    '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#0e7490" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 17V5a2 2 0 0 0-2-2H4"></path><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"></path></svg>';
+  var ICON_TRASH =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"></path><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"></path><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path></svg>';
+  var ICON_REFRESH =
+    '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"></path><path d="M8 16H3v5"></path></svg>';
+
+  function createModalsController(deps) {
+    var sensorBackdrop = document.getElementById('sensor-modal-backdrop');
+    var parmsBackdrop = document.getElementById('parms-modal-backdrop');
+    var docsBackdrop = document.getElementById('docs-modal-backdrop');
+    var smsBackdrop = document.getElementById('sms-modal-backdrop');
+    var logsBackdrop = document.getElementById('alert-logs-modal-backdrop');
+
+    var sensorNotesCarry = '';
+    var smsState = {
+      open: false,
+      busy: false,
+      sendTestOnAdd: true,
+      newPhoneInput: '',
+      testOutput: null,
+      draft: null,
+    };
+
+    var logsState = {
+      open: false,
+      loading: false,
+      logs: [],
+      totalCount: 0,
+      retentionDays: 90,
+      filter: 'all',
+      deviceFilter: 'ALL',
+      expandedId: null,
+    };
+
+    // ------------------------------------------------------------------
+    // 1. Add / Edit Sensor Modal
+    // ------------------------------------------------------------------
+    function closeSensorModal() {
+      sensorBackdrop.classList.add('hidden');
+      sensorBackdrop.innerHTML = '';
+    }
+
+    function openSensorModal(preset) {
+      var p = preset || {};
+      sensorNotesCarry = p.notes || '';
+      var chipVal = p.chip || 'XIAO ESP32-S3';
+      var activeChecked = p.active === undefined ? true : !!p.active;
+
+      sensorBackdrop.innerHTML =
+        '<form id="sensor-modal-form" class="modal-panel modal-lg">' +
+        '  <div class="modal-header">' +
+        '    <h3 id="sensor-modal-title" class="modal-title">Configure Yard Sensor Node</h3>' +
+        '    <button type="button" id="sensor-modal-close" class="modal-close-btn">' +
+        ICON_X +
+        '</button>' +
+        '  </div>' +
+        '  <div class="form-grid-2">' +
+        '    <div>' +
+        '      <label class="field-label">MQTT device_id</label>' +
+        '      <input id="sf-device-id" required value="' +
+        escapeHtml(p.device_id || '') +
+        '" placeholder="moisture2" class="field-input font-mono" />' +
+        '    </div>' +
+        '    <div>' +
+        '      <label class="field-label">Friendly Plant / Bed Name</label>' +
+        '      <input id="sf-friendly-name" required value="' +
+        escapeHtml(p.friendly_name || p.device_id || '') +
+        '" placeholder="Raised Bed Tomato" class="field-input" />' +
+        '    </div>' +
+        '    <div>' +
+        '      <label class="field-label">Yard Zone</label>' +
+        '      <input id="sf-zone" value="' +
+        escapeHtml(p.zone || 'Garden') +
+        '" class="field-input" />' +
+        '    </div>' +
+        '    <div>' +
+        '      <label class="field-label">Hardware Chip</label>' +
+        '      <select id="sf-chip" class="field-select">' +
+        '        <option value="XIAO ESP32-S3"' +
+        (chipVal === 'XIAO ESP32-S3' ? ' selected' : '') +
+        '>XIAO ESP32-S3</option>' +
+        '        <option value="XIAO ESP32-C3"' +
+        (chipVal === 'XIAO ESP32-C3' ? ' selected' : '') +
+        '>XIAO ESP32-C3</option>' +
+        '      </select>' +
+        '    </div>' +
+        '    <div>' +
+        '      <label class="field-label">Dry Calibration (V)</label>' +
+        '      <input id="sf-dry-v" type="number" step="0.01" value="' +
+        escapeHtml(p.dry_v != null ? p.dry_v : 2.45) +
+        '" class="field-input font-mono" />' +
+        '    </div>' +
+        '    <div>' +
+        '      <label class="field-label">Wet Calibration (V)</label>' +
+        '      <input id="sf-wet-v" type="number" step="0.01" value="' +
+        escapeHtml(p.wet_v != null ? p.wet_v : 1.05) +
+        '" class="field-input font-mono" />' +
+        '    </div>' +
+        '    <div>' +
+        '      <label class="field-label">Dry Alert (%)</label>' +
+        '      <input id="sf-dry-alert" type="number" step="1" value="' +
+        escapeHtml(p.dry_alert_pct != null ? p.dry_alert_pct : 28) +
+        '" class="field-input font-mono" />' +
+        '    </div>' +
+        '    <div>' +
+        '      <label class="field-label">Deep Sleep (min)</label>' +
+        '      <input id="sf-sleep-min" type="number" step="1" value="' +
+        escapeHtml(p.sleep_minutes != null ? p.sleep_minutes : 30) +
+        '" class="field-input font-mono" />' +
+        '    </div>' +
+        '  </div>' +
+        '  <div class="modal-footer">' +
+        '    <label style="display:inline-flex;align-items:center;gap:8px;font-size:12px;color:#334155;cursor:pointer;">' +
+        '      <input id="sf-active" type="checkbox"' +
+        (activeChecked ? ' checked' : '') +
+        ' />' +
+        '      Sensor Active (Watchdog Enabled)' +
+        '    </label>' +
+        '    <div style="display:flex;align-items:center;gap:8px;">' +
+        '      <button type="button" id="sensor-modal-cancel" class="btn-secondary">Cancel</button>' +
+        '      <button type="submit" class="btn-primary">Save Node</button>' +
+        '    </div>' +
+        '  </div>' +
+        '</form>';
+
+      sensorBackdrop.classList.remove('hidden');
+
+      document.getElementById('sensor-modal-close').addEventListener('click', closeSensorModal);
+      document.getElementById('sensor-modal-cancel').addEventListener('click', closeSensorModal);
+      document.getElementById('sensor-modal-form').addEventListener('submit', async function (e) {
+        e.preventDefault();
+        var body = {
+          device_id: document.getElementById('sf-device-id').value.trim(),
+          friendly_name: document.getElementById('sf-friendly-name').value.trim(),
+          zone: document.getElementById('sf-zone').value.trim() || 'Garden',
+          chip: document.getElementById('sf-chip').value,
+          dry_v: parseFloat(document.getElementById('sf-dry-v').value),
+          wet_v: parseFloat(document.getElementById('sf-wet-v').value),
+          dry_alert_pct: parseFloat(document.getElementById('sf-dry-alert').value),
+          sleep_minutes: parseInt(document.getElementById('sf-sleep-min').value, 10),
+          active: document.getElementById('sf-active').checked,
+          notes: sensorNotesCarry,
+        };
+        try {
+          var res = await fetch('api/sensors', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          });
+          var json = await res.json();
+          if (!res.ok) throw new Error(json.message || 'Save failed');
+          closeSensorModal();
+          deps.notify('ok', 'Saved node ' + body.device_id);
+          deps.fetchAll();
+        } catch (err) {
+          deps.notify('err', err && err.message ? err.message : 'Save error');
+        }
+      });
+    }
+
+    // ------------------------------------------------------------------
+    // 2. Edit parms.ini Modal
+    // ------------------------------------------------------------------
+    function closeParmsModal() {
+      parmsBackdrop.classList.add('hidden');
+      parmsBackdrop.innerHTML = '';
+    }
+
+    async function openParmsModal() {
+      try {
+        var res = await fetch('api/parms');
+        var json = await res.json();
+        var redactedCount = Number(json.redacted_count || 0);
+        var content = String(json.content || '');
+
+        parmsBackdrop.innerHTML =
+          '<div class="modal-panel modal-3xl">' +
+          '  <div class="modal-header">' +
+          '    <div>' +
+          '      <h3 id="parms-modal-title" class="modal-title">' +
+          ICON_FILE +
+          ' Edit parms.ini</h3>' +
+          '      <p class="modal-sub">' +
+          redactedCount +
+          ' secret field(s) masked with &lt;REDACTED&gt; and preserved automatically on save.</p>' +
+          '    </div>' +
+          '    <button type="button" id="parms-modal-close" class="modal-close-btn">' +
+          ICON_X +
+          '</button>' +
+          '  </div>' +
+          '  <div id="parms-error-box" class="alert-box-rose hidden"></div>' +
+          '  <textarea id="parms-textarea" rows="16" spellcheck="false" class="dark-textarea"></textarea>' +
+          '  <div class="modal-footer-end">' +
+          '    <button type="button" id="parms-modal-cancel" class="btn-secondary">Cancel</button>' +
+          '    <button type="button" id="parms-modal-save" class="btn-primary">Validate &amp; Save</button>' +
+          '  </div>' +
+          '</div>';
+
+        var textarea = document.getElementById('parms-textarea');
+        textarea.value = content;
+        parmsBackdrop.classList.remove('hidden');
+
+        document.getElementById('parms-modal-close').addEventListener('click', closeParmsModal);
+        document.getElementById('parms-modal-cancel').addEventListener('click', closeParmsModal);
+        document.getElementById('parms-modal-save').addEventListener('click', async function () {
+          var errBox = document.getElementById('parms-error-box');
+          errBox.classList.add('hidden');
+          errBox.textContent = '';
+          try {
+            var saveRes = await fetch('api/parms', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ content: textarea.value }),
+            });
+            var saveJson = await saveRes.json();
+            if (!saveRes.ok) {
+              errBox.textContent = saveJson.message || 'Validation failed';
+              errBox.classList.remove('hidden');
+              return;
+            }
+            deps.notify(
+              'ok',
+              saveJson.restart_required ? 'Saved parms.ini (Restart required to apply)' : 'Saved parms.ini'
+            );
+            closeParmsModal();
+            deps.fetchAll();
+          } catch (err) {
+            errBox.textContent = err && err.message ? err.message : 'Save failed';
+            errBox.classList.remove('hidden');
+          }
+        });
+      } catch (_err) {
+        deps.notify('err', 'Could not load parms.ini');
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 3. Docs Modal
+    // ------------------------------------------------------------------
+    function closeDocsModal() {
+      docsBackdrop.classList.add('hidden');
+      docsBackdrop.innerHTML = '';
+    }
+
+    async function openDocsModal() {
+      try {
+        var res = await fetch('api/docs');
+        var json = await res.json();
+        var combined = (json.docs || [])
+          .map(function (d) {
+            return d.content;
+          })
+          .join('\n\n---\n\n');
+        docsBackdrop.innerHTML =
+          '<div class="modal-panel modal-3xl">' +
+          '  <div class="modal-header">' +
+          '    <h3 id="docs-modal-title" class="modal-title">' +
+          ICON_BOOK +
+          ' Yard Soil Monitor Documentation</h3>' +
+          '    <button type="button" id="docs-modal-close" class="modal-close-btn">' +
+          ICON_X +
+          '</button>' +
+          '  </div>' +
+          '  <pre id="docs-modal-pre" class="docs-pre font-mono"></pre>' +
+          '  <div class="modal-footer-end" style="border-top:none;padding-top:0;">' +
+          '    <button type="button" id="docs-modal-ok" class="btn-primary">Close</button>' +
+          '  </div>' +
+          '</div>';
+        document.getElementById('docs-modal-pre').textContent = combined || 'No documentation files found.';
+        docsBackdrop.classList.remove('hidden');
+        document.getElementById('docs-modal-close').addEventListener('click', closeDocsModal);
+        document.getElementById('docs-modal-ok').addEventListener('click', closeDocsModal);
+      } catch (_err) {
+        deps.notify('err', 'Could not fetch docs');
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 4. Dry-Soil SMS Alerts Modal
+    // ------------------------------------------------------------------
+    function closeSmsModal() {
+      smsState.open = false;
+      smsBackdrop.classList.add('hidden');
+      smsBackdrop.innerHTML = '';
+    }
+
+    function syncSmsInputsToDraft() {
+      if (!smsState.draft || !smsState.open) return;
+      var d = smsState.draft;
+      var el = function (id) {
+        return document.getElementById(id);
+      };
+      if (el('sms-enabled')) d.enabled = el('sms-enabled').checked;
+      if (el('sms-new-phone')) smsState.newPhoneInput = el('sms-new-phone').value;
+      if (el('sms-test-on-add')) smsState.sendTestOnAdd = el('sms-test-on-add').checked;
+      if (el('sms-twilio-sid')) d.twilio_account_sid = el('sms-twilio-sid').value;
+      if (el('sms-twilio-token')) d.twilio_auth_token = el('sms-twilio-token').value;
+      if (el('sms-twilio-from')) d.twilio_from_number = el('sms-twilio-from').value;
+      if (el('sms-smtp-host')) d.smtp_host = el('sms-smtp-host').value;
+      if (el('sms-smtp-port')) d.smtp_port = parseInt(el('sms-smtp-port').value, 10) || 587;
+      if (el('sms-smtp-user')) d.smtp_username = el('sms-smtp-user').value;
+      if (el('sms-smtp-pass')) d.smtp_password = el('sms-smtp-pass').value;
+      if (el('sms-webhook-url')) d.webhook_url = el('sms-webhook-url').value;
+      if (el('sms-webhook-token')) d.webhook_token = el('sms-webhook-token').value;
+      if (el('sms-cooldown-hrs')) d.cooldown_hours = parseFloat(el('sms-cooldown-hrs').value) || 12;
+      if (el('sms-hysteresis')) d.hysteresis_pct = parseFloat(el('sms-hysteresis').value) || 5;
+      if (el('sms-retention-days')) {
+        d.alert_log_retention_days = Math.max(
+          1,
+          Math.min(3650, parseInt(el('sms-retention-days').value, 10) || 90)
+        );
+      }
+      if (el('sms-win-start') && el('sms-win-end')) {
+        d.send_window = (el('sms-win-start').value || '09:00') + '-' + (el('sms-win-end').value || '19:00');
+      }
+      if (el('sms-win-tz')) d.send_window_timezone = el('sms-win-tz').value;
+    }
+
+    async function saveSmsAlerts(draftOverride) {
+      syncSmsInputsToDraft();
+      var payload = draftOverride || smsState.draft;
+      smsState.busy = true;
+      smsState.testOutput = null;
+      renderSmsModal();
+      try {
+        var res = await fetch('api/sms-alerts', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        var json = await res.json();
+        if (!res.ok) throw new Error(json.message || 'Save failed');
+        deps.notify(
+          'ok',
+          'Saved SMS alerts (' + payload.recipients.length + ' recipient' + (payload.recipients.length === 1 ? '' : 's') + ')'
+        );
+        deps.fetchAll();
+        return true;
+      } catch (err) {
+        var msg = err && err.message ? err.message : 'Could not save SMS settings';
+        deps.notify('err', msg);
+        smsState.testOutput = 'ERROR: ' + msg;
+        return false;
+      } finally {
+        smsState.busy = false;
+        renderSmsModal();
+      }
+    }
+
+    async function sendTestSms(targetRecipients, draftOverride) {
+      var saved = await saveSmsAlerts(draftOverride);
+      if (!saved) return;
+      smsState.busy = true;
+      smsState.testOutput = null;
+      renderSmsModal();
+      try {
+        var res = await fetch('api/sms-alerts/test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body:
+            targetRecipients && targetRecipients.length
+              ? JSON.stringify({ recipients: targetRecipients })
+              : undefined,
+        });
+        var json = await res.json();
+        if (!res.ok) {
+          smsState.testOutput =
+            'ERROR: ' + (json.message || (json.errors || []).join('; ') || 'Send failed');
+          return;
+        }
+        smsState.testOutput = 'Sent test alert to ' + (json.sent || []).join(', ');
+        deps.fetchAll();
+      } catch (err) {
+        smsState.testOutput = 'ERROR: ' + (err && err.message ? err.message : 'Send failed');
+      } finally {
+        smsState.busy = false;
+        renderSmsModal();
+      }
+    }
+
+    function appendCarrierGateway(domain) {
+      syncSmsInputsToDraft();
+      var raw = smsState.newPhoneInput.trim();
+      if (!raw) {
+        if (smsState.draft.smtp_username.indexOf('@') !== -1) {
+          smsState.newPhoneInput = smsState.draft.smtp_username.trim();
+          var phoneEl = document.getElementById('sms-new-phone');
+          if (phoneEl) phoneEl.value = smsState.newPhoneInput;
+        }
+        return;
+      }
+      var localPart = raw.indexOf('@') !== -1 ? raw.split('@')[0] : raw;
+      var digits = localPart.replace(/\D/g, '');
+      if (digits.length === 11 && digits.charAt(0) === '1') {
+        digits = digits.slice(1);
+      }
+      if (digits.length === 10) {
+        smsState.newPhoneInput = digits + '@' + domain;
+      } else if (/^[^\s@]+$/.test(localPart)) {
+        smsState.newPhoneInput = localPart + '@' + domain;
+      }
+      var inp = document.getElementById('sms-new-phone');
+      if (inp) inp.value = smsState.newPhoneInput;
+      var addBtn = document.getElementById('sms-add-btn');
+      if (addBtn) addBtn.disabled = smsState.busy || !smsState.newPhoneInput.trim();
+    }
+
+    async function addPhoneNumber() {
+      syncSmsInputsToDraft();
+      var clean = smsState.newPhoneInput.trim();
+      if (!clean) return;
+      if (smsState.draft.provider === 'email_sms' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clean)) {
+        smsState.testOutput =
+          'ERROR: Email-to-SMS requires a carrier email address (like 4085551234@vtext.com) or an email address — click a carrier button below to convert a 10-digit number.';
+        renderSmsModal();
+        return;
+      }
+      if (smsState.draft.recipients.indexOf(clean) === -1) {
+        smsState.draft.recipients.push(clean);
+      }
+      smsState.newPhoneInput = '';
+      if (smsState.sendTestOnAdd) {
+        await sendTestSms([clean], smsState.draft);
+      } else {
+        renderSmsModal();
+      }
+    }
+
+    function renderSmsCooldownsHtml() {
+      var st = deps.getState();
+      var sensors = (st && st.sensors) || [];
+      var resettingId = deps.getResettingCooldownId();
+      var tz = st ? st.timezone : undefined;
+      if (sensors.length === 0) {
+        return '<div style="padding:10px;color:#64748b;">No sensors registered yet.</div>';
+      }
+      return sensors
+        .map(function (s) {
+          var cooldownLeft = s.sms_cooldown_remaining_s != null ? s.sms_cooldown_remaining_s : 0;
+          var needsReset = cooldownLeft > 0 || s.sms_armed === false;
+          var isResetting = resettingId === s.device_id;
+          var statusText =
+            cooldownLeft > 0
+              ? formatCooldownRemaining(cooldownLeft)
+              : s.sms_armed === false
+              ? 'Needs hysteresis recovery'
+              : 'Ready';
+          var statusClass = cooldownLeft > 0 ? 'text-amber-700 font-semibold' : 'text-emerald-700';
+          return (
+            '<div style="padding:8px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;background:#ffffff;">' +
+            '  <div>' +
+            '    <div style="font-weight:500;color:#0f172a;">' +
+            escapeHtml(s.friendly_name) +
+            ' <span class="font-mono" style="font-size:11px;color:#64748b;">(' +
+            escapeHtml(s.device_id) +
+            ')</span></div>' +
+            '    <div class="font-mono" style="font-size:11px;color:#64748b;">Last SMS: ' +
+            (s.last_dry_sms_ts ? escapeHtml(formatClock(s.last_dry_sms_ts, tz)) : 'Never') +
+            ' · <span class="' +
+            statusClass +
+            '">' +
+            escapeHtml(statusText) +
+            '</span></div>' +
+            '  </div>' +
+            '  <button type="button" data-reset-cooldown="' +
+            escapeHtml(s.device_id) +
+            '"' +
+            (!needsReset || isResetting ? ' disabled' : '') +
+            ' class="btn-cooldown-reset" style="padding:4px 10px;font-size:11px;">' +
+            (isResetting ? 'Resetting...' : 'Reset Cooldown') +
+            '</button>' +
+            '</div>'
+          );
+        })
+        .join('');
+    }
+
+    function renderSmsModal() {
+      if (!smsState.open || !smsState.draft) return;
+      var d = smsState.draft;
+      var st = deps.getState();
+      var tz = st ? st.timezone : undefined;
+      var siteName = (st && st.site_name) || 'Yard Soil Monitor';
+      var winParts = splitSendWindow(d.send_window);
+
+      var carrierButtonsHtml = '';
+      if (d.provider === 'email_sms') {
+        var gateways = [
+          { domain: 'vtext.com', label: 'Verizon' },
+          { domain: 'txt.att.net', label: 'AT&T' },
+          { domain: 'tmomail.net', label: 'T-Mobile' },
+          { domain: 'msg.fi.google.com', label: 'Google Fi' },
+        ];
+        carrierButtonsHtml =
+          '<div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:11px;color:#475569;">' +
+          '<span>Carrier gateway:</span>' +
+          gateways
+            .map(function (c) {
+              return (
+                '<button type="button" data-carrier-domain="' +
+                c.domain +
+                '" class="font-mono" style="padding:2px 8px;border-radius:4px;border:1px solid #e2e8f0;background:#f8fafc;color:#334155;cursor:pointer;">@' +
+                c.domain +
+                ' (' +
+                c.label +
+                ')</button>'
+              );
+            })
+            .join('') +
+          (d.smtp_username.indexOf('@') !== -1
+            ? '<button type="button" id="sms-use-smtp-user" class="font-mono" style="padding:2px 8px;border-radius:4px;border:1px solid #a5f3fc;background:#ecfeff;color:#155e75;cursor:pointer;">Use ' +
+              escapeHtml(d.smtp_username.trim()) +
+              '</button>'
+            : '') +
+          '</div>';
+      }
+
+      var recipientsHtml =
+        d.recipients.length === 0
+          ? '<div style="padding:10px;border-radius:4px;border:1px dashed #e2e8f0;color:#64748b;">No phone numbers added yet. Enter a number above and click ' +
+            (smsState.sendTestOnAdd ? 'Add &amp; Send Test' : 'Add Number') +
+            '.</div>'
+          : '<div class="divide-rows" style="border:1px solid #e2e8f0;border-radius:6px;overflow:hidden;">' +
+            d.recipients
+              .map(function (num) {
+                return (
+                  '<div style="padding:8px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;background:#ffffff;">' +
+                  '  <span class="font-mono text-slate-900">' +
+                  escapeHtml(num) +
+                  '</span>' +
+                  '  <div style="display:flex;align-items:center;gap:12px;">' +
+                  '    <button type="button" data-test-recipient="' +
+                  escapeHtml(num) +
+                  '"' +
+                  (smsState.busy ? ' disabled' : '') +
+                  ' class="btn-link-cyan">Send Test</button>' +
+                  '    <button type="button" data-remove-recipient="' +
+                  escapeHtml(num) +
+                  '" class="btn-link-rose">' +
+                  ICON_TRASH +
+                  ' Remove</button>' +
+                  '  </div>' +
+                  '</div>'
+                );
+              })
+              .join('') +
+            '</div>';
+
+      var providerFieldsHtml = '';
+      if (d.provider === 'twilio') {
+        providerFieldsHtml =
+          '<div class="form-grid-3 subcard-slate">' +
+          '  <div><label class="field-label">Account SID</label><input id="sms-twilio-sid" value="' +
+          escapeHtml(d.twilio_account_sid) +
+          '" placeholder="ACxxxxxxxx..." class="field-input font-mono" /></div>' +
+          '  <div><label class="field-label">Auth Token</label><input id="sms-twilio-token" type="password" value="' +
+          escapeHtml(d.twilio_auth_token) +
+          '" placeholder="&lt;REDACTED&gt;" class="field-input font-mono" /></div>' +
+          '  <div><label class="field-label">From Number</label><input id="sms-twilio-from" value="' +
+          escapeHtml(d.twilio_from_number) +
+          '" placeholder="+14085550000" class="field-input font-mono" /></div>' +
+          '</div>';
+      } else if (d.provider === 'email_sms') {
+        providerFieldsHtml =
+          '<div class="form-grid-2 subcard-slate">' +
+          '  <div><label class="field-label">SMTP Host</label><input id="sms-smtp-host" value="' +
+          escapeHtml(d.smtp_host) +
+          '" placeholder="smtp.gmail.com" class="field-input font-mono" /></div>' +
+          '  <div><label class="field-label">SMTP Port</label><input id="sms-smtp-port" type="number" value="' +
+          escapeHtml(d.smtp_port) +
+          '" class="field-input font-mono" /></div>' +
+          '  <div><label class="field-label">SMTP Username / Email</label><input id="sms-smtp-user" value="' +
+          escapeHtml(d.smtp_username) +
+          '" placeholder="you@gmail.com" class="field-input font-mono" /></div>' +
+          '  <div><label class="field-label">App Password ' +
+          (d.smtp_password === '<REDACTED>'
+            ? '<span style="font-weight:400;color:#64748b;">(saved — overwrite to replace)</span>'
+            : '') +
+          '</label><input id="sms-smtp-pass" type="password" value="' +
+          escapeHtml(d.smtp_password) +
+          '" placeholder="16-char Google App Password" class="field-input font-mono" /></div>' +
+          '  <div style="grid-column:1 / -1;font-size:11px;color:#64748b;">Tries port 587 (STARTTLS) with automatic port 465 (SSL) &amp; IPv4 fallback · Gmail requires 2-Step Verification + a 16-char App Password (myaccount.google.com/apppasswords).</div>' +
+          '</div>';
+      } else {
+        providerFieldsHtml =
+          '<div class="form-grid-2 subcard-slate">' +
+          '  <div><label class="field-label">Webhook HTTPS URL</label><input id="sms-webhook-url" value="' +
+          escapeHtml(d.webhook_url) +
+          '" placeholder="https://textbelt.com/text or HA webhook" class="field-input font-mono" /></div>' +
+          '  <div><label class="field-label">Optional Bearer Token</label><input id="sms-webhook-token" type="password" value="' +
+          escapeHtml(d.webhook_token) +
+          '" placeholder="&lt;REDACTED&gt;" class="field-input font-mono" /></div>' +
+          '</div>';
+      }
+
+      var sendWindowBadge = '';
+      if (st && st.sms_alerts && st.sms_alerts.in_send_window !== undefined) {
+        sendWindowBadge =
+          '<span class="font-mono" style="font-size:11px;font-weight:600;color:' +
+          (st.sms_alerts.in_send_window ? '#047857' : '#b45309') +
+          ';">' +
+          (st.sms_alerts.in_send_window ? 'Allowed Now' : 'Quiet Hours (paused until window opens)') +
+          '</span>';
+      }
+
+      var previewBody =
+        '[' +
+        siteName +
+        '] DRY SOIL ALERT\n' +
+        'Location: Raised Beds - Front Tomato Bed (moisture1)\n' +
+        'Date/Time: 2026-12-19 09:55:10 PST\n' +
+        'Moisture: 24.3% (Threshold <= 28.0%)\n' +
+        'Voltage: 2.110 V (Dry=2.45V / Wet=1.05V)\n' +
+        'State: DRY | Chip: XIAO ESP32-S3 | RSSI: -58 dBm';
+
+      var lastAlertText =
+        st && st.sms_alerts && st.sms_alerts.last_alert_ts
+          ? formatClock(st.sms_alerts.last_alert_ts, tz)
+          : 'Never';
+
+      var testOutputHtml = smsState.testOutput
+        ? '<div class="' +
+          (smsState.testOutput.indexOf('ERROR:') === 0 ? 'alert-box-rose' : 'alert-box-emerald') +
+          '">' +
+          escapeHtml(smsState.testOutput) +
+          '</div>'
+        : '';
+
+      smsBackdrop.innerHTML =
+        '<form id="sms-modal-form" class="modal-panel modal-2xl">' +
+        '  <div class="modal-header">' +
+        '    <div>' +
+        '      <h3 id="sms-modal-title" class="modal-title">' +
+        ICON_MSG +
+        ' Dry-Soil Text Message Alerts ([sms_alerts])</h3>' +
+        '      <p class="modal-sub">Saves recipients cleanly into /data/parms.ini [sms_alerts] and takes effect immediately.</p>' +
+        '    </div>' +
+        '    <button type="button" id="sms-modal-close" class="modal-close-btn">' +
+        ICON_X +
+        '</button>' +
+        '  </div>' +
+        '  <label style="display:flex;align-items:center;justify-content:space-between;padding:12px;border-radius:6px;border:1px solid #e2e8f0;background:#f8fafc;font-size:12px;cursor:pointer;">' +
+        '    <div>' +
+        '      <div class="font-semibold text-slate-900">Enable Dry-Territory SMS Alerts</div>' +
+        '      <div class="text-slate-500">Sends a text whenever an active sensor drops to or below its Dry Alert %.</div>' +
+        '    </div>' +
+        '    <input id="sms-enabled" type="checkbox"' +
+        (d.enabled ? ' checked' : '') +
+        ' style="width:16px;height:16px;" />' +
+        '  </label>' +
+        '  <div style="display:flex;flex-direction:column;gap:8px;font-size:12px;">' +
+        '    <label class="font-semibold text-slate-800">Recipient Phone Numbers (' +
+        d.recipients.length +
+        ')</label>' +
+        '    <div style="display:flex;gap:8px;">' +
+        '      <input id="sms-new-phone" value="' +
+        escapeHtml(smsState.newPhoneInput) +
+        '" placeholder="' +
+        (d.provider === 'email_sms' ? '4085551234@vtext.com or you@gmail.com' : '+14085551234') +
+        '" class="field-input font-mono" style="flex:1;" />' +
+        '      <button type="button" id="sms-add-btn"' +
+        (smsState.busy || !smsState.newPhoneInput.trim() ? ' disabled' : '') +
+        ' class="btn-cyan">' +
+        (smsState.sendTestOnAdd ? 'Add &amp; Send Test' : 'Add Number') +
+        '</button>' +
+        '    </div>' +
+        carrierButtonsHtml +
+        '    <label style="display:inline-flex;align-items:center;gap:8px;color:#475569;cursor:pointer;user-select:none;">' +
+        '      <input id="sms-test-on-add" type="checkbox"' +
+        (smsState.sendTestOnAdd ? ' checked' : '') +
+        ' />' +
+        '      <span>Automatically save and send a test text to the new number when added</span>' +
+        '    </label>' +
+        recipientsHtml +
+        '  </div>' +
+        '  <div style="display:flex;flex-direction:column;gap:12px;font-size:12px;">' +
+        '    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">' +
+        '      <span class="font-semibold text-slate-800">SMS Delivery Provider</span>' +
+        '      <div class="segmented-bar">' +
+        '        <button type="button" data-sms-provider="twilio" class="seg-btn' +
+        (d.provider === 'twilio' ? ' active' : '') +
+        '">Twilio SMS API</button>' +
+        '        <button type="button" data-sms-provider="email_sms" class="seg-btn' +
+        (d.provider === 'email_sms' ? ' active' : '') +
+        '">Email-to-SMS (SMTP)</button>' +
+        '        <button type="button" data-sms-provider="webhook" class="seg-btn' +
+        (d.provider === 'webhook' ? ' active' : '') +
+        '">Webhook</button>' +
+        '      </div>' +
+        '    </div>' +
+        providerFieldsHtml +
+        '    <div class="form-grid-3">' +
+        '      <div><label class="field-label">Repeat Cooldown (hours)</label><input id="sms-cooldown-hrs" type="number" step="0.5" value="' +
+        escapeHtml(d.cooldown_hours) +
+        '" class="field-input font-mono" /></div>' +
+        '      <div><label class="field-label">Recovery Hysteresis (%)</label><input id="sms-hysteresis" type="number" step="1" value="' +
+        escapeHtml(d.hysteresis_pct) +
+        '" class="field-input font-mono" /></div>' +
+        '      <div><label class="field-label">Alert Log Retention (days)</label><input id="sms-retention-days" type="number" min="1" max="3650" step="1" value="' +
+        escapeHtml(d.alert_log_retention_days) +
+        '" class="field-input font-mono" /></div>' +
+        '    </div>' +
+        '    <div class="subcard-slate" style="display:flex;flex-direction:column;gap:8px;">' +
+        '      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">' +
+        '        <span class="font-semibold text-slate-800">Allowed Send Window (Quiet Hours)</span>' +
+        sendWindowBadge +
+        '      </div>' +
+        '      <div class="form-grid-3">' +
+        '        <div><label class="field-label">Start Time</label><input id="sms-win-start" type="time" value="' +
+        escapeHtml(winParts[0]) +
+        '" class="field-input font-mono" /></div>' +
+        '        <div><label class="field-label">End Time</label><input id="sms-win-end" type="time" value="' +
+        escapeHtml(winParts[1]) +
+        '" class="field-input font-mono" /></div>' +
+        '        <div><label class="field-label">Timezone</label><select id="sms-win-tz" class="field-select">' +
+        '          <option value="America/Los_Angeles"' +
+        (d.send_window_timezone === 'America/Los_Angeles' ? ' selected' : '') +
+        '>Pacific (PST/PDT)</option>' +
+        '          <option value="America/Denver"' +
+        (d.send_window_timezone === 'America/Denver' ? ' selected' : '') +
+        '>Mountain (MST/MDT)</option>' +
+        '          <option value="America/Chicago"' +
+        (d.send_window_timezone === 'America/Chicago' ? ' selected' : '') +
+        '>Central (CST/CDT)</option>' +
+        '          <option value="America/New_York"' +
+        (d.send_window_timezone === 'America/New_York' ? ' selected' : '') +
+        '>Eastern (EST/EDT)</option>' +
+        '          <option value="UTC"' +
+        (d.send_window_timezone === 'UTC' ? ' selected' : '') +
+        '>UTC</option>' +
+        '        </select></div>' +
+        '      </div>' +
+        '      <div style="font-size:11px;color:#64748b;">Automatic dry-soil texts/emails only send inside this window (default 9:00 AM – 7:00 PM PST). Alerts triggered during quiet hours hold without burning cooldown and send once the window opens. Manual Test buttons always send anytime.</div>' +
+        '    </div>' +
+        '  </div>' +
+        '  <div style="display:flex;flex-direction:column;gap:8px;font-size:12px;">' +
+        '    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">' +
+        '      <span class="font-semibold text-slate-800">Sensor Alert Cooldowns</span>' +
+        '      <span class="font-mono" style="font-size:11px;color:#64748b;">Last SMS Sent: <strong class="text-slate-700">' +
+        escapeHtml(lastAlertText) +
+        '</strong></span>' +
+        '    </div>' +
+        '    <div id="sms-cooldown-list" class="scroll-box-40 divide-rows">' +
+        renderSmsCooldownsHtml() +
+        '    </div>' +
+        '  </div>' +
+        '  <div style="display:flex;flex-direction:column;gap:6px;font-size:12px;">' +
+        '    <div class="font-semibold text-slate-800">Text Message Payload Preview</div>' +
+        '    <pre class="dark-pre font-mono">' +
+        escapeHtml(previewBody) +
+        '</pre>' +
+        '  </div>' +
+        testOutputHtml +
+        '  <div class="modal-footer">' +
+        '    <div style="display:flex;align-items:center;gap:8px;">' +
+        '      <button type="button" id="sms-test-all-btn"' +
+        (smsState.busy || d.recipients.length === 0 ? ' disabled' : '') +
+        ' class="btn-cyan-soft">Save &amp; Send Test to All</button>' +
+        '      <button type="button" id="sms-view-logs-btn" class="btn-secondary">View Alert Log</button>' +
+        '    </div>' +
+        '    <div style="display:flex;align-items:center;gap:8px;">' +
+        '      <button type="button" id="sms-modal-cancel" class="btn-secondary">Close</button>' +
+        '      <button type="submit"' +
+        (smsState.busy ? ' disabled' : '') +
+        ' class="btn-primary">Save SMS Settings</button>' +
+        '    </div>' +
+        '  </div>' +
+        '</form>';
+
+      smsBackdrop.classList.remove('hidden');
+      bindSmsEvents();
+    }
+
+    function bindSmsEvents() {
+      document.getElementById('sms-modal-close').addEventListener('click', closeSmsModal);
+      document.getElementById('sms-modal-cancel').addEventListener('click', closeSmsModal);
+      document.getElementById('sms-modal-form').addEventListener('submit', function (e) {
+        e.preventDefault();
+        saveSmsAlerts();
+      });
+
+      var phoneInp = document.getElementById('sms-new-phone');
+      var addBtn = document.getElementById('sms-add-btn');
+      phoneInp.addEventListener('input', function () {
+        smsState.newPhoneInput = phoneInp.value;
+        addBtn.disabled = smsState.busy || !smsState.newPhoneInput.trim();
+      });
+      phoneInp.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          addPhoneNumber();
+        }
+      });
+      addBtn.addEventListener('click', addPhoneNumber);
+
+      document.getElementById('sms-test-on-add').addEventListener('change', function (e) {
+        syncSmsInputsToDraft();
+        smsState.sendTestOnAdd = e.target.checked;
+        renderSmsModal();
+      });
+
+      smsBackdrop.querySelectorAll('button[data-carrier-domain]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          appendCarrierGateway(btn.getAttribute('data-carrier-domain'));
+        });
+      });
+
+      var useSmtpBtn = document.getElementById('sms-use-smtp-user');
+      if (useSmtpBtn) {
+        useSmtpBtn.addEventListener('click', function () {
+          syncSmsInputsToDraft();
+          smsState.newPhoneInput = smsState.draft.smtp_username.trim();
+          var inp = document.getElementById('sms-new-phone');
+          if (inp) inp.value = smsState.newPhoneInput;
+          document.getElementById('sms-add-btn').disabled = smsState.busy || !smsState.newPhoneInput.trim();
+        });
+      }
+
+      smsBackdrop.querySelectorAll('button[data-test-recipient]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          sendTestSms([btn.getAttribute('data-test-recipient')]);
+        });
+      });
+
+      smsBackdrop.querySelectorAll('button[data-remove-recipient]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          syncSmsInputsToDraft();
+          var target = btn.getAttribute('data-remove-recipient');
+          smsState.draft.recipients = smsState.draft.recipients.filter(function (x) {
+            return x !== target;
+          });
+          renderSmsModal();
+        });
+      });
+
+      smsBackdrop.querySelectorAll('button[data-sms-provider]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          syncSmsInputsToDraft();
+          smsState.draft.provider = btn.getAttribute('data-sms-provider');
+          renderSmsModal();
+        });
+      });
+
+      bindCooldownResetButtons(document.getElementById('sms-cooldown-list'));
+
+      document.getElementById('sms-test-all-btn').addEventListener('click', function () {
+        sendTestSms();
+      });
+      document.getElementById('sms-view-logs-btn').addEventListener('click', function () {
+        closeSmsModal();
+        openAlertLogsModal();
+      });
+    }
+
+    function bindCooldownResetButtons(container) {
+      if (!container) return;
+      container.querySelectorAll('button[data-reset-cooldown]').forEach(function (btn) {
+        btn.addEventListener('click', async function () {
+          var devId = btn.getAttribute('data-reset-cooldown');
+          await deps.resetSensorCooldown(devId);
+          updateSmsCooldownsIfOpen();
+        });
+      });
+    }
+
+    function updateSmsCooldownsIfOpen() {
+      if (!smsState.open) return;
+      var box = document.getElementById('sms-cooldown-list');
+      if (box) {
+        box.innerHTML = renderSmsCooldownsHtml();
+        bindCooldownResetButtons(box);
+      }
+    }
+
+    async function openSmsModal() {
+      smsState.testOutput = null;
+      try {
+        var res = await fetch('api/sms-alerts');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        var json = await res.json();
+        smsState.draft = {
+          enabled: !!json.enabled,
+          provider: json.provider || 'twilio',
+          recipients: Array.isArray(json.recipients) ? json.recipients.slice() : [],
+          cooldown_hours: Number(json.cooldown_hours != null ? json.cooldown_hours : 12),
+          hysteresis_pct: Number(json.hysteresis_pct != null ? json.hysteresis_pct : 5),
+          send_window: json.send_window || '09:00-19:00',
+          send_window_timezone: json.send_window_timezone || 'America/Los_Angeles',
+          alert_log_retention_days: Number(
+            json.alert_log_retention_days != null ? json.alert_log_retention_days : 90
+          ),
+          twilio_account_sid: json.twilio_account_sid || '',
+          twilio_auth_token: json.twilio_auth_token || '',
+          twilio_from_number: json.twilio_from_number || '',
+          smtp_host: json.smtp_host || 'smtp.gmail.com',
+          smtp_port: Number(json.smtp_port != null ? json.smtp_port : 587),
+          smtp_username: json.smtp_username || '',
+          smtp_password: json.smtp_password || '',
+          webhook_url: json.webhook_url || '',
+          webhook_token: json.webhook_token || '',
+        };
+        smsState.open = true;
+        renderSmsModal();
+      } catch (_err) {
+        deps.notify('err', 'Could not load SMS alert settings');
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // 5. Sent Alert Log Viewer Modal
+    // ------------------------------------------------------------------
+    function closeAlertLogsModal() {
+      logsState.open = false;
+      logsBackdrop.classList.add('hidden');
+      logsBackdrop.innerHTML = '';
+    }
+
+    async function fetchAlertLogs(deviceId) {
+      logsState.loading = true;
+      renderAlertLogsModal();
+      try {
+        var qs = new URLSearchParams({ limit: '250' });
+        var targetDev = deviceId != null ? deviceId : logsState.deviceFilter;
+        if (targetDev && targetDev !== 'ALL') {
+          qs.set('device_id', targetDev);
+        }
+        var res = await fetch('api/sms-alerts/logs?' + qs.toString());
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        var json = await res.json();
+        logsState.logs = Array.isArray(json.logs) ? json.logs : [];
+        logsState.totalCount = Number(json.total_count != null ? json.total_count : 0);
+        logsState.retentionDays = Number(json.retention_days != null ? json.retention_days : 90);
+      } catch (_err) {
+        deps.notify('err', 'Could not load sent alert log entries');
+      } finally {
+        logsState.loading = false;
+        renderAlertLogsModal();
+      }
+    }
+
+    function renderAlertLogsModal() {
+      if (!logsState.open) return;
+      var st = deps.getState();
+      var tz = st ? st.timezone : undefined;
+      var sensors = (st && st.sensors) || [];
+
+      var visibleLogs = logsState.logs.filter(function (entry) {
+        if (logsState.filter === 'sent') return entry.status === 'ok' || entry.status === 'partial';
+        if (logsState.filter === 'errors')
+          return entry.status === 'error' || (entry.errors && entry.errors.length > 0);
+        return true;
+      });
+
+      var bodyHtml = '';
+      if (logsState.loading && visibleLogs.length === 0) {
+        bodyHtml = '<div class="table-loading">Loading alert log entries...</div>';
+      } else if (visibleLogs.length === 0) {
+        bodyHtml =
+          '<div class="table-empty">' +
+          '  <p class="empty-title">No alert log entries match this filter</p>' +
+          '  <p class="empty-sub">Automatic dry-soil texts and manual test alerts are recorded here automatically.</p>' +
+          '</div>';
+      } else {
+        bodyHtml =
+          '<table class="fleet-table">' +
+          '  <thead style="position:sticky;top:0;">' +
+          '    <tr>' +
+          '      <th>Date / Time</th>' +
+          '      <th>Sensor</th>' +
+          '      <th>Type</th>' +
+          '      <th class="text-right">Moisture</th>' +
+          '      <th>Provider &amp; Recipients</th>' +
+          '      <th>Status</th>' +
+          '      <th class="text-right">Message</th>' +
+          '    </tr>' +
+          '  </thead>' +
+          '  <tbody>' +
+          visibleLogs
+            .map(function (entry) {
+              var isExpanded = logsState.expandedId === entry.id;
+              var statusClass =
+                entry.status === 'ok'
+                  ? 'text-emerald-700 font-semibold'
+                  : entry.status === 'partial'
+                  ? 'text-amber-700 font-semibold'
+                  : 'text-rose-700 font-semibold';
+              var statusLabel =
+                entry.status === 'ok' ? 'SENT' : entry.status === 'partial' ? 'PARTIAL' : 'FAILED';
+              var recips = (entry.sent && entry.sent.length ? entry.sent : entry.recipients) || [];
+              var rowHtml =
+                '<tr style="vertical-align:top;">' +
+                '  <td class="font-mono tabular-nums text-slate-700 whitespace-nowrap">' +
+                escapeHtml(formatLiveDateTime(entry.ts * 1000, tz)) +
+                '</td>' +
+                '  <td>' +
+                '    <div class="font-medium text-slate-900">' +
+                escapeHtml(entry.friendly_name || entry.device_id) +
+                '</div>' +
+                '    <div class="node-sub font-mono">' +
+                escapeHtml(entry.device_id) +
+                (entry.zone ? ' · ' + escapeHtml(entry.zone) : '') +
+                '</div>' +
+                '  </td>' +
+                '  <td class="text-slate-700 whitespace-nowrap">' +
+                (entry.is_test ? 'Manual Test' : 'Dry Alert') +
+                '</td>' +
+                '  <td class="text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">' +
+                '    <div>' +
+                (entry.moisture_pct !== null && entry.moisture_pct !== undefined
+                  ? entry.moisture_pct.toFixed(1) + '%'
+                  : '--') +
+                '</div>' +
+                '    <div class="bat-volt-sub">' +
+                (entry.voltage !== null && entry.voltage !== undefined
+                  ? entry.voltage.toFixed(3) + 'V'
+                  : '') +
+                '</div>' +
+                '  </td>' +
+                '  <td>' +
+                '    <div class="font-mono text-slate-800">' +
+                escapeHtml(entry.provider) +
+                ' · ' +
+                (entry.sent ? entry.sent.length : 0) +
+                '/' +
+                (entry.recipients ? entry.recipients.length : 0) +
+                ' sent</div>' +
+                '    <div class="node-sub font-mono" style="max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' +
+                (escapeHtml(recips.join(', ')) || '--') +
+                '</div>' +
+                '  </td>' +
+                '  <td class="state-cell whitespace-nowrap ' +
+                statusClass +
+                '">' +
+                statusLabel +
+                '</td>' +
+                '  <td class="text-right whitespace-nowrap">' +
+                '    <button type="button" data-toggle-log="' +
+                entry.id +
+                '" class="btn-link-cyan">' +
+                (isExpanded ? 'Hide' : 'Details') +
+                '</button>' +
+                '  </td>' +
+                '</tr>';
+
+              if (isExpanded) {
+                rowHtml +=
+                  '<tr style="background:rgba(248,250,252,0.7);">' +
+                  '  <td colspan="7" style="padding:12px 16px;">' +
+                  (entry.errors && entry.errors.length > 0
+                    ? '<div class="alert-box-rose" style="margin-bottom:8px;">Errors: ' +
+                      escapeHtml(entry.errors.join(' | ')) +
+                      '</div>'
+                    : '') +
+                  '    <pre class="dark-pre font-mono">' +
+                  escapeHtml(entry.message_body || '(no message body captured)') +
+                  '</pre>' +
+                  '  </td>' +
+                  '</tr>';
+              }
+              return rowHtml;
+            })
+            .join('') +
+          '  </tbody>' +
+          '</table>';
+      }
+
+      logsBackdrop.innerHTML =
+        '<div class="modal-panel modal-5xl">' +
+        '  <div class="modal-header">' +
+        '    <div>' +
+        '      <h3 id="alert-logs-modal-title" class="modal-title">' +
+        ICON_SCROLL +
+        ' Sent Alert Log</h3>' +
+        '      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:12px;color:#64748b;margin-top:2px;" class="tabular-nums">' +
+        '        <span>' +
+        logsState.totalCount +
+        ' stored entr' +
+        (logsState.totalCount === 1 ? 'y' : 'ies') +
+        '</span>' +
+        '        <span aria-hidden="true">·</span>' +
+        '        <span>Retained ' +
+        logsState.retentionDays +
+        ' day' +
+        (logsState.retentionDays === 1 ? '' : 's') +
+        '</span>' +
+        '        <span aria-hidden="true">·</span>' +
+        '        <button type="button" id="logs-change-retention" class="btn-link-cyan">Change retention</button>' +
+        '      </div>' +
+        '    </div>' +
+        '    <button type="button" id="logs-modal-close" class="modal-close-btn">' +
+        ICON_X +
+        '</button>' +
+        '  </div>' +
+        '  <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;font-size:12px;">' +
+        '    <div class="segmented-bar">' +
+        '      <button type="button" data-log-tab="all" class="seg-btn' +
+        (logsState.filter === 'all' ? ' active' : '') +
+        '">All</button>' +
+        '      <button type="button" data-log-tab="sent" class="seg-btn' +
+        (logsState.filter === 'sent' ? ' active' : '') +
+        '">Sent</button>' +
+        '      <button type="button" data-log-tab="errors" class="seg-btn' +
+        (logsState.filter === 'errors' ? ' active' : '') +
+        '">Errors</button>' +
+        '    </div>' +
+        '    <div style="display:flex;align-items:center;gap:8px;">' +
+        '      <select id="logs-device-filter" class="field-select" style="width:auto;">' +
+        '        <option value="ALL"' +
+        (logsState.deviceFilter === 'ALL' ? ' selected' : '') +
+        '>All Sensors</option>' +
+        sensors
+          .map(function (s) {
+            return (
+              '<option value="' +
+              escapeHtml(s.device_id) +
+              '"' +
+              (logsState.deviceFilter === s.device_id ? ' selected' : '') +
+              '>' +
+              escapeHtml(s.friendly_name) +
+              ' (' +
+              escapeHtml(s.device_id) +
+              ')</option>'
+            );
+          })
+          .join('') +
+        '      </select>' +
+        '      <button type="button" id="logs-refresh-btn"' +
+        (logsState.loading ? ' disabled' : '') +
+        ' class="btn-secondary">' +
+        ICON_REFRESH +
+        ' Refresh</button>' +
+        '    </div>' +
+        '  </div>' +
+        '  <div class="scroll-box-logs">' +
+        bodyHtml +
+        '  </div>' +
+        '  <div class="modal-footer-end" style="border-top:none;padding-top:4px;">' +
+        '    <button type="button" id="logs-modal-ok" class="btn-primary">Close</button>' +
+        '  </div>' +
+        '</div>';
+
+      logsBackdrop.classList.remove('hidden');
+
+      document.getElementById('logs-modal-close').addEventListener('click', closeAlertLogsModal);
+      document.getElementById('logs-modal-ok').addEventListener('click', closeAlertLogsModal);
+      document.getElementById('logs-change-retention').addEventListener('click', function () {
+        closeAlertLogsModal();
+        openSmsModal();
+      });
+
+      logsBackdrop.querySelectorAll('button[data-log-tab]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          logsState.filter = btn.getAttribute('data-log-tab');
+          renderAlertLogsModal();
+        });
+      });
+
+      document.getElementById('logs-device-filter').addEventListener('change', function (e) {
+        logsState.deviceFilter = e.target.value;
+        fetchAlertLogs(logsState.deviceFilter);
+      });
+
+      document.getElementById('logs-refresh-btn').addEventListener('click', function () {
+        fetchAlertLogs();
+      });
+
+      logsBackdrop.querySelectorAll('button[data-toggle-log]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var id = Number(btn.getAttribute('data-toggle-log'));
+          logsState.expandedId = logsState.expandedId === id ? null : id;
+          renderAlertLogsModal();
+        });
+      });
+    }
+
+    async function openAlertLogsModal() {
+      logsState.open = true;
+      renderAlertLogsModal();
+      await fetchAlertLogs();
+    }
+
+    return {
+      openSensorModal: openSensorModal,
+      openParmsModal: openParmsModal,
+      openDocsModal: openDocsModal,
+      openSmsModal: openSmsModal,
+      openAlertLogsModal: openAlertLogsModal,
+      updateSmsCooldownsIfOpen: updateSmsCooldownsIfOpen,
+    };
+  }
+
+  global.SoilModals = {
+    createModalsController: createModalsController,
+    escapeHtml: escapeHtml,
+    formatClock: formatClock,
+    formatLiveDateTime: formatLiveDateTime,
+    formatCooldownRemaining: formatCooldownRemaining,
+  };
+})(window);
