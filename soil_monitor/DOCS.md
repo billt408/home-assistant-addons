@@ -12,7 +12,7 @@ Multi-sensor soil moisture collector, SQLite WAL time-series engine, and zero-de
   - `STALE_WATCHDOG`: Flags nodes silent longer than `sleep_minutes * stale_multiplier + grace`.
   - `PARMS_WATCHER`: Monitors `/data/parms.ini` SHA-256 checksums and supports secret-preserving `<REDACTED>` live edits.
   - `SMS_ALERTER`: Dispatches text alerts to configured phone numbers when a registered active sensor drops into dry territory (`moisture_pct <= dry_alert_pct`), with per-sensor SQLite cooldown and hysteresis tracking.
-  - `ESPHOME_FLASHER`: Self-contained `esphome` YAML compiler and USB/OTA firmware flasher (`lib/soilmonitor/esphome_flasher.py`) running on Debian Bookworm (`glibc`) with persistent `/data/esphome/` configs (`<node>.yaml` + masked `secrets.yaml`) and persistent `/data/.platformio` toolchain cache.
+  - `ESPHOME_FLASHER`: Self-contained `esphome` YAML compiler and USB/OTA firmware flasher (`lib/soilmonitor/esphome_flasher.py`) running on Debian Bookworm (`glibc`) in an isolated `/opt/esphome-venv` (preventing `paho-mqtt` dependency conflicts with `aiomqtt` in `/opt/venv`), with persistent `/data/esphome/` configs (`<node>.yaml` + masked `secrets.yaml`) and persistent `/data/.platformio` toolchain cache.
 
 ## MQTT Authentication & Auto-Discovery
 

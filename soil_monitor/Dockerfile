@@ -8,7 +8,7 @@ WORKDIR /app
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
-    PATH="/opt/venv/bin:${PATH}" \
+    PATH="/opt/venv/bin:/opt/esphome-venv/bin:${PATH}" \
     PLATFORMIO_CORE_DIR="/data/.platformio" \
     ESPHOME_IS_HA_ADDON=true
 
@@ -24,7 +24,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       unzip \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip wheel setuptools
+    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip wheel setuptools \
+    && python3 -m venv /opt/esphome-venv \
+    && /opt/esphome-venv/bin/pip install --no-cache-dir --upgrade pip wheel setuptools \
+    && /opt/esphome-venv/bin/pip install --no-cache-dir "esphome>=2024.12.0" \
+    && ln -sf /opt/esphome-venv/bin/esphome /usr/local/bin/esphome
 
 COPY requirements.txt ./
 RUN /opt/venv/bin/pip install --no-cache-dir -r requirements.txt

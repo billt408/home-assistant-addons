@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -783,6 +784,10 @@ class EspHomeFlasherManager:
 
     @staticmethod
     def find_esphome_bin() -> Optional[str]:
+        for fixed in ("/opt/esphome-venv/bin/esphome", "/usr/local/bin/esphome"):
+            p = Path(fixed)
+            if p.is_file() and os.access(p, os.X_OK):
+                return str(p)
         cand = Path(sys.executable).with_name("esphome")
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
@@ -791,6 +796,22 @@ class EspHomeFlasherManager:
     def esphome_version(self) -> Optional[str]:
         if self._esphome_ver_cache is not None:
             return self._esphome_ver_cache or None
+        esphome_bin = self.find_esphome_bin()
+        if esphome_bin:
+            try:
+                out = subprocess.check_output(
+                    [esphome_bin, "version"],
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=8,
+                ).strip()
+                m = re.search(r"Version:\s*([^\s]+)", out, re.IGNORECASE)
+                ver = m.group(1) if m else (out.splitlines()[-1].strip() if out else "")
+                if ver:
+                    self._esphome_ver_cache = ver
+                    return ver
+            except Exception:
+                pass
         try:
             import esphome.const as _eh_const  # type: ignore
 
@@ -936,6 +957,8 @@ class EspHomeFlasherManager:
         env["PYTHONUNBUFFERED"] = "1"
         env["PLATFORMIO_CORE_DIR"] = str(_pio_dir())
         env["ESPHOME_DATA_DIR"] = str(_esphome_dir())
+        if Path("/opt/esphome-venv/bin").is_dir():
+            env["PATH"] = f"/opt/esphome-venv/bin:{env.get('PATH', '')}"
 
         job.logs.append(f"[soilmonitor] $ {' '.join(cmd)}")
         job.phase = "uploading" if job.mode == "upload_only" else "compiling"

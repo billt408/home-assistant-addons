@@ -10,6 +10,7 @@ export SOIL_DATA_DIR="/data"
 export SOIL_PARMS_PATH="/data/parms.ini"
 export SOIL_DB_PATH="/data/soil_monitor.db"
 export PLATFORMIO_CORE_DIR="/data/.platformio"
+[ -d "/opt/esphome-venv/bin" ] && export PATH="/opt/esphome-venv/bin:${PATH}"
 [ -d "/opt/venv/bin" ] && export PATH="/opt/venv/bin:${PATH}"
 export SOIL_MQTT_TOPIC_PREFIX=$(bashio::config 'mqtt_topic_prefix')
 export SOIL_TIMEZONE=$(bashio::config 'timezone')
