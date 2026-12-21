@@ -79,6 +79,7 @@ class SoilWebServer:
         app.router.add_post("/api/esphome/jobs", self.handle_esphome_start_job)
         app.router.add_get("/api/esphome/jobs/{job_id}", self.handle_esphome_get_job)
         app.router.add_post("/api/esphome/jobs/{job_id}/cancel", self.handle_esphome_cancel_job)
+        app.router.add_post("/api/esphome/cache/clean", self.handle_esphome_clean_cache)
         app.router.add_get("/api/docs", self.handle_docs)
         app.router.add_post("/api/restart", self.handle_restart)
         app.router.add_post("/api/simulate", self.handle_simulate)
@@ -422,6 +423,32 @@ class SoilWebServer:
         if not cancelled:
             return web.json_response({"status": "error", "message": "No running job with that ID."}, status=404)
         return web.json_response({"status": "ok", "job": self.flasher.get_job(job_id)})
+
+    async def handle_esphome_clean_cache(self, request: web.Request) -> web.Response:
+        scope = "build"
+        node_name = None
+        try:
+            if request.can_read_body:
+                raw_body = (await request.text()).strip()
+                if raw_body:
+                    payload = json.loads(raw_body)
+                    if isinstance(payload, dict):
+                        scope = str(payload.get("scope") or "build")
+                        if payload.get("node_name"):
+                            node_name = str(payload.get("node_name"))
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON body."}, status=400)
+        try:
+            res = await asyncio.to_thread(self.flasher.clean_cache, scope=scope, node_name=node_name)
+            logging.info("ESPHOME_CACHE_CLEANED scope=%s freed=%s", res["scope"], res["freed_human"])
+            return web.json_response({"status": "ok", **res})
+        except EspHomeValidationError as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        except RuntimeError as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=409)
+        except Exception as exc:
+            logging.error("ESPHOME_CACHE_CLEAN_ERROR detail=%s", exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
 
     async def handle_docs(self, _request: web.Request) -> web.Response:
         docs: list[dict[str, str]] = []

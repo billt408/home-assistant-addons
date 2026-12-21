@@ -115,9 +115,12 @@
     var flashState = {
       open: false,
       busy: false,
+      cleanBusy: false,
+      confirmCleanScope: '',
       esphomeAvailable: false,
       esphomeVersion: '',
       platformioDir: '/data/.platformio',
+      cache: null,
       usbPorts: [],
       presets: [],
       savedDevices: [],
@@ -1312,6 +1315,7 @@
       flashState.esphomeAvailable = !!json.esphome_available;
       flashState.esphomeVersion = json.esphome_version || '';
       flashState.platformioDir = json.platformio_dir || '/data/.platformio';
+      flashState.cache = json.cache || null;
       flashState.usbPorts = Array.isArray(json.usb_ports) ? json.usb_ports : [];
       flashState.presets = Array.isArray(json.presets) ? json.presets : [];
       flashState.savedDevices = Array.isArray(json.devices) ? json.devices : [];
@@ -1375,9 +1379,14 @@
         preEl.scrollTop = preEl.scrollHeight;
       }
       if (cancelBtn) cancelBtn.disabled = !running;
-      if (buildBtn) buildBtn.disabled = running || flashState.busy || !flashState.esphomeAvailable;
-      if (compileBtn) compileBtn.disabled = running || flashState.busy || !flashState.esphomeAvailable;
-      if (uploadBtn) uploadBtn.disabled = running || flashState.busy || !flashState.esphomeAvailable;
+      if (buildBtn) buildBtn.disabled = running || flashState.busy || flashState.cleanBusy || !flashState.esphomeAvailable;
+      if (compileBtn) compileBtn.disabled = running || flashState.busy || flashState.cleanBusy || !flashState.esphomeAvailable;
+      if (uploadBtn) uploadBtn.disabled = running || flashState.busy || flashState.cleanBusy || !flashState.esphomeAvailable;
+      var envWrap = document.getElementById('flash-env-banner-wrap');
+      if (envWrap) {
+        envWrap.innerHTML = buildFlashEnvBannerHtml();
+        bindFlashCacheButtons();
+      }
     }
 
     function renderFlashJobStatusInner(job) {
@@ -1437,10 +1446,10 @@
               }
               if (json.job.status === 'ok') {
                 deps.notify('ok', 'ESPHome ' + json.job.mode + ' finished for ' + json.job.filename);
-                refreshFlashSecretsAndDevices();
               } else if (json.job.status === 'error') {
                 deps.notify('err', json.job.error || 'ESPHome job failed');
               }
+              refreshFlashSecretsAndDevices();
             }
           }
         } catch (_err) {
@@ -1457,6 +1466,14 @@
         if (!res.ok) return;
         var json = await res.json();
         flashState.savedDevices = Array.isArray(json.devices) ? json.devices : [];
+        if (json.cache) {
+          flashState.cache = json.cache;
+          var envWrap = document.getElementById('flash-env-banner-wrap');
+          if (envWrap) {
+            envWrap.innerHTML = buildFlashEnvBannerHtml();
+            bindFlashCacheButtons();
+          }
+        }
         if (json.secrets) {
           flashState.secretsRedactedCount = Number(json.secrets.redacted_count || 0);
           flashState.missingWifi = Array.isArray(json.secrets.missing_wifi)
@@ -1470,6 +1487,43 @@
         }
       } catch (_err) {
         // Non-fatal refresh error
+      }
+    }
+
+    async function executeFlashCacheClean(scope) {
+      flashState.cleanBusy = true;
+      flashState.errorMsg = '';
+      var envWrap = document.getElementById('flash-env-banner-wrap');
+      if (envWrap) {
+        envWrap.innerHTML = buildFlashEnvBannerHtml();
+        bindFlashCacheButtons();
+      }
+      try {
+        var res = await fetch('api/esphome/cache/clean', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ scope: scope }),
+        });
+        var json = await res.json();
+        if (!res.ok) throw new Error(json.message || 'Cache cleanup failed');
+        if (json.cache) {
+          flashState.cache = json.cache;
+        }
+        flashState.confirmCleanScope = '';
+        var label =
+          scope === 'all'
+            ? 'build & toolchain caches'
+            : scope === 'toolchains'
+            ? 'PlatformIO toolchain cache'
+            : 'ESPHome build cache';
+        deps.notify('ok', 'Cleaned ' + label + ' (freed ' + (json.freed_human || '0 B') + '). YAML & secrets preserved.');
+      } catch (err) {
+        flashState.errorMsg = err && err.message ? err.message : 'Cache cleanup failed';
+        deps.notify('err', flashState.errorMsg);
+      } finally {
+        flashState.cleanBusy = false;
+        syncFlashInputsToState();
+        renderFlashModal();
       }
     }
 
@@ -1590,6 +1644,125 @@
       }
     }
 
+    function buildFlashEnvBannerHtml() {
+      if (!flashState.esphomeAvailable) {
+        return '<div class="alert-box-rose">esphome CLI not found in runtime. Rebuild add-on image with Debian Bookworm + esphome package.</div>';
+      }
+      var job = flashState.activeJob;
+      var running = !!(job && job.status === 'running');
+      var cache = flashState.cache || {};
+      var buildBytes = Number(cache.build_cache_bytes || 0);
+      var pioBytes = Number(cache.platformio_bytes || 0);
+      var buildHuman = cache.build_cache_human || '0 B';
+      var pioHuman = cache.platformio_human || '0 B';
+      var nodeSummary =
+        Array.isArray(cache.build_nodes) && cache.build_nodes.length
+          ? ' (' +
+            cache.build_nodes
+              .slice(0, 4)
+              .map(function (n) {
+                return escapeHtml(n.name) + ': ' + escapeHtml(n.human);
+              })
+              .join(', ') +
+            (cache.build_nodes.length > 4 ? ', +' + (cache.build_nodes.length - 4) + ' more' : '') +
+            ')'
+          : '';
+      var disableAll = running || flashState.busy || flashState.cleanBusy;
+      var confirmScope = flashState.confirmCleanScope;
+      var confirmHtml = '';
+      if (confirmScope) {
+        var scopeDesc =
+          confirmScope === 'all'
+            ? 'Remove ALL compiled build files (<code>/data/esphome/.esphome</code>) AND downloaded PlatformIO toolchains (<code>/data/.platformio</code>)? Your node <code>*.yaml</code> and <code>secrets.yaml</code> stay untouched; the next build will re-download toolchains.'
+            : confirmScope === 'toolchains'
+            ? 'Purge downloaded ESP32 compilers &amp; SDKs in <code>/data/.platformio</code> (' +
+              escapeHtml(pioHuman) +
+              ')? Your node <code>*.yaml</code> and <code>secrets.yaml</code> stay untouched; the next compile will re-download toolchains (~1–3 min).'
+            : 'Clean compiled build objects in <code>/data/esphome/.esphome</code> (' +
+              escapeHtml(buildHuman) +
+              ')? Toolchains, node <code>*.yaml</code>, and <code>secrets.yaml</code> stay untouched.';
+        confirmHtml =
+          '<div class="alert-box-amber" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;">' +
+          '<span style="font-family:var(--font-sans);font-size:11px;">' +
+          scopeDesc +
+          '</span>' +
+          '<span style="display:inline-flex;align-items:center;gap:6px;flex-shrink:0;">' +
+          '<button type="button" id="flash-clean-confirm-btn"' +
+          (disableAll ? ' disabled' : '') +
+          ' class="btn-rose-soft" style="padding:3px 10px;font-size:11px;">' +
+          (flashState.cleanBusy ? 'Cleaning...' : 'Confirm Clean') +
+          '</button>' +
+          '<button type="button" id="flash-clean-cancel-btn"' +
+          (flashState.cleanBusy ? ' disabled' : '') +
+          ' class="btn-secondary" style="padding:3px 10px;font-size:11px;">Cancel</button>' +
+          '</span>' +
+          '</div>';
+      }
+      return (
+        '<div class="subcard-slate" style="font-size:11px;">' +
+        '  <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">' +
+        '    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">' +
+        '      <span>ESPHome CLI: <strong class="font-mono text-emerald-700">' +
+        escapeHtml(flashState.esphomeVersion ? 'v' + flashState.esphomeVersion : 'Available') +
+        '</strong></span>' +
+        '      <span class="text-slate-600">Build Cache: <strong class="font-mono text-slate-900">' +
+        escapeHtml(buildHuman) +
+        '</strong>' +
+        nodeSummary +
+        '</span>' +
+        '      <span class="text-slate-600">Toolchains (<span class="font-mono">' +
+        escapeHtml(flashState.platformioDir) +
+        '</span>): <strong class="font-mono text-slate-900">' +
+        escapeHtml(pioHuman) +
+        '</strong></span>' +
+        '    </div>' +
+        '    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">' +
+        '      <button type="button" data-flash-clean="build"' +
+        (disableAll || buildBytes === 0 ? ' disabled' : '') +
+        ' class="btn-secondary" style="padding:3px 9px;font-size:11px;">Clean Build Cache</button>' +
+        '      <button type="button" data-flash-clean="toolchains"' +
+        (disableAll || pioBytes === 0 ? ' disabled' : '') +
+        ' class="btn-secondary" style="padding:3px 9px;font-size:11px;">Purge Toolchains</button>' +
+        (buildBytes > 0 && pioBytes > 0
+          ? '      <button type="button" data-flash-clean="all"' +
+            (disableAll ? ' disabled' : '') +
+            ' class="btn-rose-soft" style="padding:3px 9px;font-size:11px;">Clean All</button>'
+          : '') +
+        '    </div>' +
+        '  </div>' +
+        confirmHtml +
+        '</div>'
+      );
+    }
+
+    function bindFlashCacheButtons() {
+      var envWrap = document.getElementById('flash-env-banner-wrap');
+      if (!envWrap) return;
+      envWrap.querySelectorAll('button[data-flash-clean]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          flashState.confirmCleanScope = btn.getAttribute('data-flash-clean') || 'build';
+          envWrap.innerHTML = buildFlashEnvBannerHtml();
+          bindFlashCacheButtons();
+        });
+      });
+      var confirmBtn = document.getElementById('flash-clean-confirm-btn');
+      if (confirmBtn) {
+        confirmBtn.addEventListener('click', function () {
+          if (flashState.confirmCleanScope) {
+            executeFlashCacheClean(flashState.confirmCleanScope);
+          }
+        });
+      }
+      var cancelCleanBtn = document.getElementById('flash-clean-cancel-btn');
+      if (cancelCleanBtn) {
+        cancelCleanBtn.addEventListener('click', function () {
+          flashState.confirmCleanScope = '';
+          envWrap.innerHTML = buildFlashEnvBannerHtml();
+          bindFlashCacheButtons();
+        });
+      }
+    }
+
     function renderFlashModal() {
       if (!flashState.open) return;
       var job = flashState.activeJob;
@@ -1637,16 +1810,7 @@
             .join('')
         : '<option value="">No USB serial ports detected (/dev/ttyACM* / /dev/ttyUSB*)</option>';
 
-      var envBannerHtml = flashState.esphomeAvailable
-        ? '<div class="subcard-slate" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-size:11px;">' +
-          '<span>ESPHome CLI: <strong class="font-mono text-emerald-700">' +
-          escapeHtml(flashState.esphomeVersion ? 'v' + flashState.esphomeVersion : 'Available') +
-          '</strong> · PlatformIO Cache: <span class="font-mono text-slate-700">' +
-          escapeHtml(flashState.platformioDir) +
-          '</span></span>' +
-          '<span class="text-slate-500">First compile caches ESP32 toolchains (~1–3 min); subsequent builds reuse cache.</span>' +
-          '</div>'
-        : '<div class="alert-box-rose">esphome CLI not found in runtime. Rebuild add-on image with Debian Bookworm + esphome package.</div>';
+      var envBannerHtml = '<div id="flash-env-banner-wrap">' + buildFlashEnvBannerHtml() + '</div>';
 
       var wifiWarnHtml =
         flashState.missingWifi && flashState.missingWifi.length > 0
@@ -1890,6 +2054,7 @@
 
     async function openFlashModal() {
       flashState.errorMsg = '';
+      flashState.confirmCleanScope = '';
       try {
         var res = await fetch('api/esphome/state');
         var json = await res.json();

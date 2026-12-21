@@ -71,6 +71,86 @@ def _pio_dir() -> Path:
     return d
 
 
+def _esphome_build_cache_dir() -> Path:
+    return _esphome_dir() / ".esphome"
+
+
+def _dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    total = 0
+    stack: list[Path] = [path]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(Path(entry.path))
+                        else:
+                            total += int(entry.stat(follow_symlinks=False).st_size)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
+def format_bytes(num_bytes: int) -> str:
+    val = float(max(0, int(num_bytes)))
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or unit == "GB":
+            return f"{int(val)} B" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return "0 B"
+
+
+def _clear_directory_contents(directory: Path) -> None:
+    if not directory.exists():
+        return
+    for child in list(directory.iterdir()):
+        try:
+            if child.is_symlink() or child.is_file():
+                child.unlink(missing_ok=True)
+            elif child.is_dir():
+                shutil.rmtree(child, ignore_errors=False)
+        except FileNotFoundError:
+            continue
+
+
+def get_cache_stats() -> dict[str, Any]:
+    build_dir = _esphome_build_cache_dir()
+    pio_dir = _pio_dir()
+    build_bytes = _dir_size_bytes(build_dir)
+    pio_bytes = _dir_size_bytes(pio_dir)
+    nodes: list[dict[str, Any]] = []
+    build_nodes_root = build_dir / "build"
+    if build_nodes_root.is_dir():
+        for entry in sorted(build_nodes_root.iterdir()):
+            if entry.is_dir():
+                sz = _dir_size_bytes(entry)
+                nodes.append({
+                    "name": entry.name,
+                    "bytes": sz,
+                    "human": format_bytes(sz),
+                })
+        nodes.sort(key=lambda x: x["bytes"], reverse=True)
+    return {
+        "build_cache_dir": str(build_dir),
+        "build_cache_bytes": build_bytes,
+        "build_cache_human": format_bytes(build_bytes),
+        "build_nodes": nodes,
+        "platformio_dir": str(pio_dir),
+        "platformio_bytes": pio_bytes,
+        "platformio_human": format_bytes(pio_bytes),
+        "total_bytes": build_bytes + pio_bytes,
+        "total_human": format_bytes(build_bytes + pio_bytes),
+    }
+
+
 def _is_secret_key(key_name: str) -> bool:
     kl = str(key_name or "").strip().lower()
     return any(tok in kl for tok in _SECRET_KEY_TOKENS)
@@ -834,11 +914,59 @@ class EspHomeFlasherManager:
             "esphome_version": self.esphome_version(),
             "esphome_dir": str(_esphome_dir()),
             "platformio_dir": str(_pio_dir()),
+            "cache": get_cache_stats(),
             "usb_ports": list_usb_ports(),
             "secrets": read_redacted_secrets(),
             "devices": list_saved_device_yamls(),
             "presets": get_builtin_presets(),
             "active_job": active.to_dict() if active else None,
+        }
+
+    def clean_cache(self, scope: str = "build", node_name: Optional[str] = None) -> dict[str, Any]:
+        if self._active_job_id:
+            cur = self._jobs.get(self._active_job_id)
+            if cur is not None and cur.status == "running":
+                raise RuntimeError(
+                    "Cannot clean ESPHome cache while a build/flash job is running. Cancel the active job first."
+                )
+
+        clean_scope = str(scope or "build").strip().lower()
+        if clean_scope not in ("build", "toolchains", "all"):
+            raise EspHomeValidationError("scope must be 'build', 'toolchains', or 'all'.")
+
+        before = get_cache_stats()
+        removed: list[str] = []
+
+        if clean_scope in ("build", "all"):
+            build_cache = _esphome_build_cache_dir()
+            clean_node = str(node_name or "").strip()
+            if clean_node and clean_scope == "build":
+                if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", clean_node):
+                    raise EspHomeValidationError("Invalid node cache name.")
+                nodes_root = (build_cache / "build").resolve()
+                target = (nodes_root / clean_node).resolve()
+                if target.parent != nodes_root:
+                    raise EspHomeValidationError("Invalid node cache path.")
+                if target.is_dir():
+                    shutil.rmtree(target)
+                    removed.append(str(target))
+            elif build_cache.exists():
+                shutil.rmtree(build_cache)
+                removed.append(str(build_cache))
+
+        if clean_scope in ("toolchains", "all"):
+            pio_dir = _pio_dir()
+            _clear_directory_contents(pio_dir)
+            removed.append(str(pio_dir))
+
+        after = get_cache_stats()
+        freed_bytes = max(0, int(before["total_bytes"]) - int(after["total_bytes"]))
+        return {
+            "scope": clean_scope,
+            "freed_bytes": freed_bytes,
+            "freed_human": format_bytes(freed_bytes),
+            "removed": removed,
+            "cache": after,
         }
 
     def get_job(self, job_id: str) -> Optional[dict[str, Any]]:
