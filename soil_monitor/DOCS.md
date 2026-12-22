@@ -44,9 +44,9 @@ Multi-sensor soil moisture collector, SQLite WAL time-series engine, and zero-de
   - `ha_api_token` — Optional Supervisor API token override (blank to auto-load via SSH; masked as `<REDACTED>`)
 - Running `bash sh/getlatest.sh` checks `~/.cache/soilnode_studio/.synced_version` so only changed files download (`--full` forces all files), displays every downloaded path, updates `soil_monitor/` and `sh/getlatest.sh`, **non-destructively merges any new sections/keys** from `soil_monitor/lib/parms.ini` into your existing `~/.config/soil_monitor/parms.ini` / `./parms.ini` (`chmod 600`, preserving all secrets and values), and pushes `soil_monitor/` + tag to GitHub (`--haupdate` is **off by default**). Inside Home Assistant, `/data/parms.ini` persists across add-on rebuilds and runs the same non-destructive merge automatically on startup via `ensure_parms_file()`.
 - Pass `bash sh/getlatest.sh --haupdate` to also connect to Home Assistant via SSH (or call `ha` locally if on `PATH`), load `SUPERVISOR_TOKEN` cleanly, and use `ha apps` (or `ha addons` on legacy Supervisor) to run:
-  1. `ha store reload` (with `ha apps list --raw-json` match by slug, `Yard Soil Monitor` name, or repo URL — printing installed add-on slugs or uninstalled store matches if not found) to detect the pushed update.
+  1. Supervisor store reload via `POST http://supervisor/store/reload` with a 240s client timeout (`curl`, falling back to `ha store reload` and non-fatal 4-attempt polling) so slow GitHub metadata fetches never fail early with Go CLI `context deadline exceeded`, matching the add-on by slug, `Yard Soil Monitor` name, or repo URL.
   2. `ha backups new --name "soil_monitor_pre_<tag>_<timestamp>" --app <slug>` to create a pre-update partial backup first (`--addons` on legacy Supervisor CLI).
-  3. `ha apps update <slug>` to upgrade the running Yard Soil Monitor app.
+  3. `ha apps update <slug>` to upgrade the running Yard Soil Monitor app (automatically polling Supervisor completion up to 5 minutes if the CLI HTTP request hits a deadline during image builds).
 
 ## Standalone Podman Container (`sh/build_and_package.sh`)
 
