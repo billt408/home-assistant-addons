@@ -753,6 +753,37 @@ code, pre, .font-mono {
   font-size: 11px;
 }
 
+.state-nosensor {
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+.state-badge-nosensor {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background-color: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fde68a;
+  font-weight: 600;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.legend-tag-nosensor {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background-color: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fde68a;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 /* RSSI Check & 5-Level Strength Shadowbox Badge */
 .rssi-row {
   display: flex;

@@ -243,6 +243,19 @@ class SoilCoordinator:
             row = dict(s)
             row["active"] = bool(s.get("active"))
             row["is_stale"] = is_stale
+            row["sensor_mode"] = str(s.get("sensor_mode") or "auto")
+            row["moisture_sensor_present"] = bool(s.get("moisture_sensor_present", True))
+            row["diag_reason"] = str(s.get("diag_reason") or "")
+            eff_lvl = str(s.get("last_level") or "").strip().lower()
+            if eff_lvl == "no_sensor" or not row["moisture_sensor_present"]:
+                row["last_level"] = "no_sensor"
+                row["state_label"] = "No moisture sensor"
+            elif is_stale:
+                row["state_label"] = "STALE"
+            elif eff_lvl:
+                row["state_label"] = eff_lvl.upper()
+            else:
+                row["state_label"] = "WAIT"
             row["age_seconds"] = (now_ts - int(last_ts)) if last_ts else None
             row["last_rssi_ts"] = int(last_rssi_ts) if last_rssi_ts else None
             row["last_rssi_age_seconds"] = (now_ts - int(last_rssi_ts)) if last_rssi_ts else None

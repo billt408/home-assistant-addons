@@ -156,6 +156,7 @@
   }
 
   function levelTextClass(level, stale) {
+    if (level === 'no_sensor') return 'state-nosensor';
     if (stale) return 'text-amber-700 font-semibold';
     if (level === 'fault' || level === 'dry') return 'text-rose-700 font-semibold';
     if (level === 'wet') return 'text-cyan-700 font-semibold';
@@ -470,7 +471,11 @@
       return s.active;
     });
     var dryOrFault = active.filter(function (s) {
-      return s.last_level === 'dry' || s.last_level === 'fault';
+      return (
+        s.moisture_sensor_present !== false &&
+        s.sensor_mode !== 'none' &&
+        (s.last_level === 'dry' || s.last_level === 'fault')
+      );
     }).length;
     var stale = active.filter(function (s) {
       return s.is_stale;
@@ -617,6 +622,7 @@
       yMaxPct: 100,
       yMinVolt: 0.6,
       yMaxVolt: 2.8,
+      skipNoSensor: true,
       timezone: appState.data ? appState.data.timezone : undefined,
     });
   }
@@ -758,6 +764,19 @@
         var isResettingCooldown = appState.resettingCooldownId === s.device_id;
         var cooldownClass = cooldownLeft > 0 ? 'text-amber-700 font-semibold' : 'text-emerald-700';
         var cooldownLabel = cooldownLeft > 0 ? formatCooldownRemaining(cooldownLeft) : 'Ready';
+        var isNoSensor =
+          s.last_level === 'no_sensor' ||
+          s.sensor_mode === 'none' ||
+          s.moisture_sensor_present === false;
+        var stateLabel =
+          s.state_label ||
+          (isNoSensor ? 'No moisture sensor' : s.is_stale ? 'STALE' : s.last_level || 'WAIT');
+        var stateCellTitle = s.diag_reason
+          ? ' title="' + escapeHtml(s.diag_reason) + '"'
+          : '';
+        var stateCellHtml = isNoSensor
+          ? '<span class="state-badge-nosensor"' + stateCellTitle + '>' + escapeHtml(stateLabel) + '</span>'
+          : escapeHtml(stateLabel);
 
         return (
           '<tr class="' +
@@ -772,7 +791,7 @@
           '</div>' +
           '  </td>' +
           '  <td class="text-right font-mono tabular-nums font-semibold text-slate-900">' +
-          (s.last_moisture_pct !== null && s.last_moisture_pct !== undefined
+          (!isNoSensor && s.last_moisture_pct !== null && s.last_moisture_pct !== undefined
             ? s.last_moisture_pct.toFixed(1) + '%'
             : '--') +
           '</td>' +
@@ -792,9 +811,11 @@
             : '') +
           '  </td>' +
           '  <td class="state-cell ' +
-          levelTextClass(s.last_level, s.is_stale) +
-          '">' +
-          escapeHtml(s.is_stale ? 'STALE' : s.last_level || 'WAIT') +
+          levelTextClass(isNoSensor ? 'no_sensor' : s.last_level, s.is_stale) +
+          '"' +
+          (!isNoSensor ? stateCellTitle : '') +
+          '>' +
+          stateCellHtml +
           '</td>' +
           '  <td class="text-right font-mono tabular-nums text-slate-700">' +
           escapeHtml(dryRateStr) +

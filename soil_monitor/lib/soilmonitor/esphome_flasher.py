@@ -709,20 +709,74 @@ sensor:
     name: "Soil Moisture Voltage"
     id: soil_voltage_v
     attenuation: 12db
-    samples: 16
+    samples: 8
     update_interval: 10s
     on_value:
       then:
+        - lambda: |-
+            float dv = (id(diag_prev_v) >= 0.0f) ? fabsf(x - id(diag_prev_v)) : 0.0f;
+            id(diag_prev_v) = x;
+            if (std::isnan(x) || x < 0.40f) {{
+              id(diag_sensor_present) = false;
+              id(diag_stable_cnt) = 0;
+              id(diag_reason) = "adc_below_floor";
+              id(moisture_state_text).publish_state("No moisture sensor");
+              ESP_LOGW("${{device_name}}", "[DIAG] No moisture sensor detected on GPIO1 (ADC=%.3f V < 0.40 V)", x);
+            }} else if (dv > 0.25f) {{
+              id(diag_sensor_present) = false;
+              id(diag_stable_cnt) = 0;
+              id(diag_reason) = "floating_noise";
+              id(moisture_state_text).publish_state("No moisture sensor");
+              ESP_LOGW("${{device_name}}", "[DIAG] Floating open-pin ADC noise on GPIO1 (dv=%.3f V) -> No moisture sensor", dv);
+            }} else {{
+              if (id(diag_stable_cnt) < 10) id(diag_stable_cnt) += 1;
+              if (id(diag_stable_cnt) >= 4) {{
+                id(diag_sensor_present) = true;
+                id(diag_reason) = "ok";
+                id(moisture_state_text).publish_state((x > 2.20f) ? "dry" : ((x > 1.54f) ? "moist" : "wet"));
+              }} else {{
+                id(diag_sensor_present) = false;
+                id(diag_reason) = "settling_check";
+                id(moisture_state_text).publish_state("No moisture sensor");
+              }}
+            }}
         - mqtt.publish_json:
             topic: "{prefix}/${{device_name}}/moisture"
             payload: |-
               root["device_id"] = "${{device_name}}";
               root["chip"] = "XIAO ESP32-S3";
               root["voltage"] = roundf(x * 1000.0f) / 1000.0f;
+              root["sensor_present"] = id(diag_sensor_present);
+              root["diag_reason"] = id(diag_reason);
+              root["level"] = id(diag_sensor_present) ? ((x > 2.20f) ? "dry" : ((x > 1.54f) ? "moist" : "wet")) : "no_sensor";
               root["source"] = "esphome";
               if (!isnan(id(wifi_rssi_dbm).state)) {{
                 root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
               }}
+
+globals:
+  - id: diag_sensor_present
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: diag_stable_cnt
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: diag_prev_v
+    type: float
+    restore_value: no
+    initial_value: '-1.0'
+  - id: diag_reason
+    type: std::string
+    restore_value: no
+    initial_value: '"settling_check"'
+
+text_sensor:
+  - platform: template
+    name: "Moisture State"
+    id: moisture_state_text
+    icon: "mdi:water-check"
 """
 
     c3_moisture_yaml = f"""# Bare Seeed Studio XIAO ESP32-C3 Soil Moisture Node (RISC-V)
@@ -783,6 +837,30 @@ mqtt:
               root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
               root["source"] = "on_demand";
 
+globals:
+  - id: diag_sensor_present
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: diag_stable_cnt
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: diag_prev_v
+    type: float
+    restore_value: no
+    initial_value: '-1.0'
+  - id: diag_reason
+    type: std::string
+    restore_value: no
+    initial_value: '"settling_check"'
+
+text_sensor:
+  - platform: template
+    name: "Moisture State"
+    id: moisture_state_text
+    icon: "mdi:water-check"
+
 sensor:
   - platform: wifi_signal
     name: "WiFi Signal"
@@ -794,16 +872,44 @@ sensor:
     name: "Soil Moisture Voltage"
     id: soil_voltage_v
     attenuation: 12db
-    samples: 16
+    samples: 8
     update_interval: 10s
     on_value:
       then:
+        - lambda: |-
+            float dv = (id(diag_prev_v) >= 0.0f) ? fabsf(x - id(diag_prev_v)) : 0.0f;
+            id(diag_prev_v) = x;
+            if (std::isnan(x) || x < 0.40f) {{
+              id(diag_sensor_present) = false;
+              id(diag_stable_cnt) = 0;
+              id(diag_reason) = "adc_below_floor";
+              id(moisture_state_text).publish_state("No moisture sensor");
+            }} else if (dv > 0.25f) {{
+              id(diag_sensor_present) = false;
+              id(diag_stable_cnt) = 0;
+              id(diag_reason) = "floating_noise";
+              id(moisture_state_text).publish_state("No moisture sensor");
+            }} else {{
+              if (id(diag_stable_cnt) < 10) id(diag_stable_cnt) += 1;
+              if (id(diag_stable_cnt) >= 4) {{
+                id(diag_sensor_present) = true;
+                id(diag_reason) = "ok";
+                id(moisture_state_text).publish_state((x > 2.20f) ? "dry" : ((x > 1.54f) ? "moist" : "wet"));
+              }} else {{
+                id(diag_sensor_present) = false;
+                id(diag_reason) = "settling_check";
+                id(moisture_state_text).publish_state("No moisture sensor");
+              }}
+            }}
         - mqtt.publish_json:
             topic: "{prefix}/${{device_name}}/moisture"
             payload: |-
               root["device_id"] = "${{device_name}}";
               root["chip"] = "XIAO ESP32-C3";
               root["voltage"] = roundf(x * 1000.0f) / 1000.0f;
+              root["sensor_present"] = id(diag_sensor_present);
+              root["diag_reason"] = id(diag_reason);
+              root["level"] = id(diag_sensor_present) ? ((x > 2.20f) ? "dry" : ((x > 1.54f) ? "moist" : "wet")) : "no_sensor";
               root["source"] = "esphome";
               if (!isnan(id(wifi_rssi_dbm).state)) {{
                 root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
@@ -883,6 +989,30 @@ mqtt:
               root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
               root["source"] = "on_demand";
 
+globals:
+  - id: diag_sensor_present
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: diag_stable_cnt
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: diag_prev_v
+    type: float
+    restore_value: no
+    initial_value: '-1.0'
+  - id: diag_reason
+    type: std::string
+    restore_value: no
+    initial_value: '"settling_check"'
+
+text_sensor:
+  - platform: template
+    name: "Moisture State"
+    id: moisture_state_text
+    icon: "mdi:water-check"
+
 sensor:
   - platform: wifi_signal
     name: "WiFi Signal"
@@ -894,16 +1024,44 @@ sensor:
     name: "Soil Moisture Voltage"
     id: soil_voltage_v
     attenuation: 12db
-    samples: 16
+    samples: 8
     update_interval: 15s
     on_value:
       then:
+        - lambda: |-
+            float dv = (id(diag_prev_v) >= 0.0f) ? fabsf(x - id(diag_prev_v)) : 0.0f;
+            id(diag_prev_v) = x;
+            if (std::isnan(x) || x < 0.40f) {{
+              id(diag_sensor_present) = false;
+              id(diag_stable_cnt) = 0;
+              id(diag_reason) = "adc_below_floor";
+              id(moisture_state_text).publish_state("No moisture sensor");
+            }} else if (dv > 0.25f) {{
+              id(diag_sensor_present) = false;
+              id(diag_stable_cnt) = 0;
+              id(diag_reason) = "floating_noise";
+              id(moisture_state_text).publish_state("No moisture sensor");
+            }} else {{
+              if (id(diag_stable_cnt) < 10) id(diag_stable_cnt) += 1;
+              if (id(diag_stable_cnt) >= 4) {{
+                id(diag_sensor_present) = true;
+                id(diag_reason) = "ok";
+                id(moisture_state_text).publish_state((x > 2.20f) ? "dry" : ((x > 1.54f) ? "moist" : "wet"));
+              }} else {{
+                id(diag_sensor_present) = false;
+                id(diag_reason) = "settling_check";
+                id(moisture_state_text).publish_state("No moisture sensor");
+              }}
+            }}
         - mqtt.publish_json:
             topic: "{prefix}/${{device_name}}/moisture"
             payload: |-
               root["device_id"] = "${{device_name}}";
               root["chip"] = "XIAO ESP32-S3";
               root["voltage"] = roundf(x * 1000.0f) / 1000.0f;
+              root["sensor_present"] = id(diag_sensor_present);
+              root["diag_reason"] = id(diag_reason);
+              root["level"] = id(diag_sensor_present) ? ((x > 2.20f) ? "dry" : ((x > 1.54f) ? "moist" : "wet")) : "no_sensor";
               root["source"] = "esphome";
               if (!isnan(id(wifi_rssi_dbm).state)) {{
                 root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);

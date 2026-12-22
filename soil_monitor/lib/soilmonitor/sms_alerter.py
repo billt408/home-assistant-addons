@@ -145,6 +145,8 @@ class SmsAlerterWorker:
         """Check whether an ingested reading crossed into dry territory or recovered."""
         if not outcome.get("registered") or not outcome.get("active", True):
             return
+        if str(outcome.get("level") or "").lower() in ("no_sensor", "fault"):
+            return
         dev_id = str(outcome.get("device_id") or "")
         pct = outcome.get("moisture_pct")
         if not dev_id or pct is None:

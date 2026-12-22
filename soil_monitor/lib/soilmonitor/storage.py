@@ -15,6 +15,178 @@ from typing import Any, Optional
 from lib.soilmonitor import config as _cfg
 
 
+_NO_SENSOR_LEVELS = frozenset(
+    {"no_sensor", "no moisture sensor", "no_moisture_sensor", "missing", "unconnected", "fault"}
+)
+_VALID_SENSOR_MODES = ("auto", "installed", "none")
+
+
+def normalize_sensor_mode(raw: object) -> str:
+    val = str(raw or "auto").strip().lower()
+    if val in ("none", "absent", "false", "0", "uninstalled", "no_sensor"):
+        return "none"
+    if val in ("installed", "present", "true", "1", "yes"):
+        return "installed"
+    return "auto"
+
+
+def is_low_or_unwired_reading(voltage: Optional[float], level: Optional[str] = None) -> bool:
+    lvl = str(level or "").strip().lower()
+    if lvl in _NO_SENSOR_LEVELS:
+        return True
+    if voltage is None:
+        return True
+    try:
+        return float(voltage) < 0.40
+    except (TypeError, ValueError):
+        return True
+
+
+def _count_rapid_reversals(points: list[dict[str, Any]], *, max_dt_s: int = 300, min_dv: float = 0.15) -> int:
+    reversals = 0
+    prev_dir = 0
+    for idx in range(1, len(points)):
+        p0 = points[idx - 1]
+        p1 = points[idx]
+        v0 = p0.get("voltage")
+        v1 = p1.get("voltage")
+        t0 = p0.get("ts")
+        t1 = p1.get("ts")
+        if v0 is None or v1 is None or t0 is None or t1 is None:
+            prev_dir = 0
+            continue
+        dt = int(t1) - int(t0)
+        if dt <= 0 or dt > max_dt_s:
+            prev_dir = 0
+            continue
+        dv = float(v1) - float(v0)
+        if abs(dv) < min_dv:
+            continue
+        cur_dir = 1 if dv > 0 else -1
+        if prev_dir != 0 and cur_dir != prev_dir:
+            reversals += 1
+        prev_dir = cur_dir
+    return reversals
+
+
+def diagnose_sensor_presence(
+    points: list[dict[str, Any]],
+    *,
+    sensor_mode: str = "auto",
+    sleep_minutes: int = 30,
+    current_sensor_present: Optional[bool] = None,
+    current_diag_reason: str = "",
+) -> tuple[bool, str]:
+    """Diagnose whether a physical moisture probe is attached based on mode, firmware flag, and ADC stability."""
+    mode = normalize_sensor_mode(sensor_mode)
+    if mode == "none":
+        return False, "Configured as no moisture sensor installed"
+    if current_sensor_present is False:
+        return False, current_diag_reason or "Firmware diagnostic: no moisture sensor detected"
+    if not points:
+        return True, ""
+
+    last = points[-1]
+    last_v = last.get("voltage")
+    last_lvl = str(last.get("level") or "").strip().lower()
+    if is_low_or_unwired_reading(last_v, last_lvl):
+        if last_v is not None:
+            return False, f"ADC {float(last_v):.3f} V < 0.40 V floor (open/disconnected probe)"
+        return False, "No moisture probe voltage detected"
+
+    if mode == "installed":
+        return True, ""
+
+    recent = points[-12:]
+    last8 = points[-8:]
+    if any(is_low_or_unwired_reading(p.get("voltage"), p.get("level")) for p in last8):
+        tail: list[dict[str, Any]] = []
+        for p in reversed(recent):
+            pv = p.get("voltage")
+            pl = str(p.get("level") or "").strip().lower()
+            if pv is None or float(pv) < 0.40 or pl == "fault":
+                break
+            tail.append(p)
+        tail.reverse()
+        min_calm = 3 if int(sleep_minutes or 30) >= 5 else 5
+        tail_vs = [float(p["voltage"]) for p in tail if p.get("voltage") is not None]
+        spread = (max(tail_vs) - min(tail_vs)) if tail_vs else 9.9
+        if len(tail) < min_calm or spread > 0.22:
+            return False, "Floating/unsettled ADC bounce after <0.40V reading"
+
+    reversals = _count_rapid_reversals(recent)
+    if reversals >= 3:
+        return False, f"Floating open-pin oscillation ({reversals} rapid voltage reversals)"
+
+    if len(recent) >= 6:
+        t_span = int(recent[-1]["ts"]) - int(recent[0]["ts"])
+        vs = [float(p["voltage"]) for p in recent if p.get("voltage") is not None]
+        if 0 < t_span <= 1800 and vs and (max(vs) - min(vs)) >= 0.35 and reversals >= 2:
+            return False, "Floating open-pin instability"
+
+    return True, ""
+
+
+def filter_noisy_history_points(
+    points: list[dict[str, Any]],
+    *,
+    sensor_mode: str = "auto",
+    sleep_minutes: int = 30,
+    latest_present: bool = True,
+) -> list[dict[str, Any]]:
+    """Strip <0.40V fault rows and open-pin floating ADC noise segments from chart/analytics series."""
+    mode = normalize_sensor_mode(sensor_mode)
+    if mode == "none" or not points:
+        return []
+
+    if mode == "installed":
+        return [
+            p for p in points
+            if not is_low_or_unwired_reading(p.get("voltage"), p.get("level"))
+            and p.get("moisture_pct") is not None
+        ]
+
+    has_low = any(is_low_or_unwired_reading(p.get("voltage"), p.get("level")) for p in points)
+    reversals = _count_rapid_reversals(points)
+    if not latest_present and (has_low or reversals >= 3):
+        return []
+
+    # Keep only calm contiguous segments when no_sensor / floating ADC noise occurred in the window
+    min_calm = 3 if int(sleep_minutes or 30) >= 5 else 5
+    segments: list[tuple[bool, list[dict[str, Any]]]] = []
+    cur: list[dict[str, Any]] = []
+    bounded_left = False
+
+    for p in points:
+        if is_low_or_unwired_reading(p.get("voltage"), p.get("level")) or p.get("moisture_pct") is None:
+            if cur:
+                segments.append((bounded_left or True, cur))
+                cur = []
+            bounded_left = True
+        else:
+            cur.append(p)
+    if cur:
+        segments.append((bounded_left, cur))
+
+    kept: list[dict[str, Any]] = []
+    for seg_idx, (has_fault_neighbor, seg) in enumerate(segments):
+        seg_reversals = _count_rapid_reversals(seg)
+        if seg_reversals >= 3:
+            continue
+        is_trailing_tail = seg_idx == len(segments) - 1
+        if has_fault_neighbor:
+            # Drop short isolated spikes between/after <0.40V readings, or unstable trailing spikes
+            if len(seg) < min_calm:
+                continue
+            seg_vs = [float(p["voltage"]) for p in seg if p.get("voltage") is not None]
+            if seg_vs and len(seg) <= min_calm + 1 and (max(seg_vs) - min(seg_vs)) > 0.25:
+                continue
+            if not is_trailing_tail and len(seg) <= 8 and seg_reversals >= 2:
+                continue
+        kept.extend(seg)
+    return kept
+
+
 def clamp_moisture_pct(voltage: Optional[float], dry_v: float, wet_v: float) -> Optional[float]:
     if voltage is None:
         return None
@@ -27,11 +199,15 @@ def clamp_moisture_pct(voltage: Optional[float], dry_v: float, wet_v: float) -> 
     return round(max(0.0, min(100.0, pct)), 1)
 
 
-def classify_level(voltage: Optional[float], moisture_pct: Optional[float], dry_alert_pct: float) -> str:
-    if voltage is None or voltage < 0.40:
-        return "fault"
-    if moisture_pct is None:
-        return "fault"
+def classify_level(
+    voltage: Optional[float],
+    moisture_pct: Optional[float],
+    dry_alert_pct: float,
+    *,
+    sensor_present: bool = True,
+) -> str:
+    if not sensor_present or voltage is None or float(voltage) < 0.40 or moisture_pct is None:
+        return "no_sensor"
     if moisture_pct < float(dry_alert_pct):
         return "dry"
     if moisture_pct < 65.0:
@@ -85,6 +261,7 @@ class SoilStorage:
                     dry_alert_pct REAL NOT NULL DEFAULT 28.0,
                     sleep_minutes INTEGER NOT NULL DEFAULT 30,
                     active INTEGER NOT NULL DEFAULT 1,
+                    sensor_mode TEXT NOT NULL DEFAULT 'auto',
                     notes TEXT NOT NULL DEFAULT '',
                     last_dry_sms_ts INTEGER NOT NULL DEFAULT 0,
                     sms_cooldown_ts INTEGER NOT NULL DEFAULT 0,
@@ -101,6 +278,8 @@ class SoilStorage:
                 r["name"]
                 for r in cur.execute("PRAGMA table_info(sensors);").fetchall()
             }
+            if "sensor_mode" not in cols:
+                cur.execute("ALTER TABLE sensors ADD COLUMN sensor_mode TEXT NOT NULL DEFAULT 'auto';")
             if "last_dry_sms_ts" not in cols:
                 cur.execute("ALTER TABLE sensors ADD COLUMN last_dry_sms_ts INTEGER NOT NULL DEFAULT 0;")
             if "sms_cooldown_ts" not in cols:
@@ -233,8 +412,40 @@ class SoilStorage:
             if not include_archived:
                 sql += " WHERE s.active = 1"
             sql += " ORDER BY s.active DESC, s.zone ASC, s.friendly_name ASC;"
-            rows = cur.execute(sql).fetchall()
-            return [dict(row) for row in rows]
+            rows = [dict(row) for row in cur.execute(sql).fetchall()]
+            for item in rows:
+                mode = normalize_sensor_mode(item.get("sensor_mode"))
+                item["sensor_mode"] = mode
+                dev_id = item["device_id"]
+                recent_rows = cur.execute(
+                    """
+                    SELECT ts, voltage, moisture_pct, level
+                    FROM readings
+                    WHERE device_id = ?
+                    ORDER BY ts DESC, id DESC
+                    LIMIT 12;
+                    """,
+                    (dev_id,),
+                ).fetchall()
+                recent_asc = [dict(r) for r in reversed(recent_rows)]
+                last_lvl = str(item.get("last_level") or "").strip().lower()
+                fw_present: Optional[bool] = False if last_lvl in ("no_sensor", "no moisture sensor", "no_moisture_sensor") else None
+                present, diag_reason = diagnose_sensor_presence(
+                    recent_asc,
+                    sensor_mode=mode,
+                    sleep_minutes=int(item.get("sleep_minutes") or 30),
+                    current_sensor_present=fw_present,
+                )
+                item["moisture_sensor_present"] = present
+                item["diag_reason"] = diag_reason
+                if not present and (recent_asc or mode == "none"):
+                    item["last_moisture_pct"] = None
+                    item["last_level"] = "no_sensor"
+                elif last_lvl == "fault":
+                    item["last_moisture_pct"] = None
+                    item["last_level"] = "no_sensor"
+                    item["moisture_sensor_present"] = False
+            return rows
 
     def get_sensor(self, device_id: str) -> Optional[dict[str, Any]]:
         clean = str(device_id or "").strip()
@@ -258,6 +469,7 @@ class SoilStorage:
         dry_alert_pct = max(5.0, min(85.0, round(float(payload.get("dry_alert_pct", 28.0)), 1)))
         sleep_minutes = max(1, min(1440, int(payload.get("sleep_minutes", 30))))
         active = 1 if bool(payload.get("active", True)) else 0
+        sensor_mode = normalize_sensor_mode(payload.get("sensor_mode"))
         notes = str(payload.get("notes") or "").strip()[:500]
         now_ts = int(time.time())
 
@@ -270,8 +482,8 @@ class SoilStorage:
                 """
                 INSERT INTO sensors (
                     device_id, friendly_name, zone, chip, dry_v, wet_v,
-                    dry_alert_pct, sleep_minutes, active, notes, created_ts, updated_ts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    dry_alert_pct, sleep_minutes, active, sensor_mode, notes, created_ts, updated_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(device_id) DO UPDATE SET
                     friendly_name = excluded.friendly_name,
                     zone = excluded.zone,
@@ -281,12 +493,13 @@ class SoilStorage:
                     dry_alert_pct = excluded.dry_alert_pct,
                     sleep_minutes = excluded.sleep_minutes,
                     active = excluded.active,
+                    sensor_mode = excluded.sensor_mode,
                     notes = excluded.notes,
                     updated_ts = excluded.updated_ts;
                 """,
                 (
                     device_id, friendly_name, zone, chip, dry_v, wet_v,
-                    dry_alert_pct, sleep_minutes, active, notes, created_ts, now_ts,
+                    dry_alert_pct, sleep_minutes, active, sensor_mode, notes, created_ts, now_ts,
                 ),
             )
             self._conn.execute(
@@ -325,17 +538,22 @@ class SoilStorage:
         ts: Optional[int],
         battery_pct: Optional[float] = None,
         battery_v: Optional[float] = None,
+        sensor_present: Optional[bool] = None,
+        diag_reason: str = "",
         topic: str = "",
         raw_payload: str = "",
     ) -> dict[str, Any]:
         clean_id = str(device_id or "").strip()
         eff_ts = int(ts) if ts and int(ts) > 1_600_000_000 else int(time.time())
         eff_bat_pct = clamp_battery_pct(battery_pct, battery_v)
+        lvl_low = str(level or "").strip().lower()
+        explicit_absent = (sensor_present is False) or (lvl_low in ("no_sensor", "no moisture sensor", "no_moisture_sensor", "missing", "unconnected"))
         with self._lock:
             sensor = self._conn.execute(
                 "SELECT * FROM sensors WHERE device_id = ?", (clean_id,)
             ).fetchone()
             if sensor is None:
+                unreg_level = "no_sensor" if (explicit_absent or voltage is None or float(voltage) < 0.40) else level
                 self._conn.execute(
                     """
                     INSERT INTO discovered_unregistered (
@@ -353,13 +571,50 @@ class SoilStorage:
                         last_seen_ts = excluded.last_seen_ts,
                         message_count = discovered_unregistered.message_count + 1;
                     """,
-                    (clean_id, chip, voltage, level, rssi_dbm, eff_bat_pct, battery_v, topic, eff_ts),
+                    (clean_id, chip, voltage, unreg_level, rssi_dbm, eff_bat_pct, battery_v, topic, eff_ts),
                 )
                 self._conn.commit()
                 return {"registered": False, "device_id": clean_id, "ts": eff_ts}
 
-            pct = clamp_moisture_pct(voltage, float(sensor["dry_v"]), float(sensor["wet_v"]))
-            eff_level = classify_level(voltage, pct, float(sensor["dry_alert_pct"]))
+            mode = normalize_sensor_mode(sensor["sensor_mode"] if "sensor_mode" in sensor.keys() else "auto")
+            recent_rows = self._conn.execute(
+                """
+                SELECT ts, voltage, moisture_pct, level
+                FROM readings
+                WHERE device_id = ?
+                ORDER BY ts DESC, id DESC
+                LIMIT 11;
+                """,
+                (clean_id,),
+            ).fetchall()
+            diag_window = [dict(r) for r in reversed(recent_rows)]
+            diag_window.append(
+                {
+                    "ts": eff_ts,
+                    "voltage": voltage,
+                    "moisture_pct": None,
+                    "level": lvl_low or "unknown",
+                }
+            )
+            eff_present, eff_diag_reason = diagnose_sensor_presence(
+                diag_window,
+                sensor_mode=mode,
+                sleep_minutes=int(sensor["sleep_minutes"] or 30),
+                current_sensor_present=False if explicit_absent else sensor_present,
+                current_diag_reason=diag_reason,
+            )
+
+            pct = (
+                clamp_moisture_pct(voltage, float(sensor["dry_v"]), float(sensor["wet_v"]))
+                if eff_present
+                else None
+            )
+            eff_level = classify_level(
+                voltage,
+                pct,
+                float(sensor["dry_alert_pct"]),
+                sensor_present=eff_present,
+            )
             self._conn.execute(
                 """
                 INSERT INTO readings (
@@ -393,6 +648,9 @@ class SoilStorage:
                 "wet_v": float(sensor["wet_v"]),
                 "dry_alert_pct": float(sensor["dry_alert_pct"]),
                 "active": bool(sensor["active"]),
+                "sensor_mode": mode,
+                "moisture_sensor_present": eff_present,
+                "diag_reason": eff_diag_reason,
                 "last_dry_sms_ts": int(sensor["last_dry_sms_ts"] or 0),
                 "sms_cooldown_ts": int(sensor["sms_cooldown_ts"] or 0),
                 "sms_armed": bool(sensor["sms_armed"] if sensor["sms_armed"] is not None else 1),
@@ -670,52 +928,82 @@ class SoilStorage:
             eff_start = int(eff_end - max(1.0 / 60.0, float(hours)) * 3600)
         limit = max(2, int(limit_per_sensor))
         with self._lock:
+            sensor_rows = self._conn.execute(
+                "SELECT device_id, active, sleep_minutes, sensor_mode FROM sensors;"
+            ).fetchall()
+            sensor_meta = {r["device_id"]: dict(r) for r in sensor_rows}
             if device_ids:
                 ids = [str(d).strip() for d in device_ids if str(d).strip()]
             else:
                 ids = [
                     r["device_id"]
-                    for r in self._conn.execute("SELECT device_id FROM sensors WHERE active = 1").fetchall()
+                    for r in sensor_rows
+                    if bool(r["active"])
                 ]
             out: dict[str, list[dict[str, Any]]] = {}
             for dev_id in ids:
-                total = int(
-                    self._conn.execute(
-                        "SELECT COUNT(*) FROM readings WHERE device_id = ? AND ts >= ? AND ts <= ?;",
-                        (dev_id, eff_start, eff_end),
-                    ).fetchone()[0]
-                )
-                if total == 0:
+                meta = sensor_meta.get(dev_id, {})
+                mode = normalize_sensor_mode(meta.get("sensor_mode"))
+                sleep_m = int(meta.get("sleep_minutes") or 30)
+                if mode == "none":
                     out[dev_id] = []
                     continue
+
+                latest_rows = self._conn.execute(
+                    """
+                    SELECT ts, voltage, moisture_pct, level
+                    FROM readings
+                    WHERE device_id = ?
+                    ORDER BY ts DESC, id DESC
+                    LIMIT 12;
+                    """,
+                    (dev_id,),
+                ).fetchall()
+                latest_asc = [dict(r) for r in reversed(latest_rows)]
+                last_lvl = str(latest_asc[-1].get("level") or "").lower() if latest_asc else ""
+                fw_present: Optional[bool] = False if last_lvl in ("no_sensor", "no moisture sensor", "no_moisture_sensor") else None
+                latest_present, _ = diagnose_sensor_presence(
+                    latest_asc,
+                    sensor_mode=mode,
+                    sleep_minutes=sleep_m,
+                    current_sensor_present=fw_present,
+                )
+
+                rows = self._conn.execute(
+                    """
+                    SELECT ts, voltage, moisture_pct, level, rssi_dbm
+                    FROM readings
+                    WHERE device_id = ? AND ts >= ? AND ts <= ?
+                    ORDER BY ts ASC, id ASC;
+                    """,
+                    (dev_id, eff_start, eff_end),
+                ).fetchall()
+                if not rows:
+                    out[dev_id] = []
+                    continue
+
+                raw_pts = [dict(r) for r in rows]
+                cleaned = filter_noisy_history_points(
+                    raw_pts,
+                    sensor_mode=mode,
+                    sleep_minutes=sleep_m,
+                    latest_present=latest_present,
+                )
+                if not cleaned:
+                    out[dev_id] = []
+                    continue
+
+                total = len(cleaned)
                 if total <= limit:
-                    rows = self._conn.execute(
-                        """
-                        SELECT ts, voltage, moisture_pct, level, rssi_dbm
-                        FROM readings
-                        WHERE device_id = ? AND ts >= ? AND ts <= ?
-                        ORDER BY ts ASC, id ASC;
-                        """,
-                        (dev_id, eff_start, eff_end),
-                    ).fetchall()
+                    out[dev_id] = cleaned
                 else:
                     step = max(2, math.ceil((total - 1) / (limit - 1)))
-                    rows = self._conn.execute(
-                        """
-                        SELECT ts, voltage, moisture_pct, level, rssi_dbm
-                        FROM (
-                            SELECT
-                                ts, voltage, moisture_pct, level, rssi_dbm, id,
-                                ROW_NUMBER() OVER (ORDER BY ts ASC, id ASC) AS rn
-                            FROM readings
-                            WHERE device_id = ? AND ts >= ? AND ts <= ?
-                        )
-                        WHERE rn = 1 OR rn = ? OR ((rn - 1) % ?) = 0
-                        ORDER BY ts ASC, id ASC;
-                        """,
-                        (dev_id, eff_start, eff_end, total, step),
-                    ).fetchall()
-                out[dev_id] = [dict(r) for r in rows]
+                    sampled = [
+                        cleaned[i]
+                        for i in range(total)
+                        if i == 0 or i == total - 1 or (i % step) == 0
+                    ]
+                    out[dev_id] = sampled
             return out
 
     def query_battery_history(

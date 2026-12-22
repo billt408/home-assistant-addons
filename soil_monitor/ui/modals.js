@@ -168,6 +168,7 @@
       var p = preset || {};
       sensorNotesCarry = p.notes || '';
       var chipVal = p.chip || 'XIAO ESP32-S3';
+      var sensorModeVal = p.sensor_mode || 'auto';
       var activeChecked = p.active === undefined ? true : !!p.active;
 
       sensorBackdrop.innerHTML =
@@ -232,6 +233,20 @@
         escapeHtml(p.sleep_minutes != null ? p.sleep_minutes : 30) +
         '" class="field-input font-mono" />' +
         '    </div>' +
+        '    <div style="grid-column:1 / -1;">' +
+        '      <label class="field-label">Moisture Sensor Hardware</label>' +
+        '      <select id="sf-sensor-mode" class="field-select">' +
+        '        <option value="auto"' +
+        (sensorModeVal === 'auto' ? ' selected' : '') +
+        '>Auto-detect (Diagnostic check — marks open/0V pin as "No moisture sensor")</option>' +
+        '        <option value="installed"' +
+        (sensorModeVal === 'installed' ? ' selected' : '') +
+        '>Installed (Physical moisture probe wired to ADC pin)</option>' +
+        '        <option value="none"' +
+        (sensorModeVal === 'none' ? ' selected' : '') +
+        '>Not Installed Yet (Always show "No moisture sensor" &amp; suppress chart noise)</option>' +
+        '      </select>' +
+        '    </div>' +
         '  </div>' +
         '  <div class="modal-footer">' +
         '    <label style="display:inline-flex;align-items:center;gap:8px;font-size:12px;color:#334155;cursor:pointer;">' +
@@ -262,6 +277,7 @@
           wet_v: parseFloat(document.getElementById('sf-wet-v').value),
           dry_alert_pct: parseFloat(document.getElementById('sf-dry-alert').value),
           sleep_minutes: parseInt(document.getElementById('sf-sleep-min').value, 10),
+          sensor_mode: document.getElementById('sf-sensor-mode').value,
           active: document.getElementById('sf-active').checked,
           notes: sensorNotesCarry,
         };

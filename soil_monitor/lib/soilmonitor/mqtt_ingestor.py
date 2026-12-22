@@ -158,12 +158,27 @@ class MqttIngestorWorker:
         if voltage is not None:
             voltage = round(voltage, 4)
 
+        raw_sp = data.get("sensor_present")
+        sensor_present: Optional[bool] = None
+        if isinstance(raw_sp, bool):
+            sensor_present = raw_sp
+        elif isinstance(raw_sp, (int, float)):
+            sensor_present = bool(raw_sp)
+        elif isinstance(raw_sp, str) and raw_sp.strip():
+            low_sp = raw_sp.strip().lower()
+            if low_sp in ("false", "0", "no", "none", "absent"):
+                sensor_present = False
+            elif low_sp in ("true", "1", "yes", "present"):
+                sensor_present = True
+
         return {
             "kind": "moisture",
             "device_id": device_id,
             "chip": str(data.get("chip") or "XIAO ESP32-S3").strip(),
             "voltage": voltage,
             "level": str(data.get("level") or "unknown").strip().lower(),
+            "sensor_present": sensor_present,
+            "diag_reason": str(data.get("diag_reason") or "").strip()[:160],
             "source": str(data.get("source") or "mqtt").strip(),
             "rssi_dbm": rssi_dbm,
             "battery_pct": bat_pct,

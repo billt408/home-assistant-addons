@@ -116,7 +116,16 @@
     var sensors = cfg.sensors || [];
     var hiddenNodes = cfg.hiddenNodes || {};
     var visibleSensors = sensors.filter(function (s) {
-      return !hiddenNodes[s.device_id];
+      if (hiddenNodes[s.device_id]) return false;
+      if (
+        cfg.skipNoSensor &&
+        (s.sensor_mode === 'none' ||
+          s.moisture_sensor_present === false ||
+          s.last_level === 'no_sensor')
+      ) {
+        return false;
+      }
+      return true;
     });
     var outerMaxTs = cfg.sharedMaxTs;
     var outerMinTs = outerMaxTs - cfg.hours * 3600;
@@ -131,7 +140,14 @@
     var rawSeriesList = visibleSensors
       .map(function (s) {
         var pts = (cfg.historyByDevice[s.device_id] || []).filter(function (p) {
-          return p && p[fieldKey] !== null && p[fieldKey] !== undefined;
+          if (!p || p[fieldKey] === null || p[fieldKey] === undefined) return false;
+          if (cfg.skipNoSensor) {
+            var pl = String(p.level || '').toLowerCase();
+            if (pl === 'no_sensor' || pl === 'fault' || pl === 'no moisture sensor') {
+              return false;
+            }
+          }
+          return true;
         });
         return {
           sensor: s,
@@ -654,6 +670,15 @@
                   : '--') +
                 '</span>'
               : '';
+            var noSensorTag =
+              !opts.showBatteryBadge &&
+              (s.sensor_mode === 'none' ||
+                s.moisture_sensor_present === false ||
+                s.last_level === 'no_sensor')
+                ? '<span class="legend-tag-nosensor" title="' +
+                  escapeHtml(s.diag_reason || 'No physical moisture probe detected') +
+                  '">No sensor</span>'
+                : '';
             return (
               '<button type="button" data-device-id="' +
               escapeHtml(s.device_id) +
@@ -665,6 +690,7 @@
               escapeHtml(s.friendly_name) +
               '</span>' +
               extraBat +
+              noSensorTag +
               '</button>'
             );
           })
