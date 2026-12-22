@@ -522,7 +522,7 @@ class SoilWebServer:
 
     async def handle_docs(self, _request: web.Request) -> web.Response:
         docs: list[dict[str, str]] = []
-        for candidate in ("DOCS.md", "README.md"):
+        for candidate in ("README.md", "DOCS.md"):
             fp = _cfg.APP_ROOT / candidate
             if fp.is_file():
                 docs.append({"id": candidate, "title": candidate, "content": fp.read_text(encoding="utf-8", errors="replace")})

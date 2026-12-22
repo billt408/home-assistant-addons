@@ -382,34 +382,407 @@
       docsBackdrop.innerHTML = '';
     }
 
+    function formatMdInlineSafe(raw) {
+      var s = escapeHtml(raw);
+      s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      s = s.replace(/`([^`]+)`/g, '<code class="docs-inline-code">$1</code>');
+      s = s.replace(/\[([^\]]+)\]\(([^)]+)\)/g, function (_m, label, href) {
+        if (String(href).indexOf('http') === 0) {
+          return '<a href="' + href + '" target="_blank" rel="noreferrer" class="docs-link">' + label + '</a>';
+        }
+        return '<span class="docs-link">' + label + '</span>';
+      });
+      return s;
+    }
+
+    function renderMarkdownSafe(mdText) {
+      var lines = String(mdText || '').replace(/\r\n/g, '\n').split('\n');
+      var html = [];
+      var i = 0;
+
+      while (i < lines.length) {
+        var line = lines[i];
+        var trimmed = line.trim();
+        if (!trimmed) {
+          i++;
+          continue;
+        }
+        if (trimmed.indexOf('```') === 0) {
+          var lang = trimmed.slice(3).trim() || 'text';
+          var codeLines = [];
+          i++;
+          while (i < lines.length && lines[i].trim().indexOf('```') !== 0) {
+            codeLines.push(lines[i]);
+            i++;
+          }
+          if (i < lines.length) i++;
+          html.push(
+            '<div class="docs-code-wrap"><div class="docs-code-hdr">' +
+              escapeHtml(lang.toUpperCase()) +
+              '</div><pre class="dark-pre"><code>' +
+              escapeHtml(codeLines.join('\n')) +
+              '</code></pre></div>'
+          );
+          continue;
+        }
+        if (/^(-{3,}|\*{3,})$/.test(trimmed)) {
+          html.push('<hr class="docs-hr" />');
+          i++;
+          continue;
+        }
+        var hm = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+        if (hm) {
+          var lvl = Math.min(4, hm[1].length);
+          html.push('<h' + lvl + ' class="docs-h' + lvl + '">' + formatMdInlineSafe(hm[2]) + '</h' + lvl + '>');
+          i++;
+          continue;
+        }
+        if (trimmed.charAt(0) === '>') {
+          var qLines = [];
+          while (i < lines.length && lines[i].trim().charAt(0) === '>') {
+            qLines.push(lines[i].trim().replace(/^>\s?/, ''));
+            i++;
+          }
+          html.push('<blockquote class="docs-bq">' + qLines.map(formatMdInlineSafe).join('<br/>') + '</blockquote>');
+          continue;
+        }
+        if (trimmed.indexOf('|') !== -1 && i + 1 < lines.length && /^\|?[\s:|-]+\|?$/.test(lines[i + 1].trim())) {
+          var splitRow = function (r) {
+            return r.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(function (c) { return c.trim(); });
+          };
+          var headers = splitRow(lines[i]);
+          i += 2;
+          var rows = [];
+          while (i < lines.length && lines[i].trim().indexOf('|') !== -1 && lines[i].trim() !== '') {
+            rows.push(splitRow(lines[i]));
+            i++;
+          }
+          var tbl = '<div class="docs-table-wrap"><table class="docs-table"><thead><tr>' +
+            headers.map(function (h) { return '<th>' + formatMdInlineSafe(h) + '</th>'; }).join('') +
+            '</tr></thead><tbody>' +
+            rows.map(function (row) {
+              return '<tr>' + headers.map(function (_h, idx) { return '<td>' + formatMdInlineSafe(row[idx] || '') + '</td>'; }).join('') + '</tr>';
+            }).join('') +
+            '</tbody></table></div>';
+          html.push(tbl);
+          continue;
+        }
+        if (/^([-*+]|\d+\.)\s+/.test(trimmed)) {
+          var ordered = /^\d+\.\s+/.test(trimmed);
+          var items = [];
+          while (i < lines.length) {
+            var cur = lines[i].trim();
+            if (ordered && /^\d+\.\s+/.test(cur)) {
+              items.push(cur.replace(/^\d+\.\s+/, ''));
+              i++;
+            } else if (!ordered && /^[-*+]\s+/.test(cur)) {
+              items.push(cur.replace(/^[-*+]\s+/, ''));
+              i++;
+            } else {
+              break;
+            }
+          }
+          var tag = ordered ? 'ol' : 'ul';
+          html.push(
+            '<' + tag + ' class="docs-list">' +
+              items.map(function (it) { return '<li>' + formatMdInlineSafe(it) + '</li>'; }).join('') +
+              '</' + tag + '>'
+          );
+          continue;
+        }
+        var pLines = [];
+        while (i < lines.length) {
+          var pcur = lines[i].trim();
+          if (!pcur || pcur.indexOf('```') === 0 || pcur.charAt(0) === '#' || pcur.charAt(0) === '>' || /^([-*+]|\d+\.)\s+/.test(pcur) || /^(-{3,}|\*{3,})$/.test(pcur)) {
+            break;
+          }
+          pLines.push(pcur);
+          i++;
+        }
+        html.push('<p class="docs-p">' + formatMdInlineSafe(pLines.join(' ')) + '</p>');
+      }
+      return html.join('\n');
+    }
+
+    function buildAddonTopologySvg(flowFilter) {
+      var op = function (layer) {
+        return flowFilter === 'all' || flowFilter === layer ? '1' : '0.16';
+      };
+      return (
+        '<svg viewBox="0 0 1160 610" class="topo-svg" role="img" aria-label="NUC, Pi 4B, NAS, and ESP32 Network Topology">' +
+        '<defs>' +
+        '  <pattern id="addon-topo-grid" width="24" height="24" patternUnits="userSpaceOnUse">' +
+        '    <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#e2e8f0" stroke-width="0.7"></path>' +
+        '  </pattern>' +
+        '  <marker id="ar-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#0e7490"></path></marker>' +
+        '  <marker id="ar-em" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#047857"></path></marker>' +
+        '  <marker id="ar-am" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="#b45309"></path></marker>' +
+        '</defs>' +
+        '<rect x="0" y="0" width="1160" height="610" fill="url(#addon-topo-grid)"></rect>' +
+        '<g opacity="' + op('build') + '">' +
+        '  <path d="M 356 125 L 420 125" fill="none" stroke="#0e7490" stroke-width="2.4" marker-start="url(#ar-cyan)" marker-end="url(#ar-cyan)"></path>' +
+        '  <rect x="362" y="98" width="52" height="18" rx="4" fill="#ecfeff" stroke="#a5f3fc"></rect>' +
+        '  <text x="388" y="111" text-anchor="middle" font-size="9.5" font-weight="700" fill="#155e75" font-family="monospace">SSH :22</text>' +
+        '  <path d="M 356 205 L 420 205" fill="none" stroke="#0e7490" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#ar-cyan)"></path>' +
+        '  <rect x="360" y="213" width="56" height="18" rx="4" fill="#ecfeff" stroke="#a5f3fc"></rect>' +
+        '  <text x="388" y="226" text-anchor="middle" font-size="9" font-weight="700" fill="#155e75" font-family="monospace">SFTP .bin</text>' +
+        '  <path d="M 356 410 L 420 410" fill="none" stroke="#475569" stroke-width="1.8" stroke-dasharray="4 3"></path>' +
+        '  <rect x="360" y="386" width="56" height="18" rx="4" fill="#f1f5f9" stroke="#cbd5e1"></rect>' +
+        '  <text x="388" y="398" text-anchor="middle" font-size="9" font-weight="700" fill="#334155" font-family="monospace">SMB :445</text>' +
+        '</g>' +
+        '<g opacity="' + op('mqtt') + '">' +
+        '  <path d="M 756 120 L 830 96" fill="none" stroke="#047857" stroke-width="2.2" marker-start="url(#ar-em)" marker-end="url(#ar-em)"></path>' +
+        '  <path d="M 756 205 L 830 228" fill="none" stroke="#047857" stroke-width="2.2" marker-start="url(#ar-em)" marker-end="url(#ar-em)"></path>' +
+        '  <path d="M 756 270 L 830 356" fill="none" stroke="#047857" stroke-width="2.2" marker-start="url(#ar-em)" marker-end="url(#ar-em)"></path>' +
+        '  <path d="M 756 320 L 830 486" fill="none" stroke="#047857" stroke-width="1.8" stroke-dasharray="5 3"></path>' +
+        '  <rect x="762" y="138" width="64" height="30" rx="4" fill="#ecfdf5" stroke="#a7f3d0"></rect>' +
+        '  <text x="794" y="150" text-anchor="middle" font-size="9" font-weight="700" fill="#065f46" font-family="monospace">MQTT 1883</text>' +
+        '  <text x="794" y="162" text-anchor="middle" font-size="8.5" fill="#047857" font-family="monospace">API 6053</text>' +
+        '</g>' +
+        '<g opacity="' + op('flash') + '">' +
+        '  <path d="M 756 462 C 792 462, 792 505, 830 505" fill="none" stroke="#b45309" stroke-width="2.3" marker-end="url(#ar-am)"></path>' +
+        '  <path d="M 756 442 C 792 442, 792 128, 830 128" fill="none" stroke="#b45309" stroke-width="1.7" stroke-dasharray="6 3" marker-end="url(#ar-am)"></path>' +
+        '  <rect x="760" y="408" width="66" height="30" rx="4" fill="#fffbeb" stroke="#fde68a"></rect>' +
+        '  <text x="793" y="420" text-anchor="middle" font-size="9" font-weight="700" fill="#92400e" font-family="monospace">USB ACM*</text>' +
+        '  <text x="793" y="432" text-anchor="middle" font-size="8.5" fill="#b45309" font-family="monospace">OTA :3232</text>' +
+        '</g>' +
+        /* NUC */
+        '<rect x="26" y="30" width="330" height="252" rx="10" fill="#ffffff" stroke="#0f172a" stroke-width="1.6"></rect>' +
+        '<rect x="26" y="30" width="330" height="44" rx="10" fill="#0f172a"></rect><rect x="26" y="60" width="330" height="14" fill="#0f172a"></rect>' +
+        '<text x="42" y="51" font-size="13" font-weight="700" fill="#ffffff">Workstation / Build Host (NUC)</text>' +
+        '<text x="42" y="66" font-size="9.5" fill="#94a3b8" font-family="monospace">&lt;nuc-host&gt;.local · &lt;NUC_LAN_IP&gt; · RHEL 9.x x86_64</text>' +
+        '<rect x="40" y="86" width="302" height="54" rx="6" fill="#f8fafc" stroke="#cbd5e1"></rect>' +
+        '<text x="52" y="104" font-size="11" font-weight="600" fill="#0f172a">Remote ESPHome Build Cache</text>' +
+        '<text x="52" y="120" font-size="9.5" fill="#475569" font-family="monospace">~/.cache/soilmonitor-esphome (venv + PIO)</text>' +
+        '<text x="52" y="133" font-size="9.5" fill="#0e7490" font-family="monospace">Multi-core compile -&gt; .bin return via SFTP</text>' +
+        '<rect x="40" y="150" width="302" height="58" rx="6" fill="#f8fafc" stroke="#cbd5e1"></rect>' +
+        '<text x="52" y="168" font-size="11" font-weight="600" fill="#0f172a">Bash Automation &amp; Containers</text>' +
+        '<text x="52" y="184" font-size="9.5" fill="#475569" font-family="monospace">sh/getlatest.sh [--haupdate] [--full]</text>' +
+        '<text x="52" y="197" font-size="9.5" fill="#475569" font-family="monospace">sh/build_and_package.sh [rhel|windows|both]</text>' +
+        '<rect x="40" y="218" width="302" height="50" rx="6" fill="#f8fafc" stroke="#cbd5e1"></rect>' +
+        '<text x="52" y="236" font-size="11" font-weight="600" fill="#0f172a">Optional Tools &amp; Discovery</text>' +
+        '<text x="52" y="253" font-size="9.5" fill="#475569" font-family="monospace">ESPHome :6052 · MQTT Explorer · avahi 5353/udp</text>' +
+        /* NAS */
+        '<rect x="26" y="356" width="330" height="106" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"></rect>' +
+        '<rect x="26" y="356" width="330" height="38" rx="10" fill="#334155"></rect><rect x="26" y="382" width="330" height="12" fill="#334155"></rect>' +
+        '<text x="42" y="376" font-size="12" font-weight="700" fill="#ffffff">Optional NAS Archive</text>' +
+        '<text x="42" y="390" font-size="9.5" fill="#cbd5e1" font-family="monospace">&lt;nas-host&gt;.local · &lt;NAS_LAN_IP&gt; · SMB :445</text>' +
+        '<text x="42" y="418" font-size="10.5" font-weight="600" fill="#0f172a">Factory Firmware &amp; Backup Archive</text>' +
+        '<text x="42" y="438" font-size="9.5" fill="#475569" font-family="monospace">//&lt;NAS_LAN_IP&gt;/&lt;share&gt; (mounted on demand)</text>' +
+        /* Pi 4B */
+        '<rect x="420" y="30" width="336" height="482" rx="10" fill="#ffffff" stroke="#0e7490" stroke-width="2"></rect>' +
+        '<rect x="420" y="30" width="336" height="44" rx="10" fill="#0e7490"></rect><rect x="420" y="60" width="336" height="14" fill="#0e7490"></rect>' +
+        '<text x="436" y="51" font-size="13" font-weight="700" fill="#ffffff">Raspberry Pi 4B — HA Edge Hub</text>' +
+        '<text x="436" y="66" font-size="9.5" fill="#cffafe" font-family="monospace">homeassistant.local · &lt;PI4B_LAN_IP&gt; · aarch64</text>' +
+        '<rect x="434" y="86" width="308" height="60" rx="6" fill="#f8fafc" stroke="#cbd5e1"></rect>' +
+        '<text x="446" y="105" font-size="11" font-weight="600" fill="#0f172a">Home Assistant Core + Supervisor</text>' +
+        '<text x="446" y="121" font-size="9.5" fill="#475569" font-family="monospace">UI/Ingress :8123 · ESPHome API :6053</text>' +
+        '<text x="446" y="135" font-size="9.5" fill="#475569" font-family="monospace">ha backups new / ha apps update</text>' +
+        '<rect x="434" y="156" width="308" height="56" rx="6" fill="#ecfdf5" stroke="#a7f3d0"></rect>' +
+        '<text x="446" y="175" font-size="11" font-weight="600" fill="#064e3b">Mosquitto MQTT Broker (core-mosquitto)</text>' +
+        '<text x="446" y="191" font-size="9.5" fill="#065f46" font-family="monospace">TCP :1883 · &lt;topic_prefix&gt;/+/moisture|battery|signal</text>' +
+        '<text x="446" y="203" font-size="9" fill="#047857" font-family="monospace">Commands: deep_sleep · sleep_now · rssi_request</text>' +
+        '<rect x="434" y="222" width="308" height="196" rx="6" fill="#ecfeff" stroke="#67e8f9"></rect>' +
+        '<text x="446" y="241" font-size="11.5" font-weight="700" fill="#164e63">Yard Soil Monitor Add-on (:7124 / Ingress)</text>' +
+        '<text x="446" y="256" font-size="9.5" fill="#0e7490" font-family="monospace">run.sh (bashio + exit 75) -&gt; main.py (aiohttp)</text>' +
+        '<rect x="446" y="266" width="138" height="48" rx="5" fill="#ffffff" stroke="#a5f3fc"></rect>' +
+        '<text x="454" y="282" font-size="10" font-weight="600" fill="#0f172a">MQTT_INGESTOR</text>' +
+        '<text x="454" y="296" font-size="9" fill="#475569" font-family="monospace">no_sensor filter</text>' +
+        '<rect x="592" y="266" width="138" height="48" rx="5" fill="#ffffff" stroke="#a5f3fc"></rect>' +
+        '<text x="600" y="282" font-size="10" font-weight="600" fill="#0f172a">STORAGE_WORKER</text>' +
+        '<text x="600" y="296" font-size="9" fill="#475569" font-family="monospace">SQLite WAL + parms</text>' +
+        '<rect x="446" y="322" width="138" height="42" rx="5" fill="#ffffff" stroke="#a5f3fc"></rect>' +
+        '<text x="454" y="338" font-size="10" font-weight="600" fill="#0f172a">ANALYTICS_POOL</text>' +
+        '<text x="454" y="352" font-size="9" fill="#475569" font-family="monospace">Slopes &amp; irrigation</text>' +
+        '<rect x="592" y="322" width="138" height="42" rx="5" fill="#ffffff" stroke="#a5f3fc"></rect>' +
+        '<text x="600" y="338" font-size="10" font-weight="600" fill="#0f172a">SMS_ALERTER</text>' +
+        '<text x="600" y="352" font-size="9" fill="#475569" font-family="monospace">Twilio/SMTP/Hook</text>' +
+        '<rect x="446" y="372" width="284" height="36" rx="5" fill="#ffffff" stroke="#a5f3fc"></rect>' +
+        '<text x="454" y="388" font-size="10" font-weight="600" fill="#0f172a">ESPHOME_FLASHER (/opt/esphome-venv)</text>' +
+        '<text x="454" y="401" font-size="9" fill="#0e7490" font-family="monospace">Local (-j1) or SSH Offload -&gt; /data/esphome/bins</text>' +
+        '<rect x="434" y="428" width="308" height="70" rx="6" fill="#fffbeb" stroke="#fde68a"></rect>' +
+        '<text x="446" y="447" font-size="11" font-weight="600" fill="#92400e">Pi 4B USB-C Serial Host (uart: true)</text>' +
+        '<text x="446" y="464" font-size="9.5" fill="#78350f" font-family="monospace">/dev/ttyACM* · /dev/ttyUSB* (921600 baud)</text>' +
+        '<text x="446" y="480" font-size="9.5" fill="#92400e" font-family="monospace">Direct USB flash + Wi-Fi OTA (:3232)</text>' +
+        /* ESP32 Fleet */
+        '<rect x="830" y="30" width="304" height="114" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"></rect>' +
+        '<rect x="830" y="30" width="304" height="34" rx="10" fill="#047857"></rect><rect x="830" y="50" width="304" height="14" fill="#047857"></rect>' +
+        '<text x="844" y="50" font-size="11.5" font-weight="700" fill="#ffffff">Deep-Sleep Soil Node (XIAO S3)</text>' +
+        '<text x="844" y="79" font-size="9.5" fill="#475569" font-family="monospace">&lt;soil-node-s3&gt;.local · 2.4GHz Wi-Fi</text>' +
+        '<text x="844" y="96" font-size="10" fill="#0f172a">Soil v1.2 (GPIO1) + opt. LiPo divider (A1)</text>' +
+        '<text x="844" y="114" font-size="9.5" fill="#047857" font-family="monospace">MQTT :1883 · API :6053 · OTA :3232</text>' +
+        '<rect x="830" y="160" width="304" height="114" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"></rect>' +
+        '<rect x="830" y="160" width="304" height="34" rx="10" fill="#0f766e"></rect><rect x="830" y="180" width="304" height="14" fill="#0f766e"></rect>' +
+        '<text x="844" y="180" font-size="11.5" font-weight="700" fill="#ffffff">Deep-Sleep Soil Node (XIAO C3)</text>' +
+        '<text x="844" y="209" font-size="9.5" fill="#475569" font-family="monospace">&lt;soil-node-c3&gt;.local · RISC-V 160 MHz</text>' +
+        '<text x="844" y="226" font-size="10" fill="#0f172a">Soil v1.2 (GPIO2) + open-pin no_sensor check</text>' +
+        '<text x="844" y="244" font-size="9.5" fill="#0f766e" font-family="monospace">MQTT :1883 · API :6053 · OTA :3232</text>' +
+        '<rect x="830" y="290" width="304" height="122" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"></rect>' +
+        '<rect x="830" y="290" width="304" height="34" rx="10" fill="#0369a1"></rect><rect x="830" y="310" width="304" height="14" fill="#0369a1"></rect>' +
+        '<text x="844" y="310" font-size="11.5" font-weight="700" fill="#ffffff">Multi-Sensor Node (S3 + Grove)</text>' +
+        '<text x="844" y="339" font-size="9.5" fill="#475569" font-family="monospace">&lt;multi-sensor-node&gt;.local · Always-On</text>' +
+        '<text x="844" y="356" font-size="10" fill="#0f172a">AHT20 (I2C 0x38) + Soil ADC + PIR (GPIO3)</text>' +
+        '<text x="844" y="374" font-size="9.5" fill="#0369a1" font-family="monospace">MQTT /moisture &amp; /motion · API :6053</text>' +
+        '<rect x="830" y="428" width="304" height="114" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"></rect>' +
+        '<rect x="830" y="428" width="304" height="34" rx="10" fill="#475569"></rect><rect x="830" y="448" width="304" height="14" fill="#475569"></rect>' +
+        '<text x="844" y="448" font-size="11.5" font-weight="700" fill="#ffffff">Camera / Aux Node (S3 Sense / OLED)</text>' +
+        '<text x="844" y="477" font-size="9.5" fill="#475569" font-family="monospace">&lt;camera-node&gt;.local · 8MB PSRAM</text>' +
+        '<text x="844" y="494" font-size="10" fill="#0f172a">Camera (:8080/:8081) or SSD1306 OLED (0x3C)</text>' +
+        '<text x="844" y="512" font-size="9.5" fill="#334155" font-family="monospace">USB /dev/ttyACM0 · API :6053 · Web :80</text>' +
+        /* Legend */
+        '<rect x="26" y="534" width="730" height="54" rx="8" fill="#ffffff" stroke="#cbd5e1"></rect>' +
+        '<line x1="42" y1="561" x2="72" y2="561" stroke="#047857" stroke-width="2.5"></line>' +
+        '<text x="80" y="565" font-size="10" fill="#334155">MQTT (:1883) &amp; HA API (:6053)</text>' +
+        '<line x1="255" y1="561" x2="285" y2="561" stroke="#0e7490" stroke-width="2.5"></line>' +
+        '<text x="293" y="565" font-size="10" fill="#334155">SSH/SFTP (:22) Build &amp; Git</text>' +
+        '<line x1="485" y1="561" x2="515" y2="561" stroke="#b45309" stroke-width="2.5"></line>' +
+        '<text x="523" y="565" font-size="10" fill="#334155">USB (/dev/ttyACM*) &amp; OTA (:3232)</text>' +
+        '</svg>'
+      );
+    }
+
     async function openDocsModal() {
       try {
         var res = await fetch('api/docs');
         var json = await res.json();
-        var combined = (json.docs || [])
-          .map(function (d) {
-            return d.content;
-          })
-          .join('\n\n---\n\n');
-        docsBackdrop.innerHTML =
-          '<div class="modal-panel modal-3xl">' +
-          '  <div class="modal-header">' +
-          '    <h3 id="docs-modal-title" class="modal-title">' +
-          ICON_BOOK +
-          ' Yard Soil Monitor Documentation</h3>' +
-          '    <button type="button" id="docs-modal-close" class="modal-close-btn">' +
-          ICON_X +
-          '</button>' +
-          '  </div>' +
-          '  <pre id="docs-modal-pre" class="docs-pre font-mono"></pre>' +
-          '  <div class="modal-footer-end" style="border-top:none;padding-top:0;">' +
-          '    <button type="button" id="docs-modal-ok" class="btn-primary">Close</button>' +
-          '  </div>' +
-          '</div>';
-        document.getElementById('docs-modal-pre').textContent = combined || 'No documentation files found.';
+        var docsList = (json.docs || []).slice();
+        var activeTab = docsList.length > 0 ? docsList[0].id : 'topology';
+        var topoState = { scale: 1, ox: 0, oy: 0, filter: 'all', dragging: false, sx: 0, sy: 0, baseX: 0, baseY: 0 };
+
+        function renderDocsBody() {
+          var tabsHtml = docsList
+            .map(function (d) {
+              var label = d.id === 'README.md' ? 'Table of Contents (README.md)' : d.id === 'DOCS.md' ? 'Full Reference (DOCS.md)' : d.id;
+              return (
+                '<button type="button" class="docs-tab-btn' +
+                (activeTab === d.id ? ' active' : '') +
+                '" data-doc-tab="' +
+                escapeHtml(d.id) +
+                '">' +
+                escapeHtml(label) +
+                '</button>'
+              );
+            })
+            .join('');
+          tabsHtml +=
+            '<button type="button" class="docs-tab-btn' +
+            (activeTab === 'topology' ? ' active' : '') +
+            '" data-doc-tab="topology">Network Topology (Pan &amp; Zoom)</button>';
+
+          var bodyHtml = '';
+          if (activeTab === 'topology') {
+            bodyHtml =
+              '<div class="topo-toolbar">' +
+              '  <span class="text-slate-600">Drag diagram to pan · Scroll wheel or buttons to zoom</span>' +
+              '  <div class="topo-controls">' +
+              '    <button type="button" class="btn-secondary" data-topo-filter="all">All</button>' +
+              '    <button type="button" class="btn-secondary" data-topo-filter="mqtt">MQTT</button>' +
+              '    <button type="button" class="btn-secondary" data-topo-filter="build">SSH Build</button>' +
+              '    <button type="button" class="btn-secondary" data-topo-filter="flash">USB/OTA</button>' +
+              '    <button type="button" class="btn-secondary" id="topo-zoom-out">-</button>' +
+              '    <span id="topo-zoom-pct" class="font-mono" style="min-width:44px;text-align:center;">100%</span>' +
+              '    <button type="button" class="btn-secondary" id="topo-zoom-in">+</button>' +
+              '    <button type="button" class="btn-secondary" id="topo-zoom-reset">Reset</button>' +
+              '  </div>' +
+              '</div>' +
+              '<div id="topo-viewport" class="topo-viewport">' +
+              '  <div id="topo-transform" class="topo-transform">' +
+              buildAddonTopologySvg(topoState.filter) +
+              '  </div>' +
+              '</div>';
+          } else {
+            var found = docsList.find(function (d) { return d.id === activeTab; }) || docsList[0];
+            bodyHtml =
+              '<div class="docs-md-body">' +
+              (found ? renderMarkdownSafe(found.content) : '<p class="docs-p">No documentation files found.</p>') +
+              '</div>';
+          }
+
+          docsBackdrop.innerHTML =
+            '<div class="modal-panel modal-5xl">' +
+            '  <div class="modal-header">' +
+            '    <h3 id="docs-modal-title" class="modal-title">' +
+            ICON_BOOK +
+            ' Yard Soil Monitor Documentation</h3>' +
+            '    <button type="button" id="docs-modal-close" class="modal-close-btn">' +
+            ICON_X +
+            '</button>' +
+            '  </div>' +
+            '  <div class="docs-tab-strip">' +
+            tabsHtml +
+            '</div>' +
+            bodyHtml +
+            '  <div class="modal-footer-end" style="border-top:none;padding-top:0;">' +
+            '    <button type="button" id="docs-modal-ok" class="btn-primary">Close</button>' +
+            '  </div>' +
+            '</div>';
+
+          document.getElementById('docs-modal-close').addEventListener('click', closeDocsModal);
+          document.getElementById('docs-modal-ok').addEventListener('click', closeDocsModal);
+          Array.prototype.forEach.call(docsBackdrop.querySelectorAll('[data-doc-tab]'), function (btn) {
+            btn.addEventListener('click', function () {
+              activeTab = btn.getAttribute('data-doc-tab') || 'README.md';
+              renderDocsBody();
+            });
+          });
+
+          if (activeTab === 'topology') {
+            var vp = document.getElementById('topo-viewport');
+            var tf = document.getElementById('topo-transform');
+            var pctEl = document.getElementById('topo-zoom-pct');
+            function applyTopoTransform() {
+              if (tf) tf.style.transform = 'translate(' + topoState.ox + 'px,' + topoState.oy + 'px) scale(' + topoState.scale + ')';
+              if (pctEl) pctEl.textContent = Math.round(topoState.scale * 100) + '%';
+            }
+            function zoomBy(factor) {
+              topoState.scale = Math.min(2.75, Math.max(0.55, Number((topoState.scale * factor).toFixed(2))));
+              applyTopoTransform();
+            }
+            if (vp) {
+              vp.addEventListener('wheel', function (ev) {
+                ev.preventDefault();
+                zoomBy(ev.deltaY < 0 ? 1.12 : 0.89);
+              }, { passive: false });
+              vp.addEventListener('pointerdown', function (ev) {
+                vp.setPointerCapture(ev.pointerId);
+                topoState.dragging = true;
+                topoState.sx = ev.clientX;
+                topoState.sy = ev.clientY;
+                topoState.baseX = topoState.ox;
+                topoState.baseY = topoState.oy;
+                vp.classList.add('grabbing');
+              });
+              vp.addEventListener('pointermove', function (ev) {
+                if (!topoState.dragging) return;
+                topoState.ox = topoState.baseX + (ev.clientX - topoState.sx);
+                topoState.oy = topoState.baseY + (ev.clientY - topoState.sy);
+                applyTopoTransform();
+              });
+              vp.addEventListener('pointerup', function () {
+                topoState.dragging = false;
+                vp.classList.remove('grabbing');
+              });
+            }
+            document.getElementById('topo-zoom-in').addEventListener('click', function () { zoomBy(1.18); });
+            document.getElementById('topo-zoom-out').addEventListener('click', function () { zoomBy(0.84); });
+            document.getElementById('topo-zoom-reset').addEventListener('click', function () {
+              topoState.scale = 1;
+              topoState.ox = 0;
+              topoState.oy = 0;
+              applyTopoTransform();
+            });
+            Array.prototype.forEach.call(docsBackdrop.querySelectorAll('[data-topo-filter]'), function (fbtn) {
+              fbtn.addEventListener('click', function () {
+                topoState.filter = fbtn.getAttribute('data-topo-filter') || 'all';
+                if (tf) tf.innerHTML = buildAddonTopologySvg(topoState.filter);
+              });
+            });
+            applyTopoTransform();
+          }
+        }
+
+        renderDocsBody();
         docsBackdrop.classList.remove('hidden');
-        document.getElementById('docs-modal-close').addEventListener('click', closeDocsModal);
-        document.getElementById('docs-modal-ok').addEventListener('click', closeDocsModal);
       } catch (_err) {
         deps.notify('err', 'Could not fetch docs');
       }
