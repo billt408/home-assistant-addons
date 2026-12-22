@@ -1519,7 +1519,14 @@
               } else if (json.job.status === 'error') {
                 deps.notify('err', json.job.error || 'ESPHome job failed');
               }
+              refreshRemoteCardOnly();
               refreshFlashSecretsAndDevices();
+              if (
+                json.job.build_host === 'remote' ||
+                (flashState.buildHost === 'remote' && json.job.mode !== 'upload_only')
+              ) {
+                probeRemoteHostSilently();
+              }
             }
           }
         } catch (_err) {
@@ -1530,6 +1537,39 @@
       }, 1000);
     }
 
+    async function probeRemoteHostSilently() {
+      if (!flashState.open) return;
+      var rc = flashState.remoteConfig || {};
+      var hasCred =
+        rc.auth_mode === 'ssh_key'
+          ? !!String(rc.ssh_private_key || '').trim()
+          : !!String(rc.password || '');
+      if (!String(rc.host || '').trim() || !String(rc.username || '').trim() || !hasCred) {
+        return;
+      }
+      if (flashState.remoteBusy) return;
+      flashState.remoteBusy = true;
+      refreshRemoteCardOnly();
+      try {
+        var res = await fetch('api/esphome/remote-test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(buildRemoteHostPayload()),
+        });
+        var json = await res.json();
+        if (res.ok && json.remote) {
+          flashState.remoteProbe = json.remote;
+        }
+      } catch (_err) {
+        // Silent background cache probe on job finish / modal open
+      } finally {
+        flashState.remoteBusy = false;
+        if (flashState.open) {
+          refreshRemoteCardOnly();
+        }
+      }
+    }
+
     async function refreshFlashSecretsAndDevices() {
       try {
         var res = await fetch('api/esphome/state');
@@ -1538,6 +1578,12 @@
         flashState.savedDevices = Array.isArray(json.devices) ? json.devices : [];
         if (Array.isArray(json.cached_bins)) {
           flashState.cachedBins = json.cached_bins;
+          var binWrap = document.getElementById('flash-cached-bin-wrap');
+          if (binWrap) {
+            var nextBinHtml = buildFlashBinBadgeHtml();
+            binWrap.innerHTML = nextBinHtml;
+            binWrap.classList.toggle('hidden', !nextBinHtml);
+          }
         }
         if (json.cache) {
           flashState.cache = json.cache;
@@ -1698,6 +1744,9 @@
         if (json.cache) {
           flashState.cache = json.cache;
         }
+        if (scope === 'build' || scope === 'all') {
+          flashState.cachedBins = [];
+        }
         flashState.confirmCleanScope = '';
         var label =
           scope === 'all'
@@ -1831,7 +1880,9 @@
         var json = await res.json();
         if (res.ok && json.job) {
           flashState.activeJob = json.job;
+          stopFlashPoll();
           updateFlashJobConsoleOnly();
+          refreshRemoteCardOnly();
         }
       } catch (_err) {
         deps.notify('err', 'Cancel request failed');
@@ -2237,6 +2288,76 @@
       );
     }
 
+    function buildFlashBinBadgeHtml() {
+      var curNode = extractYamlNodeName(flashState.deviceYaml) || filenameStem(flashState.filename);
+      var binMatch = flashState.cachedBins.find(function (b) {
+        return b.node === curNode;
+      });
+      if (!binMatch) return '';
+      return (
+        '<div style="font-size:11px;color:#047857;font-family:var(--font-mono);align-self:center;">Pre-compiled .bin ready for <strong>' +
+        escapeHtml(binMatch.node) +
+        '</strong> (' +
+        (binMatch.factory_human ? 'factory ' + escapeHtml(binMatch.factory_human) : '') +
+        (binMatch.factory_human && binMatch.ota_human ? ' / ' : '') +
+        (binMatch.ota_human ? 'ota ' + escapeHtml(binMatch.ota_human) : '') +
+        ') — Upload Only flashes directly</div>'
+      );
+    }
+
+    function refreshRemoteCardOnly() {
+      var wrap = document.getElementById('flash-remote-card-wrap');
+      if (!wrap) return;
+      syncFlashInputsToState();
+      var running = !!(flashState.activeJob && flashState.activeJob.status === 'running');
+      wrap.innerHTML = buildRemoteConfigCardHtml(running);
+      var sshKeyArea = document.getElementById('flash-remote-ssh-key');
+      if (sshKeyArea) sshKeyArea.value = flashState.remoteConfig.ssh_private_key || '';
+      bindRemoteCardEvents();
+    }
+
+    function bindRemoteCardEvents() {
+      var wrap = document.getElementById('flash-remote-card-wrap');
+      if (!wrap) return;
+      wrap.querySelectorAll('button[data-remote-auth-mode]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          syncFlashInputsToState();
+          flashState.remoteConfig.auth_mode =
+            btn.getAttribute('data-remote-auth-mode') === 'ssh_key' ? 'ssh_key' : 'password';
+          renderFlashModal();
+        });
+      });
+
+      var remoteTestBtn = document.getElementById('flash-remote-test-btn');
+      if (remoteTestBtn) remoteTestBtn.addEventListener('click', testRemoteBuildHost);
+      var remoteSaveBtn = document.getElementById('flash-remote-save-btn');
+      if (remoteSaveBtn) remoteSaveBtn.addEventListener('click', saveRemoteBuildConfig);
+
+      wrap.querySelectorAll('button[data-remote-clean]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          syncFlashInputsToState();
+          flashState.confirmRemoteCleanScope = btn.getAttribute('data-remote-clean') || 'builds';
+          renderFlashModal();
+        });
+      });
+      var rConfirmBtn = document.getElementById('flash-remote-clean-confirm-btn');
+      if (rConfirmBtn) {
+        rConfirmBtn.addEventListener('click', function () {
+          if (flashState.confirmRemoteCleanScope) {
+            executeRemoteCacheClean(flashState.confirmRemoteCleanScope);
+          }
+        });
+      }
+      var rCancelBtn = document.getElementById('flash-remote-clean-cancel-btn');
+      if (rCancelBtn) {
+        rCancelBtn.addEventListener('click', function () {
+          syncFlashInputsToState();
+          flashState.confirmRemoteCleanScope = '';
+          renderFlashModal();
+        });
+      }
+    }
+
     function renderFlashModal() {
       if (!flashState.open) return;
       var job = flashState.activeJob;
@@ -2297,19 +2418,13 @@
         ? '<div class="alert-box-rose">' + escapeHtml(flashState.errorMsg) + '</div>'
         : '';
 
-      var curNode = extractYamlNodeName(flashState.deviceYaml) || filenameStem(flashState.filename);
-      var binMatch = flashState.cachedBins.find(function (b) {
-        return b.node === curNode;
-      });
-      var binBadgeHtml = binMatch
-        ? '<div style="font-size:11px;color:#047857;font-family:var(--font-mono);align-self:center;">Pre-compiled .bin ready for <strong>' +
-          escapeHtml(binMatch.node) +
-          '</strong> (' +
-          (binMatch.factory_human ? 'factory ' + escapeHtml(binMatch.factory_human) : '') +
-          (binMatch.factory_human && binMatch.ota_human ? ' / ' : '') +
-          (binMatch.ota_human ? 'ota ' + escapeHtml(binMatch.ota_human) : '') +
-          ') — Upload Only flashes directly</div>'
-        : '';
+      var binHtml = buildFlashBinBadgeHtml();
+      var binBadgeHtml =
+        '<div id="flash-cached-bin-wrap"' +
+        (binHtml ? '' : ' class="hidden"') +
+        ' style="align-self:center;">' +
+        binHtml +
+        '</div>';
 
       flashBackdrop.innerHTML =
         '<div class="modal-panel modal-6xl">' +
@@ -2370,7 +2485,9 @@
             '    </div>') +
         binBadgeHtml +
         '  </div>' +
+        '  <div id="flash-remote-card-wrap">' +
         buildRemoteConfigCardHtml(running) +
+        '</div>' +
         '  <div class="flash-grid-2">' +
         '    <div class="flash-editor-col">' +
         '      <div class="flash-editor-hdr">' +
@@ -2476,46 +2593,13 @@
           flashState.buildHost = btn.getAttribute('data-flash-build-host') || 'local';
           flashState.errorMsg = '';
           renderFlashModal();
-        });
-      });
-
-      flashBackdrop.querySelectorAll('button[data-remote-auth-mode]').forEach(function (btn) {
-        btn.addEventListener('click', function () {
-          syncFlashInputsToState();
-          flashState.remoteConfig.auth_mode =
-            btn.getAttribute('data-remote-auth-mode') === 'ssh_key' ? 'ssh_key' : 'password';
-          renderFlashModal();
-        });
-      });
-
-      var remoteTestBtn = document.getElementById('flash-remote-test-btn');
-      if (remoteTestBtn) remoteTestBtn.addEventListener('click', testRemoteBuildHost);
-      var remoteSaveBtn = document.getElementById('flash-remote-save-btn');
-      if (remoteSaveBtn) remoteSaveBtn.addEventListener('click', saveRemoteBuildConfig);
-
-      flashBackdrop.querySelectorAll('button[data-remote-clean]').forEach(function (btn) {
-        btn.addEventListener('click', function () {
-          syncFlashInputsToState();
-          flashState.confirmRemoteCleanScope = btn.getAttribute('data-remote-clean') || 'builds';
-          renderFlashModal();
-        });
-      });
-      var rConfirmBtn = document.getElementById('flash-remote-clean-confirm-btn');
-      if (rConfirmBtn) {
-        rConfirmBtn.addEventListener('click', function () {
-          if (flashState.confirmRemoteCleanScope) {
-            executeRemoteCacheClean(flashState.confirmRemoteCleanScope);
+          if (flashState.buildHost === 'remote' && !flashState.remoteProbe) {
+            probeRemoteHostSilently();
           }
         });
-      }
-      var rCancelBtn = document.getElementById('flash-remote-clean-cancel-btn');
-      if (rCancelBtn) {
-        rCancelBtn.addEventListener('click', function () {
-          syncFlashInputsToState();
-          flashState.confirmRemoteCleanScope = '';
-          renderFlashModal();
-        });
-      }
+      });
+
+      bindRemoteCardEvents();
 
       flashBackdrop.querySelectorAll('button[data-flash-target-mode]').forEach(function (btn) {
         btn.addEventListener('click', function () {
@@ -2628,6 +2712,8 @@
         renderFlashModal();
         if (flashState.activeJob && flashState.activeJob.status === 'running') {
           scheduleFlashJobPoll(flashState.activeJob.job_id);
+        } else if (flashState.buildHost === 'remote') {
+          probeRemoteHostSilently();
         }
       } catch (err) {
         deps.notify(
