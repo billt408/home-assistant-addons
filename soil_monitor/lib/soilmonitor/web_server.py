@@ -23,8 +23,10 @@ from lib.soilmonitor.esphome_flasher import (
 from lib.soilmonitor.parms_watcher import (
     ParmsValidationError,
     read_redacted_parms_ini,
+    read_remote_build_config,
     read_sms_alerts_config,
     save_parms_ini_with_secret_preservation,
+    save_remote_build_config,
     save_sms_alerts_config,
 )
 from lib.soilmonitor.sms_alerter import format_dry_alert_message
@@ -76,6 +78,9 @@ class SoilWebServer:
         app.router.add_get("/api/esphome/state", self.handle_esphome_state)
         app.router.add_get("/api/esphome/usb-ports", self.handle_esphome_usb_ports)
         app.router.add_post("/api/esphome/secrets", self.handle_esphome_save_secrets)
+        app.router.add_get("/api/esphome/remote-config", self.handle_esphome_get_remote_config)
+        app.router.add_post("/api/esphome/remote-config", self.handle_esphome_save_remote_config)
+        app.router.add_post("/api/esphome/remote-test", self.handle_esphome_test_remote)
         app.router.add_post("/api/esphome/jobs", self.handle_esphome_start_job)
         app.router.add_get("/api/esphome/jobs/{job_id}", self.handle_esphome_get_job)
         app.router.add_post("/api/esphome/jobs/{job_id}/cancel", self.handle_esphome_cancel_job)
@@ -385,6 +390,51 @@ class SoilWebServer:
             logging.error("ESPHOME_SAVE_SECRETS_ERROR detail=%s", exc)
             return web.json_response({"status": "error", "message": str(exc)}, status=500)
 
+    async def handle_esphome_get_remote_config(self, _request: web.Request) -> web.Response:
+        try:
+            data = await asyncio.to_thread(read_remote_build_config)
+            return web.json_response({"status": "ok", "remote_build": data})
+        except Exception as exc:
+            logging.error("ESPHOME_GET_REMOTE_CONFIG_ERROR detail=%s", exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    async def handle_esphome_save_remote_config(self, request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Expected JSON object.")
+        except Exception as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        try:
+            saved = await asyncio.to_thread(save_remote_build_config, payload)
+            return web.json_response({"status": "ok", "remote_build": saved})
+        except (ParmsValidationError, ValueError) as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        except Exception as exc:
+            logging.error("ESPHOME_SAVE_REMOTE_CONFIG_ERROR detail=%s", exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    async def handle_esphome_test_remote(self, request: web.Request) -> web.Response:
+        payload: Optional[dict] = None
+        try:
+            if request.can_read_body:
+                raw_body = (await request.text()).strip()
+                if raw_body:
+                    parsed = json.loads(raw_body)
+                    if not isinstance(parsed, dict):
+                        raise ValueError("Expected JSON object.")
+                    payload = parsed
+        except Exception as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        try:
+            info = await asyncio.to_thread(self.flasher.test_remote_host, payload)
+            return web.json_response({"status": "ok", "remote": info})
+        except EspHomeValidationError as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        except Exception as exc:
+            logging.warning("ESPHOME_REMOTE_TEST_ERROR detail=%s", exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=502)
+
     async def handle_esphome_start_job(self, request: web.Request) -> web.Response:
         try:
             payload = await request.json()
@@ -393,6 +443,7 @@ class SoilWebServer:
         except Exception as exc:
             return web.json_response({"status": "error", "message": str(exc)}, status=400)
         try:
+            remote_cfg = payload.get("remote_config")
             job = await self.flasher.start_job(
                 mode=str(payload.get("mode") or "compile_and_flash"),
                 filename=str(payload.get("filename") or "moisture4.yaml"),
@@ -400,6 +451,8 @@ class SoilWebServer:
                 secrets_yaml=payload.get("secrets_yaml"),
                 target_device=str(payload.get("target_device") or ""),
                 auto_fill_secrets=bool(payload.get("auto_fill_secrets", True)),
+                build_host=str(payload.get("build_host") or "local"),
+                remote_config=remote_cfg if isinstance(remote_cfg, dict) else None,
             )
             return web.json_response({"status": "ok", "job": job})
         except EspHomeValidationError as exc:
@@ -426,7 +479,9 @@ class SoilWebServer:
 
     async def handle_esphome_clean_cache(self, request: web.Request) -> web.Response:
         scope = "build"
+        target = "local"
         node_name = None
+        remote_cfg: Optional[dict] = None
         try:
             if request.can_read_body:
                 raw_body = (await request.text()).strip()
@@ -434,14 +489,29 @@ class SoilWebServer:
                     payload = json.loads(raw_body)
                     if isinstance(payload, dict):
                         scope = str(payload.get("scope") or "build")
+                        target = str(payload.get("target") or "local").strip().lower()
                         if payload.get("node_name"):
                             node_name = str(payload.get("node_name"))
+                        if isinstance(payload.get("remote_config"), dict):
+                            remote_cfg = payload.get("remote_config")
         except Exception:
             return web.json_response({"status": "error", "message": "Invalid JSON body."}, status=400)
         try:
+            if target == "remote":
+                res = await asyncio.to_thread(
+                    self.flasher.clean_remote_cache,
+                    scope=scope,
+                    override=remote_cfg,
+                )
+                logging.info(
+                    "ESPHOME_REMOTE_CACHE_CLEANED scope=%s freed=%s",
+                    res["scope"],
+                    res["freed_human"],
+                )
+                return web.json_response({"status": "ok", "target": "remote", **res})
             res = await asyncio.to_thread(self.flasher.clean_cache, scope=scope, node_name=node_name)
             logging.info("ESPHOME_CACHE_CLEANED scope=%s freed=%s", res["scope"], res["freed_human"])
-            return web.json_response({"status": "ok", **res})
+            return web.json_response({"status": "ok", "target": "local", **res})
         except EspHomeValidationError as exc:
             return web.json_response({"status": "error", "message": str(exc)}, status=400)
         except RuntimeError as exc:

@@ -14,7 +14,7 @@ import shutil
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-APP_VERSION = "0.1.75"
+APP_VERSION = "0.1.76"
 APP_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = Path(os.getenv("SOIL_DATA_DIR", str(APP_ROOT / "data"))).expanduser()
 PARMS_TEMPLATE_PATH = APP_ROOT / "lib" / "parms.ini"
@@ -74,6 +74,16 @@ SMS_SMTP_USERNAME = ""
 SMS_SMTP_PASSWORD = ""
 SMS_WEBHOOK_URL = ""
 SMS_WEBHOOK_TOKEN = ""
+
+REMOTE_BUILD_ENABLED = False
+REMOTE_BUILD_HOST = ""
+REMOTE_BUILD_PORT = 22
+REMOTE_BUILD_USER = ""
+REMOTE_BUILD_AUTH_MODE = "password"
+REMOTE_BUILD_PASSWORD = ""
+REMOTE_BUILD_SSH_KEY = ""
+REMOTE_BUILD_CACHE_DIR = "~/.cache/soilmonitor-esphome"
+REMOTE_BUILD_CLEAN_SECRETS = True
 
 STARTUP_PARMS_SHA256 = ""
 
@@ -340,6 +350,7 @@ def load_settings(ini_override: str | None = None) -> Path:
     DASHBOARD_POLL_SECONDS = _as_int(_get("dashboard", "poll_seconds", "5"), 5, 2, 60)
 
     _apply_sms_from_parser(parser)
+    _apply_remote_build_from_parser(parser)
 
     STARTUP_PARMS_SHA256 = compute_file_sha256(path)
     return path
@@ -427,6 +438,28 @@ def _apply_sms_from_parser(parser: configparser.ConfigParser) -> None:
     SMS_WEBHOOK_TOKEN = _sget("webhook_token", "")
 
 
+def _apply_remote_build_from_parser(parser: configparser.ConfigParser) -> None:
+    global REMOTE_BUILD_ENABLED, REMOTE_BUILD_HOST, REMOTE_BUILD_PORT, REMOTE_BUILD_USER
+    global REMOTE_BUILD_AUTH_MODE, REMOTE_BUILD_PASSWORD, REMOTE_BUILD_SSH_KEY
+    global REMOTE_BUILD_CACHE_DIR, REMOTE_BUILD_CLEAN_SECRETS
+
+    def _rget(key: str, fallback: str = "") -> str:
+        if parser.has_option("remote_build", key):
+            return _strip_comment(parser.get("remote_build", key, fallback=fallback))
+        return fallback
+
+    REMOTE_BUILD_ENABLED = _as_bool(_rget("enabled", "false"), False)
+    REMOTE_BUILD_HOST = _rget("host", "")
+    REMOTE_BUILD_PORT = _as_int(_rget("port", "22"), 22, 1, 65535)
+    REMOTE_BUILD_USER = _rget("username", "")
+    amode = _rget("auth_mode", "password").strip().lower()
+    REMOTE_BUILD_AUTH_MODE = amode if amode in ("password", "ssh_key") else "password"
+    REMOTE_BUILD_PASSWORD = _rget("password", "")
+    REMOTE_BUILD_SSH_KEY = _rget("ssh_private_key", "").replace("\\n", "\n")
+    REMOTE_BUILD_CACHE_DIR = _rget("cache_dir", "~/.cache/soilmonitor-esphome") or "~/.cache/soilmonitor-esphome"
+    REMOTE_BUILD_CLEAN_SECRETS = _as_bool(_rget("clean_remote_secrets", "true"), True)
+
+
 def reload_sms_settings() -> None:
     """Hot-reload [sms_alerts] from PARMS_PATH and sync STARTUP_PARMS_SHA256 cleanly."""
     global STARTUP_PARMS_SHA256
@@ -434,4 +467,14 @@ def reload_sms_settings() -> None:
     parser = configparser.ConfigParser(inline_comment_prefixes=(";", "#"))
     parser.read(path, encoding="utf-8-sig")
     _apply_sms_from_parser(parser)
+    STARTUP_PARMS_SHA256 = compute_file_sha256(path)
+
+
+def reload_remote_build_settings() -> None:
+    """Hot-reload [remote_build] from PARMS_PATH cleanly without marking restart_required."""
+    global STARTUP_PARMS_SHA256
+    path = ensure_parms_file()
+    parser = configparser.ConfigParser(inline_comment_prefixes=(";", "#"))
+    parser.read(path, encoding="utf-8-sig")
+    _apply_remote_build_from_parser(parser)
     STARTUP_PARMS_SHA256 = compute_file_sha256(path)

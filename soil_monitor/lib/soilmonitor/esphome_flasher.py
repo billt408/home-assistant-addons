@@ -6,11 +6,13 @@ import asyncio
 import base64
 from collections import deque
 from dataclasses import dataclass, field
+import io
 import logging
 import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -30,7 +32,13 @@ try:
 except ImportError:  # pragma: no cover
     serial_list_ports = None  # type: ignore[assignment]
 
+try:
+    import paramiko
+except ImportError:  # pragma: no cover
+    paramiko = None  # type: ignore[assignment]
+
 from lib.soilmonitor import config as _cfg
+from lib.soilmonitor import parms_watcher as _pw
 
 REDACTED_SENTINEL = "<REDACTED>"
 MAX_YAML_BYTES = 512 * 1024
@@ -74,6 +82,20 @@ def _pio_dir() -> Path:
 
 def _esphome_build_cache_dir() -> Path:
     return _esphome_dir() / ".esphome"
+
+
+def _esphome_addon_build_dir() -> Path:
+    return _cfg.DATA_DIR / "build"
+
+
+def _local_bins_dir() -> Path:
+    d = _esphome_dir() / "bins"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _known_hosts_path() -> Path:
+    return _esphome_dir() / "known_hosts"
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -123,24 +145,31 @@ def _clear_directory_contents(directory: Path) -> None:
 
 
 def get_cache_stats() -> dict[str, Any]:
-    build_dir = _esphome_build_cache_dir()
+    dot_esphome = _esphome_build_cache_dir()
+    addon_build = _esphome_addon_build_dir()
+    bins_dir = _local_bins_dir()
     pio_dir = _pio_dir()
-    build_bytes = _dir_size_bytes(build_dir)
+
+    dot_bytes = _dir_size_bytes(dot_esphome)
+    addon_bytes = _dir_size_bytes(addon_build)
+    bins_bytes = _dir_size_bytes(bins_dir)
+    build_bytes = dot_bytes + addon_bytes + bins_bytes
     pio_bytes = _dir_size_bytes(pio_dir)
-    nodes: list[dict[str, Any]] = []
-    build_nodes_root = build_dir / "build"
-    if build_nodes_root.is_dir():
-        for entry in sorted(build_nodes_root.iterdir()):
-            if entry.is_dir():
-                sz = _dir_size_bytes(entry)
-                nodes.append({
-                    "name": entry.name,
-                    "bytes": sz,
-                    "human": format_bytes(sz),
-                })
-        nodes.sort(key=lambda x: x["bytes"], reverse=True)
+
+    node_sizes: dict[str, int] = {}
+    for root in (addon_build, dot_esphome / "build", bins_dir):
+        if root.is_dir():
+            for entry in sorted(root.iterdir()):
+                if entry.is_dir():
+                    sz = _dir_size_bytes(entry)
+                    node_sizes[entry.name] = node_sizes.get(entry.name, 0) + sz
+
+    nodes = [
+        {"name": name, "bytes": sz, "human": format_bytes(sz)}
+        for name, sz in sorted(node_sizes.items(), key=lambda kv: kv[1], reverse=True)
+    ]
     return {
-        "build_cache_dir": str(build_dir),
+        "build_cache_dir": f"{addon_build} + {dot_esphome}",
         "build_cache_bytes": build_bytes,
         "build_cache_human": format_bytes(build_bytes),
         "build_nodes": nodes,
@@ -150,6 +179,86 @@ def get_cache_stats() -> dict[str, Any]:
         "total_bytes": build_bytes + pio_bytes,
         "total_human": format_bytes(build_bytes + pio_bytes),
     }
+
+
+def extract_yaml_node_name(device_yaml: str, fallback_filename: str = "node.yaml") -> str:
+    text = str(device_yaml or "")
+    m = re.search(r"^[ \t]*device_name[ \t]*:[ \t]*[\"']?([A-Za-z0-9._-]+)[\"']?", text, re.MULTILINE)
+    if m and m.group(1):
+        return m.group(1).strip()
+    em = re.search(
+        r"^esphome:\s*(?:\r?\n[ \t]+[^\r\n]*)*?\r?\n[ \t]+name:[ \t]*[\"']?([A-Za-z0-9._-]+)[\"']?",
+        text,
+        re.MULTILINE,
+    )
+    if em and em.group(1) and "${" not in em.group(1):
+        return em.group(1).strip()
+    stem = Path(str(fallback_filename or "node.yaml")).stem.strip()
+    return re.sub(r"[^A-Za-z0-9._-]", "_", stem) or "node"
+
+
+def _prepare_yaml_for_fast_remote(device_yaml: str) -> str:
+    """Remove low-RAM Pi compile_process_limit: 1 cap on remote copy so fast build hosts use all cores."""
+    out_lines: list[str] = []
+    for line in device_yaml.splitlines(keepends=True):
+        if re.match(r"^[ \t]+compile_process_limit\s*:\s*1\s*(?:#.*)?$", line.rstrip("\r\n")):
+            continue
+        out_lines.append(line)
+    return "".join(out_lines)
+
+
+def _find_local_precompiled_bin(node_name: str, *, is_usb: bool) -> Optional[Path]:
+    clean_node = re.sub(r"[^A-Za-z0-9._-]", "", str(node_name or "").strip())
+    if not clean_node:
+        return None
+    preferred_names = (
+        ("firmware.factory.bin", "firmware.bin")
+        if is_usb
+        else ("firmware.ota.bin", "firmware.bin")
+    )
+    search_dirs = [
+        _local_bins_dir() / clean_node,
+        _esphome_addon_build_dir() / clean_node / ".pioenvs" / clean_node,
+        _esphome_build_cache_dir() / "build" / clean_node / ".pioenvs" / clean_node,
+    ]
+    for sdir in search_dirs:
+        if not sdir.is_dir():
+            continue
+        for fname in preferred_names:
+            cand = sdir / fname
+            if cand.is_file() and cand.stat().st_size > 0:
+                return cand
+    return None
+
+
+def list_cached_bins() -> list[dict[str, Any]]:
+    bins_root = _local_bins_dir()
+    out: list[dict[str, Any]] = []
+    if not bins_root.is_dir():
+        return out
+    for node_dir in sorted(bins_root.iterdir()):
+        if not node_dir.is_dir():
+            continue
+        fac = node_dir / "firmware.factory.bin"
+        ota = node_dir / "firmware.ota.bin"
+        fac_ok = fac.is_file() and fac.stat().st_size > 0
+        ota_ok = ota.is_file() and ota.stat().st_size > 0
+        if not (fac_ok or ota_ok):
+            continue
+        newest = max(
+            fac.stat().st_mtime if fac_ok else 0.0,
+            ota.stat().st_mtime if ota_ok else 0.0,
+        )
+        out.append({
+            "node": node_dir.name,
+            "factory_bin": str(fac) if fac_ok else None,
+            "ota_bin": str(ota) if ota_ok else None,
+            "factory_human": format_bytes(fac.stat().st_size) if fac_ok else None,
+            "ota_human": format_bytes(ota.stat().st_size) if ota_ok else None,
+            "updated_ts": int(newest),
+        })
+    out.sort(key=lambda x: x["updated_ts"], reverse=True)
+    return out
 
 
 def _is_secret_key(key_name: str) -> bool:
@@ -829,6 +938,7 @@ class BuildFlashJob:
     mode: str
     filename: str
     target_device: str
+    build_host: str = "local"
     status: str = "running"  # running | ok | error | cancelled
     phase: str = "preparing"  # preparing | compiling | uploading | done | error | cancelled
     started_ts: float = field(default_factory=time.time)
@@ -838,6 +948,7 @@ class BuildFlashJob:
     seeded_secrets: list[str] = field(default_factory=list)
     logs: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_JOB_LOG_LINES))
     process: Optional[asyncio.subprocess.Process] = field(default=None, repr=False)
+    remote_channel: Any = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         end = self.finished_ts if self.finished_ts is not None else time.time()
@@ -846,6 +957,7 @@ class BuildFlashJob:
             "mode": self.mode,
             "filename": self.filename,
             "target_device": self.target_device,
+            "build_host": self.build_host,
             "status": self.status,
             "phase": self.phase,
             "started_ts": int(self.started_ts),
@@ -856,6 +968,207 @@ class BuildFlashJob:
             "seeded_secrets": list(self.seeded_secrets),
             "logs": list(self.logs),
         }
+
+
+def _resolve_remote_settings(override: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    _cfg.ensure_parms_file()
+    _cfg.reload_remote_build_settings()
+    ov = override if isinstance(override, dict) else {}
+
+    host = str(ov.get("host") if ov.get("host") is not None else _cfg.REMOTE_BUILD_HOST).strip()
+    if not host or not _pw._REMOTE_HOST_RE.match(host):
+        raise EspHomeValidationError("Enter a valid remote build host IP or hostname (e.g. 192.168.0.10).")
+
+    username = str(ov.get("username") if ov.get("username") is not None else _cfg.REMOTE_BUILD_USER).strip()
+    if not username or not _pw._REMOTE_USER_RE.match(username):
+        raise EspHomeValidationError("Enter a valid SSH username on the remote build host.")
+
+    try:
+        port = int(ov.get("port") if ov.get("port") is not None else _cfg.REMOTE_BUILD_PORT)
+    except (TypeError, ValueError) as exc:
+        raise EspHomeValidationError("Remote SSH port must be between 1 and 65535.") from exc
+    if not (1 <= port <= 65535):
+        raise EspHomeValidationError("Remote SSH port must be between 1 and 65535.")
+
+    auth_mode = str(ov.get("auth_mode") if ov.get("auth_mode") is not None else _cfg.REMOTE_BUILD_AUTH_MODE).strip().lower()
+    if auth_mode not in ("password", "ssh_key"):
+        auth_mode = "password"
+
+    raw_pw = str(ov.get("password") or "") if "password" in ov else ""
+    password = _cfg.REMOTE_BUILD_PASSWORD if (not raw_pw or raw_pw.strip() == REDACTED_SENTINEL) else raw_pw
+
+    raw_key = str(ov.get("ssh_private_key") or "") if "ssh_private_key" in ov else ""
+    if not raw_key or raw_key.strip() == REDACTED_SENTINEL:
+        ssh_key = _cfg.REMOTE_BUILD_SSH_KEY
+    else:
+        ssh_key = raw_key.replace("\r\n", "\n").replace("\r", "\n").replace("\\n", "\n")
+
+    if auth_mode == "password" and not password:
+        raise EspHomeValidationError("Enter the SSH password for the remote build host (or switch Auth Mode to SSH Key).")
+    if auth_mode == "ssh_key" and not ssh_key.strip():
+        raise EspHomeValidationError("Paste an SSH private key (PEM/OpenSSH format) for the remote build host.")
+
+    cache_dir = str(ov.get("cache_dir") if ov.get("cache_dir") is not None else _cfg.REMOTE_BUILD_CACHE_DIR).strip() or "~/.cache/soilmonitor-esphome"
+    if not _pw._REMOTE_CACHE_RE.match(cache_dir) or ".." in cache_dir:
+        raise EspHomeValidationError("Remote cache directory must be a safe path without spaces or '..'.")
+
+    clean_sec = bool(ov.get("clean_remote_secrets")) if "clean_remote_secrets" in ov else bool(_cfg.REMOTE_BUILD_CLEAN_SECRETS)
+    return {
+        "host": host,
+        "port": port,
+        "username": username,
+        "auth_mode": auth_mode,
+        "password": password,
+        "ssh_private_key": ssh_key,
+        "cache_dir": cache_dir,
+        "clean_remote_secrets": clean_sec,
+    }
+
+
+def _remote_base_sh_expr(cache_dir: str) -> str:
+    clean = str(cache_dir or "~/.cache/soilmonitor-esphome").strip() or "~/.cache/soilmonitor-esphome"
+    if clean == "~":
+        return '"$HOME"'
+    if clean.startswith("~/"):
+        return '"$HOME/' + clean[2:].replace('"', "") + '"'
+    return shlex.quote(clean)
+
+
+def _open_ssh_client(rcfg: dict[str, Any]) -> Any:
+    if paramiko is None:
+        raise RuntimeError(
+            "paramiko is not installed in /opt/venv (add paramiko>=3.5.0 to requirements.txt and rebuild the add-on)."
+        )
+
+    class _TofuKnownHostsPolicy(paramiko.MissingHostKeyPolicy):
+        def __init__(self, kh_path: Path):
+            self._kh_path = kh_path
+
+        def missing_host_key(self, client: Any, hostname: str, key: Any) -> None:
+            client.get_host_keys().add(hostname, key.get_name(), key)
+            try:
+                self._kh_path.parent.mkdir(parents=True, exist_ok=True)
+                client.save_host_keys(str(self._kh_path))
+                os.chmod(self._kh_path, 0o600)
+            except OSError:
+                pass
+
+    kh_path = _known_hosts_path()
+    client = paramiko.SSHClient()
+    if kh_path.is_file():
+        try:
+            client.load_host_keys(str(kh_path))
+        except Exception:
+            pass
+    client.set_missing_host_key_policy(_TofuKnownHostsPolicy(kh_path))
+
+    connect_kwargs: dict[str, Any] = {
+        "hostname": rcfg["host"],
+        "port": int(rcfg["port"]),
+        "username": rcfg["username"],
+        "timeout": 15,
+        "banner_timeout": 15,
+        "auth_timeout": 15,
+        "allow_agent": False,
+        "look_for_keys": False,
+    }
+    if rcfg["auth_mode"] == "ssh_key":
+        key_buf = io.StringIO(rcfg["ssh_private_key"])
+        pkey = None
+        passphrase = rcfg.get("password") or None
+        for cls in (paramiko.Ed25519Key, paramiko.ECDSAKey, paramiko.RSAKey):
+            try:
+                key_buf.seek(0)
+                pkey = cls.from_private_key(key_buf, password=passphrase)
+                break
+            except Exception:
+                continue
+        if pkey is None:
+            raise EspHomeValidationError(
+                "Could not parse SSH private key (supports Ed25519, ECDSA, or RSA PEM/OpenSSH keys)."
+            )
+        connect_kwargs["pkey"] = pkey
+    else:
+        connect_kwargs["password"] = rcfg["password"]
+
+    client.connect(**connect_kwargs)
+    transport = client.get_transport()
+    if transport is not None:
+        transport.set_keepalive(20)
+    return client
+
+
+def _ssh_exec_capture(client: Any, command: str, timeout: int = 30) -> tuple[int, str, str]:
+    _stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
+    out = stdout.read().decode("utf-8", errors="replace")
+    err = stderr.read().decode("utf-8", errors="replace")
+    rc = int(stdout.channel.recv_exit_status())
+    return rc, out, err
+
+
+def _probe_remote_host_sync(rcfg: dict[str, Any]) -> dict[str, Any]:
+    base_expr = _remote_base_sh_expr(rcfg["cache_dir"])
+    probe_cmd = (
+        "sh -c '"
+        f"BASE={base_expr}; "
+        'OS_STR=$(uname -s -m 2>/dev/null || echo unknown); '
+        'CORES=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1); '
+        'RAM_MB=$(free -m 2>/dev/null | awk "/^Mem:/{print \\$2}" || echo 0); '
+        'PY_BIN=""; for p in python3.12 python3.11 python3.10 python3; do '
+        'command -v "$p" >/dev/null 2>&1 && { PY_BIN="$p"; break; }; done; '
+        'VENV_VER=""; [ -f "$BASE/.venv_ver" ] && VENV_VER=$(cat "$BASE/.venv_ver" 2>/dev/null || true); '
+        'VENV_OK=0; [ -x "$BASE/venv/bin/esphome" ] && VENV_OK=1; '
+        'VENV_KB=0; [ -d "$BASE/venv" ] && VENV_KB=$(du -sk "$BASE/venv" 2>/dev/null | cut -f1 || echo 0); '
+        'PIO_KB=0; [ -d "$BASE/platformio" ] && PIO_KB=$(du -sk "$BASE/platformio" 2>/dev/null | cut -f1 || echo 0); '
+        'BLD_KB=0; [ -d "$BASE/config/.esphome" ] && BLD_KB=$(du -sk "$BASE/config/.esphome" 2>/dev/null | cut -f1 || echo 0); '
+        'echo "SOIL_OS=$OS_STR"; '
+        'echo "SOIL_CORES=$CORES"; '
+        'echo "SOIL_RAM_MB=$RAM_MB"; '
+        'echo "SOIL_PY=$PY_BIN"; '
+        'echo "SOIL_BASE=$BASE"; '
+        'echo "SOIL_VENV_OK=$VENV_OK"; '
+        'echo "SOIL_VENV_VER=$VENV_VER"; '
+        'echo "SOIL_VENV_KB=$VENV_KB"; '
+        'echo "SOIL_PIO_KB=$PIO_KB"; '
+        'echo "SOIL_BLD_KB=$BLD_KB"'
+        "'"
+    )
+    client = _open_ssh_client(rcfg)
+    try:
+        rc, out, err = _ssh_exec_capture(client, probe_cmd, timeout=20)
+        if rc != 0:
+            raise RuntimeError(err.strip() or out.strip() or f"Remote probe exited with code {rc}")
+        kv: dict[str, str] = {}
+        for ln in out.splitlines():
+            if "=" in ln and ln.startswith("SOIL_"):
+                k, v = ln.split("=", 1)
+                kv[k.strip()] = v.strip()
+        venv_b = int(kv.get("SOIL_VENV_KB") or 0) * 1024
+        pio_b = int(kv.get("SOIL_PIO_KB") or 0) * 1024
+        bld_b = int(kv.get("SOIL_BLD_KB") or 0) * 1024
+        tot_b = venv_b + pio_b + bld_b
+        return {
+            "host": rcfg["host"],
+            "port": rcfg["port"],
+            "username": rcfg["username"],
+            "os": kv.get("SOIL_OS") or "Linux",
+            "cpu_cores": int(kv.get("SOIL_CORES") or 1),
+            "ram_mb": int(kv.get("SOIL_RAM_MB") or 0),
+            "python_bin": kv.get("SOIL_PY") or "",
+            "remote_base": kv.get("SOIL_BASE") or rcfg["cache_dir"],
+            "esphome_venv_ready": kv.get("SOIL_VENV_OK") == "1",
+            "esphome_venv_version": kv.get("SOIL_VENV_VER") or "",
+            "venv_bytes": venv_b,
+            "venv_human": format_bytes(venv_b),
+            "platformio_bytes": pio_b,
+            "platformio_human": format_bytes(pio_b),
+            "builds_bytes": bld_b,
+            "builds_human": format_bytes(bld_b),
+            "total_bytes": tot_b,
+            "total_human": format_bytes(tot_b),
+        }
+    finally:
+        client.close()
 
 
 class EspHomeFlasherManager:
@@ -919,11 +1232,63 @@ class EspHomeFlasherManager:
             "esphome_dir": str(_esphome_dir()),
             "platformio_dir": str(_pio_dir()),
             "cache": get_cache_stats(),
+            "cached_bins": list_cached_bins(),
+            "remote_build": _pw.read_remote_build_config(),
             "usb_ports": list_usb_ports(),
             "secrets": read_redacted_secrets(),
             "devices": list_saved_device_yamls(),
             "presets": get_builtin_presets(),
             "active_job": active.to_dict() if active else None,
+        }
+
+    def test_remote_host(self, override: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        rcfg = _resolve_remote_settings(override)
+        info = _probe_remote_host_sync(rcfg)
+        info["target_esphome_version"] = self.esphome_version() or "latest"
+        return info
+
+    def clean_remote_cache(
+        self,
+        scope: str = "builds",
+        override: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        if self._active_job_id:
+            cur = self._jobs.get(self._active_job_id)
+            if cur is not None and cur.status == "running":
+                raise RuntimeError(
+                    "Cannot clean remote cache while a build/flash job is running."
+                )
+        clean_scope = str(scope or "builds").strip().lower()
+        if clean_scope not in ("builds", "build", "toolchains", "platformio", "all"):
+            raise EspHomeValidationError("Remote clean scope must be 'builds', 'toolchains', or 'all'.")
+        rcfg = _resolve_remote_settings(override)
+        before = _probe_remote_host_sync(rcfg)
+        base_expr = _remote_base_sh_expr(rcfg["cache_dir"])
+
+        parts: list[str] = [f"BASE={base_expr}"]
+        if clean_scope in ("builds", "build", "all"):
+            parts.append('rm -rf "$BASE/config/.esphome"')
+        if clean_scope in ("toolchains", "platformio", "all"):
+            parts.append('rm -rf "$BASE/platformio"')
+        if clean_scope == "all":
+            parts.append('rm -rf "$BASE/venv" "$BASE/.venv_ver"')
+        cmd = "sh -c " + shlex.quote("; ".join(parts))
+
+        client = _open_ssh_client(rcfg)
+        try:
+            rc, out, err = _ssh_exec_capture(client, cmd, timeout=45)
+            if rc != 0:
+                raise RuntimeError(err.strip() or out.strip() or f"Remote cleanup exited with code {rc}")
+        finally:
+            client.close()
+
+        after = _probe_remote_host_sync(rcfg)
+        freed_bytes = max(0, int(before["total_bytes"]) - int(after["total_bytes"]))
+        return {
+            "scope": clean_scope,
+            "freed_bytes": freed_bytes,
+            "freed_human": format_bytes(freed_bytes),
+            "remote": after,
         }
 
     def clean_cache(self, scope: str = "build", node_name: Optional[str] = None) -> dict[str, Any]:
@@ -942,21 +1307,29 @@ class EspHomeFlasherManager:
         removed: list[str] = []
 
         if clean_scope in ("build", "all"):
-            build_cache = _esphome_build_cache_dir()
+            dot_esphome = _esphome_build_cache_dir()
+            addon_build = _esphome_addon_build_dir()
+            bins_dir = _local_bins_dir()
             clean_node = str(node_name or "").strip()
             if clean_node and clean_scope == "build":
                 if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", clean_node):
                     raise EspHomeValidationError("Invalid node cache name.")
-                nodes_root = (build_cache / "build").resolve()
-                target = (nodes_root / clean_node).resolve()
-                if target.parent != nodes_root:
-                    raise EspHomeValidationError("Invalid node cache path.")
-                if target.is_dir():
-                    shutil.rmtree(target)
-                    removed.append(str(target))
-            elif build_cache.exists():
-                shutil.rmtree(build_cache)
-                removed.append(str(build_cache))
+                for root in (addon_build, dot_esphome / "build", bins_dir):
+                    r_resolved = root.resolve()
+                    target = (r_resolved / clean_node).resolve()
+                    if target.parent != r_resolved:
+                        raise EspHomeValidationError("Invalid node cache path.")
+                    if target.is_dir():
+                        shutil.rmtree(target)
+                        removed.append(str(target))
+            else:
+                for root in (addon_build, dot_esphome):
+                    if root.exists():
+                        shutil.rmtree(root)
+                        removed.append(str(root))
+                if bins_dir.exists():
+                    _clear_directory_contents(bins_dir)
+                    removed.append(str(bins_dir))
 
         if clean_scope in ("toolchains", "all"):
             pio_dir = _pio_dir()
@@ -990,6 +1363,12 @@ class EspHomeFlasherManager:
                 proc.terminate()
             except ProcessLookupError:
                 pass
+        chan = job.remote_channel
+        if chan is not None:
+            try:
+                chan.close()
+            except Exception:
+                pass
         return True
 
     async def start_job(
@@ -1001,6 +1380,8 @@ class EspHomeFlasherManager:
         secrets_yaml: Optional[str] = None,
         target_device: str = "",
         auto_fill_secrets: bool = True,
+        build_host: str = "local",
+        remote_config: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         if self._active_job_id:
             cur = self._jobs.get(self._active_job_id)
@@ -1019,8 +1400,13 @@ class EspHomeFlasherManager:
         if clean_mode not in ("compile_and_flash", "compile_only", "upload_only"):
             raise EspHomeValidationError("mode must be compile_and_flash, compile_only, or upload_only")
 
+        clean_host = str(build_host or "local").strip().lower()
+        if clean_host not in ("local", "remote"):
+            raise EspHomeValidationError("build_host must be 'local' or 'remote'")
+
         clean_file = sanitize_device_filename(filename)
         validate_yaml_text(device_yaml, label=clean_file, require_mapping=True)
+        node_name = extract_yaml_node_name(device_yaml, clean_file)
 
         target = str(target_device or "").strip()
         if clean_mode in ("compile_and_flash", "upload_only"):
@@ -1032,6 +1418,10 @@ class EspHomeFlasherManager:
                 raise EspHomeValidationError(
                     f"USB device {target} was not found. Replug the XIAO board (or hold BOOT -> tap RESET -> release BOOT) and Rescan USB."
                 )
+
+        remote_settings: Optional[dict[str, Any]] = None
+        if clean_host == "remote" and clean_mode in ("compile_only", "compile_and_flash"):
+            remote_settings = _resolve_remote_settings(remote_config)
 
         # Save secrets.yaml (preserving <REDACTED> + optionally auto-seeding missing keys)
         sec_path = ensure_secrets_file()
@@ -1060,31 +1450,343 @@ class EspHomeFlasherManager:
             mode=clean_mode,
             filename=clean_file,
             target_device=target or "(compile only)",
+            build_host=clean_host if clean_mode != "upload_only" else "local",
             seeded_secrets=seeded_keys,
         )
         if seeded_keys:
             job.logs.append(f"[soilmonitor] Auto-generated secrets in {sec_path}: {', '.join(seeded_keys)}")
         job.logs.append(f"[soilmonitor] Saved {dev_path} ({len(normalized_dev_yaml.splitlines())} lines)")
 
-        if clean_mode == "compile_only":
-            cmd = [esphome_bin, "compile", str(dev_path)]
-        elif clean_mode == "upload_only":
-            cmd = [esphome_bin, "upload", str(dev_path), "--device", target]
-        else:
-            cmd = [esphome_bin, "run", "--no-logs", str(dev_path), "--device", target]
-
         self._jobs[job_id] = job
         self._active_job_id = job_id
-        # Keep history bounded
         if len(self._jobs) > 12:
             oldest = sorted(self._jobs, key=lambda k: self._jobs[k].started_ts)[0]
             if oldest != self._active_job_id:
                 self._jobs.pop(oldest, None)
 
+        if clean_host == "remote" and clean_mode in ("compile_only", "compile_and_flash"):
+            assert remote_settings is not None
+            asyncio.create_task(
+                self._run_remote_build_and_flash_job(
+                    job=job,
+                    rcfg=remote_settings,
+                    esphome_bin=esphome_bin,
+                    dev_path=dev_path,
+                    clean_file=clean_file,
+                    node_name=node_name,
+                    dev_yaml_text=normalized_dev_yaml,
+                    secrets_text=merged_sec,
+                    target=target,
+                )
+            )
+            return job.to_dict()
+
+        if clean_mode == "compile_only":
+            cmd = [esphome_bin, "compile", str(dev_path)]
+        elif clean_mode == "upload_only":
+            cached_bin = _find_local_precompiled_bin(node_name, is_usb=target.startswith("/dev/"))
+            if cached_bin is not None:
+                job.logs.append(f"[soilmonitor] Using cached binary {cached_bin}")
+                cmd = [esphome_bin, "upload", str(dev_path), "--file", str(cached_bin), "--device", target]
+            else:
+                cmd = [esphome_bin, "upload", str(dev_path), "--device", target]
+        else:
+            cmd = [esphome_bin, "run", "--no-logs", str(dev_path), "--device", target]
+
         asyncio.create_task(self._run_subprocess_job(job, cmd))
         return job.to_dict()
 
-    async def _run_subprocess_job(self, job: BuildFlashJob, cmd: list[str]) -> None:
+    def _remote_compile_sync(
+        self,
+        *,
+        job: BuildFlashJob,
+        rcfg: dict[str, Any],
+        clean_file: str,
+        node_name: str,
+        dev_yaml_text: str,
+        secrets_text: str,
+        target_ver: str,
+    ) -> dict[str, Path]:
+        client = _open_ssh_client(rcfg)
+        sftp = None
+        remote_secrets_path = ""
+        try:
+            job.logs.append(
+                f"[soilmonitor] Connected via SSH to {rcfg['username']}@{rcfg['host']}:{rcfg['port']}"
+            )
+            base_expr = _remote_base_sh_expr(rcfg["cache_dir"])
+            ver_spec = f"esphome=={target_ver}" if target_ver and re.fullmatch(r"[0-9A-Za-z._-]+", target_ver) else "esphome>=2024.12.0"
+
+            setup_cmd = (
+                "sh -c '"
+                f"BASE={base_expr}; "
+                'mkdir -p "$BASE" "$BASE/config" "$BASE/platformio" && chmod 700 "$BASE"; '
+                'echo "SOIL_REMOTE_BASE=$BASE"; '
+                'PY_BIN=""; for p in python3.12 python3.11 python3.10 python3; do '
+                'command -v "$p" >/dev/null 2>&1 && { PY_BIN="$p"; break; }; done; '
+                '[ -n "$PY_BIN" ] || { echo "ERROR: python3 (3.10+) not found on remote build host" >&2; exit 12; }; '
+                'CUR_VER=""; [ -f "$BASE/.venv_ver" ] && CUR_VER=$(cat "$BASE/.venv_ver" 2>/dev/null || true); '
+                'if [ ! -x "$BASE/venv/bin/esphome" ] || [ "$CUR_VER" != "' + target_ver + '" ]; then '
+                '  echo "[remote-setup] Preparing isolated Python venv ($PY_BIN) and installing ' + ver_spec + '..."; '
+                '  "$PY_BIN" -m venv "$BASE/venv" || exit 13; '
+                '  "$BASE/venv/bin/pip" install --upgrade pip wheel setuptools >/dev/null || exit 14; '
+                '  "$BASE/venv/bin/pip" install --no-input "' + ver_spec + '" || exit 15; '
+                '  printf "%s" "' + target_ver + '" > "$BASE/.venv_ver"; '
+                'else '
+                '  echo "[remote-setup] Reusing cached remote ESPHome venv (' + (target_ver or "ready") + ')."; '
+                'fi'
+                "'"
+            )
+            _stdin, stdout, stderr = client.exec_command(setup_cmd, timeout=600)
+            chan = stdout.channel
+            chan.set_combine_stderr(True)
+            job.remote_channel = chan
+            remote_base = ""
+            buf = ""
+            while True:
+                if job.status == "cancelled":
+                    raise RuntimeError("Cancelled by user.")
+                if chan.recv_ready():
+                    chunk = chan.recv(4096).decode("utf-8", errors="replace")
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while "\n" in buf:
+                        ln, buf = buf.split("\n", 1)
+                        clean_ln = _ANSI_ESCAPE_RE.sub("", ln).rstrip("\r")
+                        if clean_ln.startswith("SOIL_REMOTE_BASE="):
+                            remote_base = clean_ln.split("=", 1)[1].strip()
+                        elif clean_ln:
+                            job.logs.append(clean_ln)
+                elif chan.exit_status_ready():
+                    while chan.recv_ready():
+                        buf += chan.recv(4096).decode("utf-8", errors="replace")
+                    break
+                else:
+                    time.sleep(0.15)
+            for tail_ln in buf.splitlines():
+                clean_ln = _ANSI_ESCAPE_RE.sub("", tail_ln).rstrip("\r")
+                if clean_ln.startswith("SOIL_REMOTE_BASE="):
+                    remote_base = clean_ln.split("=", 1)[1].strip()
+                elif clean_ln:
+                    job.logs.append(clean_ln)
+            setup_rc = int(chan.recv_exit_status())
+            job.remote_channel = None
+            if setup_rc != 0:
+                raise RuntimeError(f"Remote ESPHome venv setup failed (exit code {setup_rc}).")
+            if not remote_base:
+                raise RuntimeError("Could not resolve remote cache directory path.")
+
+            # SFTP upload YAML & secrets
+            sftp = client.open_sftp()
+            remote_cfg_dir = f"{remote_base.rstrip('/')}/config"
+            remote_dev_path = f"{remote_cfg_dir}/{clean_file}"
+            remote_secrets_path = f"{remote_cfg_dir}/secrets.yaml"
+            remote_pio_dir = f"{remote_base.rstrip('/')}/platformio"
+
+            remote_yaml_fast = _prepare_yaml_for_fast_remote(dev_yaml_text)
+            with sftp.open(remote_dev_path, "wb") as fh:
+                fh.write(remote_yaml_fast.encode("utf-8"))
+            sftp.chmod(remote_dev_path, 0o644)
+
+            with sftp.open(remote_secrets_path, "wb") as fh:
+                fh.write(secrets_text.encode("utf-8"))
+            sftp.chmod(remote_secrets_path, 0o600)
+            job.logs.append(
+                f"[soilmonitor] Uploaded {clean_file} + secrets.yaml via SFTP to {remote_cfg_dir}"
+            )
+
+            # Remote compile (all cores enabled, persistent PlatformIO & .esphome/build caches)
+            job.phase = "compiling"
+            compile_cmd = (
+                f"cd {shlex.quote(remote_cfg_dir)} && "
+                f"env PYTHONUNBUFFERED=1 NO_COLOR=1 TERM=dumb ESPHOME_IS_HA_ADDON=false "
+                f"PLATFORMIO_CORE_DIR={shlex.quote(remote_pio_dir)} "
+                f"{shlex.quote(remote_base.rstrip('/') + '/venv/bin/esphome')} compile {shlex.quote(clean_file)}"
+            )
+            job.logs.append(f"[remote] $ esphome compile {clean_file} (PLATFORMIO_CORE_DIR={remote_pio_dir})")
+            _c_in, c_out, _c_err = client.exec_command(compile_cmd, timeout=1800)
+            c_chan = c_out.channel
+            c_chan.set_combine_stderr(True)
+            job.remote_channel = c_chan
+            cbuf = ""
+            while True:
+                if job.status == "cancelled":
+                    raise RuntimeError("Cancelled by user.")
+                if c_chan.recv_ready():
+                    chunk = c_chan.recv(4096).decode("utf-8", errors="replace")
+                    if not chunk:
+                        break
+                    cbuf += chunk
+                    while "\n" in cbuf:
+                        ln, cbuf = cbuf.split("\n", 1)
+                        clean_ln = _ANSI_ESCAPE_RE.sub("", ln).rstrip("\r")
+                        if clean_ln:
+                            job.logs.append(clean_ln)
+                elif c_chan.exit_status_ready():
+                    while c_chan.recv_ready():
+                        cbuf += c_chan.recv(4096).decode("utf-8", errors="replace")
+                    break
+                else:
+                    time.sleep(0.15)
+            for tail_ln in cbuf.splitlines():
+                clean_ln = _ANSI_ESCAPE_RE.sub("", tail_ln).rstrip("\r")
+                if clean_ln:
+                    job.logs.append(clean_ln)
+            comp_rc = int(c_chan.recv_exit_status())
+            job.remote_channel = None
+            if comp_rc != 0:
+                raise RuntimeError(f"Remote esphome compile failed (exit code {comp_rc}).")
+
+            # Locate & SFTP download firmware.factory.bin + firmware.ota.bin
+            candidate_dirs = [
+                f"{remote_cfg_dir}/.esphome/build/{node_name}/.pioenvs/{node_name}",
+            ]
+            # Fallback discovery in case esphome normalized '-' to '_' or used custom node name
+            try:
+                build_root = f"{remote_cfg_dir}/.esphome/build"
+                for b_entry in sftp.listdir(build_root):
+                    pio_sub = f"{build_root}/{b_entry}/.pioenvs"
+                    try:
+                        for p_entry in sftp.listdir(pio_sub):
+                            cand_path = f"{pio_sub}/{p_entry}"
+                            if cand_path not in candidate_dirs:
+                                candidate_dirs.append(cand_path)
+                    except OSError:
+                        continue
+            except OSError:
+                pass
+
+            remote_bin_dir = ""
+            remote_files_found: list[str] = []
+            for cdir in candidate_dirs:
+                try:
+                    names = sftp.listdir(cdir)
+                except OSError:
+                    continue
+                if any(n in names for n in ("firmware.factory.bin", "firmware.ota.bin", "firmware.bin")):
+                    remote_bin_dir = cdir
+                    remote_files_found = names
+                    break
+
+            if not remote_bin_dir:
+                raise RuntimeError(
+                    f"Remote compile succeeded, but no firmware .bin was found under {remote_cfg_dir}/.esphome/build/."
+                )
+
+            local_bin_dir = _local_bins_dir() / node_name
+            local_bin_dir.mkdir(parents=True, exist_ok=True)
+            addon_pio_dir = _esphome_addon_build_dir() / node_name / ".pioenvs" / node_name
+            addon_pio_dir.mkdir(parents=True, exist_ok=True)
+
+            downloaded: dict[str, Path] = {}
+            for bname in ("firmware.factory.bin", "firmware.ota.bin", "firmware.bin"):
+                if bname not in remote_files_found:
+                    continue
+                rpath = f"{remote_bin_dir}/{bname}"
+                lpath = local_bin_dir / bname
+                tmp_dl = local_bin_dir / f".{bname}.tmp"
+                sftp.get(rpath, str(tmp_dl))
+                os.replace(tmp_dl, lpath)
+                shutil.copy2(lpath, addon_pio_dir / bname)
+                downloaded[bname] = lpath
+                job.logs.append(
+                    f"[soilmonitor] Downloaded {bname} ({format_bytes(lpath.stat().st_size)}) -> {lpath}"
+                )
+
+            if not downloaded:
+                raise RuntimeError("No firmware binary could be downloaded from remote host.")
+            return downloaded
+        finally:
+            job.remote_channel = None
+            if sftp is not None:
+                if rcfg.get("clean_remote_secrets", True) and remote_secrets_path:
+                    try:
+                        sftp.remove(remote_secrets_path)
+                        job.logs.append("[soilmonitor] Removed temporary remote secrets.yaml.")
+                    except OSError:
+                        pass
+                try:
+                    sftp.close()
+                except Exception:
+                    pass
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    async def _run_remote_build_and_flash_job(
+        self,
+        *,
+        job: BuildFlashJob,
+        rcfg: dict[str, Any],
+        esphome_bin: str,
+        dev_path: Path,
+        clean_file: str,
+        node_name: str,
+        dev_yaml_text: str,
+        secrets_text: str,
+        target: str,
+    ) -> None:
+        target_ver = self.esphome_version() or ""
+        try:
+            downloaded = await asyncio.to_thread(
+                self._remote_compile_sync,
+                job=job,
+                rcfg=rcfg,
+                clean_file=clean_file,
+                node_name=node_name,
+                dev_yaml_text=dev_yaml_text,
+                secrets_text=secrets_text,
+                target_ver=target_ver,
+            )
+            if job.status == "cancelled":
+                job.phase = "cancelled"
+                job.finished_ts = time.time()
+                return
+
+            if job.mode == "compile_only":
+                job.exit_code = 0
+                job.status = "ok"
+                job.phase = "done"
+                job.finished_ts = time.time()
+                job.logs.append(f"[soilmonitor] Remote compile finished in {job.to_dict()['elapsed_s']}s.")
+                return
+
+            is_usb = target.startswith("/dev/")
+            chosen_bin = (
+                downloaded.get("firmware.factory.bin") or downloaded.get("firmware.bin")
+                if is_usb
+                else downloaded.get("firmware.ota.bin") or downloaded.get("firmware.bin")
+            )
+            if chosen_bin is None:
+                raise RuntimeError(
+                    f"Required binary ({'firmware.factory.bin' if is_usb else 'firmware.ota.bin'}) was not produced by remote build."
+                )
+
+            job.phase = "uploading"
+            cmd = [esphome_bin, "upload", str(dev_path), "--file", str(chosen_bin), "--device", target]
+            await self._run_subprocess_job(job, cmd, initial_phase="uploading")
+        except Exception as exc:
+            if job.status == "cancelled":
+                job.phase = "cancelled"
+            else:
+                job.status = "error"
+                job.phase = "error"
+                job.error = str(exc)
+                job.logs.append(f"[soilmonitor] REMOTE BUILD ERROR: {exc}")
+            job.finished_ts = time.time()
+        finally:
+            if self._active_job_id == job.job_id:
+                self._active_job_id = None
+
+    async def _run_subprocess_job(
+        self,
+        job: BuildFlashJob,
+        cmd: list[str],
+        *,
+        initial_phase: Optional[str] = None,
+    ) -> None:
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
         env["NO_COLOR"] = "1"
@@ -1098,11 +1800,12 @@ class EspHomeFlasherManager:
         if Path("/opt/esphome-venv/bin").is_dir():
             env["PATH"] = f"/opt/esphome-venv/bin:{env.get('PATH', '')}"
 
-        job.logs.append(
-            f"[soilmonitor] Compiler limit: {env['ESPHOME_DEFAULT_COMPILE_PROCESS_LIMIT']} process(es) (low-RAM Pi OOM protection)"
-        )
+        if initial_phase != "uploading":
+            job.logs.append(
+                f"[soilmonitor] Compiler limit: {env['ESPHOME_DEFAULT_COMPILE_PROCESS_LIMIT']} process(es) (low-RAM Pi OOM protection)"
+            )
         job.logs.append(f"[soilmonitor] $ {' '.join(cmd)}")
-        job.phase = "uploading" if job.mode == "upload_only" else "compiling"
+        job.phase = initial_phase or ("uploading" if job.mode == "upload_only" else "compiling")
         saw_oom = False
         try:
             proc = await asyncio.create_subprocess_exec(

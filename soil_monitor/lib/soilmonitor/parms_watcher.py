@@ -26,7 +26,7 @@ REDACTED_SENTINEL = "<REDACTED>"
 MAX_PARMS_BYTES = 262144
 _IO_LOCK = threading.Lock()
 _SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*(?:[;#].*)?$")
-_SECRET_SUBSTRINGS = ("password", "passwd", "secret", "token", "api_key", "apikey")
+_SECRET_SUBSTRINGS = ("password", "passwd", "secret", "token", "api_key", "apikey", "private_key")
 
 
 class ParmsValidationError(ValueError):
@@ -207,6 +207,16 @@ def validate_parms_text(text: str) -> None:
                     raise ValueError
             except ValueError:
                 errors.append({"section": "ha_update", "key": "ha_ssh_port", "reason": "HA SSH port must be between 1 and 65535."})
+
+    if parser.has_option("remote_build", "port"):
+        raw_rb_p = _split_value_and_comment(parser.get("remote_build", "port"))[1]
+        if raw_rb_p.strip():
+            try:
+                rb_p = int(raw_rb_p)
+                if not (1 <= rb_p <= 65535):
+                    raise ValueError
+            except ValueError:
+                errors.append({"section": "remote_build", "key": "port", "reason": "Remote build SSH port must be between 1 and 65535."})
 
     if errors:
         raise ParmsValidationError(errors)
@@ -394,6 +404,93 @@ def save_sms_alerts_config(payload: dict) -> dict:
 
     _cfg.reload_sms_settings()
     return read_sms_alerts_config()
+
+
+_REMOTE_HOST_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_REMOTE_USER_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_REMOTE_CACHE_RE = re.compile(r"^[A-Za-z0-9_./~-]{1,160}$")
+
+
+def read_remote_build_config() -> dict:
+    """Return structured [remote_build] settings with secrets masked as <REDACTED>."""
+    _cfg.ensure_parms_file()
+    _cfg.reload_remote_build_settings()
+    return {
+        "enabled": bool(_cfg.REMOTE_BUILD_ENABLED),
+        "host": _cfg.REMOTE_BUILD_HOST,
+        "port": int(_cfg.REMOTE_BUILD_PORT),
+        "username": _cfg.REMOTE_BUILD_USER,
+        "auth_mode": _cfg.REMOTE_BUILD_AUTH_MODE,
+        "password": REDACTED_SENTINEL if _cfg.REMOTE_BUILD_PASSWORD else "",
+        "ssh_private_key": REDACTED_SENTINEL if _cfg.REMOTE_BUILD_SSH_KEY else "",
+        "cache_dir": _cfg.REMOTE_BUILD_CACHE_DIR,
+        "clean_remote_secrets": bool(_cfg.REMOTE_BUILD_CLEAN_SECRETS),
+    }
+
+
+def save_remote_build_config(payload: dict) -> dict:
+    """Validate & atomically save [remote_build] into PARMS_PATH preserving <REDACTED> secrets."""
+    host = str(payload.get("host") or "").strip()
+    if host and not _REMOTE_HOST_RE.match(host):
+        raise ValueError("Remote host must be a valid hostname or IPv4/IPv6 address (no spaces or special characters).")
+
+    username = str(payload.get("username") or "").strip()
+    if username and not _REMOTE_USER_RE.match(username):
+        raise ValueError("Remote SSH username may only contain letters, numbers, '.', '_', or '-'.")
+
+    try:
+        port = int(payload.get("port", 22))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("SSH port must be an integer between 1 and 65535.") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError("SSH port must be between 1 and 65535.")
+
+    auth_mode = str(payload.get("auth_mode") or "password").strip().lower()
+    if auth_mode not in ("password", "ssh_key"):
+        raise ValueError("auth_mode must be 'password' or 'ssh_key'.")
+
+    cache_dir = str(payload.get("cache_dir") or "~/.cache/soilmonitor-esphome").strip() or "~/.cache/soilmonitor-esphome"
+    if not _REMOTE_CACHE_RE.match(cache_dir) or ".." in cache_dir:
+        raise ValueError("Remote cache directory must be a safe path without spaces or '..'.")
+
+    raw_pw = str(payload.get("password") or "").strip()
+    raw_key = str(payload.get("ssh_private_key") or "").strip()
+    if raw_key and raw_key != REDACTED_SENTINEL:
+        raw_key = raw_key.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
+
+    kv = {
+        "enabled": "true" if bool(payload.get("enabled")) else "false",
+        "host": host,
+        "port": str(port),
+        "username": username,
+        "auth_mode": auth_mode,
+        "password": raw_pw,
+        "ssh_private_key": raw_key,
+        "cache_dir": cache_dir,
+        "clean_remote_secrets": "true" if bool(payload.get("clean_remote_secrets", True)) else "false",
+    }
+
+    path = _cfg.ensure_parms_file()
+    with _IO_LOCK:
+        existing_raw = path.read_text(encoding="utf-8-sig") if path.exists() else ""
+        updated_text = _upsert_ini_section(existing_raw, "remote_build", kv)
+        merged = merge_redacted_parms_ini_text(updated_text, existing_raw)
+        validate_parms_text(merged)
+        fd, tmp_name = tempfile.mkstemp(prefix=".parms.", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(merged)
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    _cfg.reload_remote_build_settings()
+    return read_remote_build_config()
+
 
 
 class ParmsWatcher:

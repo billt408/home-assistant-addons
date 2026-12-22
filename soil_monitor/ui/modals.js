@@ -121,9 +121,26 @@
       esphomeVersion: '',
       platformioDir: '/data/.platformio',
       cache: null,
+      cachedBins: [],
       usbPorts: [],
       presets: [],
       savedDevices: [],
+      buildHost: 'local', // local | remote
+      remoteConfig: {
+        enabled: false,
+        host: '',
+        port: 22,
+        username: '',
+        auth_mode: 'password',
+        password: '',
+        ssh_private_key: '',
+        cache_dir: '~/.cache/soilmonitor-esphome',
+        clean_remote_secrets: true,
+      },
+      remoteBusy: false,
+      remoteProbe: null,
+      remoteNotice: '',
+      confirmRemoteCleanScope: '',
       targetMode: 'usb', // usb | ota
       selectedUsbPort: '',
       otaTarget: '',
@@ -1309,6 +1326,19 @@
       if (el('flash-device-yaml')) flashState.deviceYaml = el('flash-device-yaml').value;
       if (el('flash-secrets-yaml')) flashState.secretsYaml = el('flash-secrets-yaml').value;
       if (el('flash-auto-secrets')) flashState.autoFillSecrets = el('flash-auto-secrets').checked;
+      if (el('flash-remote-host')) flashState.remoteConfig.host = el('flash-remote-host').value;
+      if (el('flash-remote-port')) {
+        flashState.remoteConfig.port = parseInt(el('flash-remote-port').value, 10) || 22;
+      }
+      if (el('flash-remote-user')) flashState.remoteConfig.username = el('flash-remote-user').value;
+      if (el('flash-remote-password')) flashState.remoteConfig.password = el('flash-remote-password').value;
+      if (el('flash-remote-ssh-key')) flashState.remoteConfig.ssh_private_key = el('flash-remote-ssh-key').value;
+      if (el('flash-remote-cache-dir')) {
+        flashState.remoteConfig.cache_dir = el('flash-remote-cache-dir').value;
+      }
+      if (el('flash-remote-clean-secrets')) {
+        flashState.remoteConfig.clean_remote_secrets = el('flash-remote-clean-secrets').checked;
+      }
     }
 
     function applyFlashStateSnapshot(json, keepEdits) {
@@ -1316,9 +1346,30 @@
       flashState.esphomeVersion = json.esphome_version || '';
       flashState.platformioDir = json.platformio_dir || '/data/.platformio';
       flashState.cache = json.cache || null;
+      flashState.cachedBins = Array.isArray(json.cached_bins) ? json.cached_bins : [];
       flashState.usbPorts = Array.isArray(json.usb_ports) ? json.usb_ports : [];
       flashState.presets = Array.isArray(json.presets) ? json.presets : [];
       flashState.savedDevices = Array.isArray(json.devices) ? json.devices : [];
+
+      if (json.remote_build && (!keepEdits || !flashState.remoteConfig.host)) {
+        flashState.remoteConfig = {
+          enabled: !!json.remote_build.enabled,
+          host: String(json.remote_build.host || ''),
+          port: Number(json.remote_build.port || 22),
+          username: String(json.remote_build.username || ''),
+          auth_mode: json.remote_build.auth_mode === 'ssh_key' ? 'ssh_key' : 'password',
+          password: String(json.remote_build.password || ''),
+          ssh_private_key: String(json.remote_build.ssh_private_key || ''),
+          cache_dir: String(json.remote_build.cache_dir || '~/.cache/soilmonitor-esphome'),
+          clean_remote_secrets:
+            json.remote_build.clean_remote_secrets === undefined
+              ? true
+              : !!json.remote_build.clean_remote_secrets,
+        };
+        if (!keepEdits && json.remote_build.enabled && json.remote_build.host) {
+          flashState.buildHost = 'remote';
+        }
+      }
 
       if (flashState.usbPorts.length > 0) {
         var stillPresent = flashState.usbPorts.some(function (p) {
@@ -1355,6 +1406,9 @@
 
       if (json.active_job) {
         flashState.activeJob = json.active_job;
+        if (json.active_job.build_host === 'remote') {
+          flashState.buildHost = 'remote';
+        }
       }
     }
 
@@ -1466,6 +1520,9 @@
         if (!res.ok) return;
         var json = await res.json();
         flashState.savedDevices = Array.isArray(json.devices) ? json.devices : [];
+        if (Array.isArray(json.cached_bins)) {
+          flashState.cachedBins = json.cached_bins;
+        }
         if (json.cache) {
           flashState.cache = json.cache;
           var envWrap = document.getElementById('flash-env-banner-wrap');
@@ -1487,6 +1544,122 @@
         }
       } catch (_err) {
         // Non-fatal refresh error
+      }
+    }
+
+    function buildRemoteHostPayload() {
+      var rc = flashState.remoteConfig;
+      return {
+        enabled: flashState.buildHost === 'remote',
+        host: String(rc.host || '').trim(),
+        port: Number(rc.port || 22),
+        username: String(rc.username || '').trim(),
+        auth_mode: rc.auth_mode === 'ssh_key' ? 'ssh_key' : 'password',
+        password: String(rc.password || ''),
+        ssh_private_key: String(rc.ssh_private_key || ''),
+        cache_dir: String(rc.cache_dir || '~/.cache/soilmonitor-esphome').trim() || '~/.cache/soilmonitor-esphome',
+        clean_remote_secrets: !!rc.clean_remote_secrets,
+      };
+    }
+
+    async function saveRemoteBuildConfig() {
+      syncFlashInputsToState();
+      flashState.remoteBusy = true;
+      flashState.errorMsg = '';
+      flashState.remoteNotice = '';
+      renderFlashModal();
+      try {
+        var res = await fetch('api/esphome/remote-config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(buildRemoteHostPayload()),
+        });
+        var json = await res.json();
+        if (!res.ok) throw new Error(json.message || 'Could not save remote build settings');
+        if (json.remote_build) {
+          flashState.remoteConfig = Object.assign({}, flashState.remoteConfig, json.remote_build);
+        }
+        flashState.remoteNotice = 'Saved [remote_build] settings cleanly to /data/parms.ini (<REDACTED> masked).';
+        deps.notify('ok', 'Saved remote build settings to /data/parms.ini');
+      } catch (err) {
+        flashState.errorMsg = err && err.message ? err.message : 'Save remote settings failed';
+      } finally {
+        flashState.remoteBusy = false;
+        renderFlashModal();
+      }
+    }
+
+    async function testRemoteBuildHost() {
+      syncFlashInputsToState();
+      flashState.remoteBusy = true;
+      flashState.errorMsg = '';
+      flashState.remoteNotice = '';
+      renderFlashModal();
+      try {
+        var res = await fetch('api/esphome/remote-test', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(buildRemoteHostPayload()),
+        });
+        var json = await res.json();
+        if (!res.ok) throw new Error(json.message || 'Remote SSH connection check failed');
+        flashState.remoteProbe = json.remote || null;
+        var r = json.remote || {};
+        flashState.remoteNotice =
+          'Connected to ' +
+          (r.username || '') +
+          '@' +
+          (r.host || '') +
+          ':' +
+          (r.port || 22) +
+          ' (' +
+          (r.os || 'Linux') +
+          ', ' +
+          (r.cpu_cores || 1) +
+          ' cores' +
+          (r.ram_mb ? ', ' + r.ram_mb + ' MB RAM' : '') +
+          ').';
+        deps.notify('ok', 'Remote build host SSH check succeeded');
+      } catch (err) {
+        flashState.remoteProbe = null;
+        flashState.errorMsg = err && err.message ? err.message : 'Remote SSH check failed';
+      } finally {
+        flashState.remoteBusy = false;
+        renderFlashModal();
+      }
+    }
+
+    async function executeRemoteCacheClean(scope) {
+      syncFlashInputsToState();
+      flashState.remoteBusy = true;
+      flashState.errorMsg = '';
+      flashState.remoteNotice = '';
+      renderFlashModal();
+      try {
+        var res = await fetch('api/esphome/cache/clean', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            target: 'remote',
+            scope: scope,
+            remote_config: buildRemoteHostPayload(),
+          }),
+        });
+        var json = await res.json();
+        if (!res.ok) throw new Error(json.message || 'Remote cache cleanup failed');
+        if (json.remote) {
+          flashState.remoteProbe = json.remote;
+        }
+        flashState.confirmRemoteCleanScope = '';
+        flashState.remoteNotice =
+          'Cleaned remote ' + scope + ' cache (freed ' + (json.freed_human || '0 B') + ').';
+        deps.notify('ok', flashState.remoteNotice);
+      } catch (err) {
+        flashState.errorMsg = err && err.message ? err.message : 'Remote cache cleanup failed';
+        deps.notify('err', flashState.errorMsg);
+      } finally {
+        flashState.remoteBusy = false;
+        renderFlashModal();
       }
     }
 
@@ -1610,6 +1783,11 @@
             secrets_yaml: flashState.secretsYaml,
             target_device: target,
             auto_fill_secrets: flashState.autoFillSecrets,
+            build_host: flashState.buildHost,
+            remote_config:
+              flashState.buildHost === 'remote' && mode !== 'upload_only'
+                ? buildRemoteHostPayload()
+                : undefined,
           }),
         });
         var json = await res.json();
@@ -1761,12 +1939,12 @@
       if (confirmScope) {
         var scopeDesc =
           confirmScope === 'all'
-            ? 'Remove ALL compiled build files (<code>/data/esphome/.esphome</code>) AND downloaded PlatformIO toolchains (<code>/data/.platformio</code>)? Your node <code>*.yaml</code> and <code>secrets.yaml</code> stay untouched; the next build will re-download toolchains.'
+            ? 'Remove ALL local compiled build files (<code>/data/build</code>, <code>/data/esphome/.esphome</code>, cached <code>.bin</code>) AND PlatformIO toolchains (<code>/data/.platformio</code>)? Your node <code>*.yaml</code> and <code>secrets.yaml</code> stay untouched; the next local compile will re-download toolchains.'
             : confirmScope === 'toolchains'
             ? 'Purge downloaded ESP32 compilers &amp; SDKs in <code>/data/.platformio</code> (' +
               escapeHtml(pioHuman) +
-              ')? Your node <code>*.yaml</code> and <code>secrets.yaml</code> stay untouched; the next compile will re-download toolchains (~1–3 min).'
-            : 'Clean compiled build objects in <code>/data/esphome/.esphome</code> (' +
+              ')? Your node <code>*.yaml</code> and <code>secrets.yaml</code> stay untouched (Remote Host builds do not use local toolchains).'
+            : 'Clean local compiled build objects &amp; cached binaries in <code>/data/build</code> &amp; <code>/data/esphome/bins</code> (' +
               escapeHtml(buildHuman) +
               ')? Toolchains, node <code>*.yaml</code>, and <code>secrets.yaml</code> stay untouched.';
         confirmHtml =
@@ -1851,6 +2029,198 @@
       }
     }
 
+    function buildRemoteConfigCardHtml(running) {
+      if (flashState.buildHost !== 'remote') return '';
+      var rc = flashState.remoteConfig;
+      var busy = running || flashState.busy || flashState.remoteBusy;
+      var probe = flashState.remoteProbe;
+
+      var authFieldHtml =
+        rc.auth_mode === 'ssh_key'
+          ? '  <div class="form-grid-2">' +
+            '    <div style="grid-column:1 / -1;">' +
+            '      <label class="field-label">SSH Private Key ' +
+            (rc.ssh_private_key === '<REDACTED>'
+              ? '<span style="font-weight:400;color:#64748b;">(saved in /data/parms.ini — overwrite to replace)</span>'
+              : '') +
+            '</label>' +
+            '      <textarea id="flash-remote-ssh-key" rows="3" spellcheck="false" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----&#10;..." class="dark-textarea"></textarea>' +
+            '    </div>' +
+            '    <div>' +
+            '      <label class="field-label">Key Passphrase (optional)</label>' +
+            '      <input id="flash-remote-password" type="password" value="' +
+            escapeHtml(rc.password) +
+            '" placeholder="Leave blank if key has no passphrase" class="field-input font-mono" />' +
+            '    </div>' +
+            '    <div>' +
+            '      <label class="field-label">Remote Cache Dir</label>' +
+            '      <input id="flash-remote-cache-dir" value="' +
+            escapeHtml(rc.cache_dir) +
+            '" placeholder="~/.cache/soilmonitor-esphome" class="field-input font-mono" />' +
+            '    </div>' +
+            '  </div>'
+          : '  <div class="form-grid-2">' +
+            '    <div>' +
+            '      <label class="field-label">SSH Password ' +
+            (rc.password === '<REDACTED>'
+              ? '<span style="font-weight:400;color:#64748b;">(saved in /data/parms.ini — overwrite to replace)</span>'
+              : '') +
+            '</label>' +
+            '      <input id="flash-remote-password" type="password" value="' +
+            escapeHtml(rc.password) +
+            '" placeholder="Enter SSH password" class="field-input font-mono" />' +
+            '    </div>' +
+            '    <div>' +
+            '      <label class="field-label">Remote Cache Dir</label>' +
+            '      <input id="flash-remote-cache-dir" value="' +
+            escapeHtml(rc.cache_dir) +
+            '" placeholder="~/.cache/soilmonitor-esphome" class="field-input font-mono" />' +
+            '    </div>' +
+            '  </div>';
+
+      var probeHtml = '';
+      if (probe) {
+        var rBuildsB = Number(probe.builds_bytes || 0);
+        var rPioB = Number(probe.platformio_bytes || 0);
+        var rTotalB = Number(probe.total_bytes || 0);
+        var venvBadge = probe.esphome_venv_ready
+          ? '<span class="text-emerald-700 font-semibold">venv v' +
+            escapeHtml(probe.esphome_venv_version || probe.target_esphome_version || 'ready') +
+            '</span>'
+          : '<span class="text-amber-700 font-semibold">will bootstrap esphome==' +
+            escapeHtml(probe.target_esphome_version || 'latest') +
+            ' on 1st build</span>';
+        var confirmRemoteHtml = '';
+        if (flashState.confirmRemoteCleanScope) {
+          var rScope = flashState.confirmRemoteCleanScope;
+          confirmRemoteHtml =
+            '<div class="alert-box-amber" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;">' +
+            '<span style="font-family:var(--font-sans);font-size:11px;">' +
+            (rScope === 'all'
+              ? 'Delete remote venv, PlatformIO toolchains, and build caches under ' + escapeHtml(probe.remote_base || rc.cache_dir) + '?'
+              : rScope === 'toolchains'
+              ? 'Delete remote PlatformIO toolchains (' + escapeHtml(probe.platformio_human || '0 B') + ')?'
+              : 'Delete remote compiled build objects (' + escapeHtml(probe.builds_human || '0 B') + ')?') +
+            '</span>' +
+            '<span style="display:inline-flex;align-items:center;gap:6px;">' +
+            '<button type="button" id="flash-remote-clean-confirm-btn"' +
+            (busy ? ' disabled' : '') +
+            ' class="btn-rose-soft" style="padding:3px 10px;font-size:11px;">Confirm Remote Clean</button>' +
+            '<button type="button" id="flash-remote-clean-cancel-btn"' +
+            (busy ? ' disabled' : '') +
+            ' class="btn-secondary" style="padding:3px 10px;font-size:11px;">Cancel</button>' +
+            '</span>' +
+            '</div>';
+        }
+        probeHtml =
+          '<div style="padding:8px 10px;border-radius:4px;border:1px solid #cbd5e1;background:#ffffff;font-size:11px;">' +
+          '  <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">' +
+          '    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">' +
+          '      <span class="font-mono text-slate-800"><strong>' +
+          escapeHtml(probe.os || 'Linux') +
+          '</strong> · ' +
+          escapeHtml(probe.cpu_cores || 1) +
+          ' cores' +
+          (probe.ram_mb ? ' · ' + escapeHtml(probe.ram_mb) + ' MB RAM' : '') +
+          '</span>' +
+          '      <span>Remote CLI: ' +
+          venvBadge +
+          '</span>' +
+          '      <span class="font-mono text-slate-600">Builds: <strong class="text-slate-900">' +
+          escapeHtml(probe.builds_human || '0 B') +
+          '</strong> · Toolchains: <strong class="text-slate-900">' +
+          escapeHtml(probe.platformio_human || '0 B') +
+          '</strong> · Venv: <strong class="text-slate-900">' +
+          escapeHtml(probe.venv_human || '0 B') +
+          '</strong></span>' +
+          '    </div>' +
+          '    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">' +
+          '      <button type="button" data-remote-clean="builds"' +
+          (busy || rBuildsB === 0 ? ' disabled' : '') +
+          ' class="btn-secondary" style="padding:2px 8px;font-size:11px;">Clean Remote Builds</button>' +
+          '      <button type="button" data-remote-clean="toolchains"' +
+          (busy || rPioB === 0 ? ' disabled' : '') +
+          ' class="btn-secondary" style="padding:2px 8px;font-size:11px;">Purge Remote Toolchains</button>' +
+          (rTotalB > 0
+            ? '      <button type="button" data-remote-clean="all"' +
+              (busy ? ' disabled' : '') +
+              ' class="btn-rose-soft" style="padding:2px 8px;font-size:11px;">Purge Remote All</button>'
+            : '') +
+          '    </div>' +
+          '  </div>' +
+          confirmRemoteHtml +
+          '</div>';
+      }
+
+      var noticeHtml = flashState.remoteNotice
+        ? '<div class="alert-box-emerald" style="font-size:11px;padding:7px 10px;">' +
+          escapeHtml(flashState.remoteNotice) +
+          '</div>'
+        : '';
+
+      return (
+        '<div class="subcard-slate" style="display:flex;flex-direction:column;gap:10px;font-size:12px;border-color:#bae6fd;background:rgba(240,249,255,0.65);">' +
+        '  <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">' +
+        '    <div>' +
+        '      <div class="font-semibold text-slate-900">Remote Build Machine (SSH &amp; SFTP · TCP/22)</div>' +
+        '      <div style="font-size:11px;color:#475569;">Bootstraps an isolated Python venv matched to ESPHome v' +
+        escapeHtml(flashState.esphomeVersion || 'latest') +
+        ', compiles multi-core using persistent remote PlatformIO/build caches, pulls back the compiled <code>.bin</code> over SFTP, and flashes locally via Pi 4B USB or Wi-Fi OTA.</div>' +
+        '    </div>' +
+        '    <div class="segmented-bar">' +
+        '      <button type="button" data-remote-auth-mode="password" class="seg-btn' +
+        (rc.auth_mode === 'password' ? ' active' : '') +
+        '">Password</button>' +
+        '      <button type="button" data-remote-auth-mode="ssh_key" class="seg-btn' +
+        (rc.auth_mode === 'ssh_key' ? ' active' : '') +
+        '">SSH Key</button>' +
+        '    </div>' +
+        '  </div>' +
+        '  <div class="form-grid-3">' +
+        '    <div>' +
+        '      <label class="field-label">Remote Host / IP</label>' +
+        '      <input id="flash-remote-host" value="' +
+        escapeHtml(rc.host) +
+        '" placeholder="192.168.0.10 or buildbox.local" class="field-input font-mono" />' +
+        '    </div>' +
+        '    <div>' +
+        '      <label class="field-label">SSH Port</label>' +
+        '      <input id="flash-remote-port" type="number" min="1" max="65535" value="' +
+        escapeHtml(rc.port) +
+        '" class="field-input font-mono" />' +
+        '    </div>' +
+        '    <div>' +
+        '      <label class="field-label">SSH Username</label>' +
+        '      <input id="flash-remote-user" value="' +
+        escapeHtml(rc.username) +
+        '" placeholder="ubuntu" class="field-input font-mono" />' +
+        '    </div>' +
+        '  </div>' +
+        authFieldHtml +
+        '  <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">' +
+        '    <label style="display:inline-flex;align-items:center;gap:6px;font-size:11px;color:#334155;cursor:pointer;">' +
+        '      <input id="flash-remote-clean-secrets" type="checkbox"' +
+        (rc.clean_remote_secrets ? ' checked' : '') +
+        ' />' +
+        '      <span>Delete temporary remote <code>secrets.yaml</code> right after compile completes</span>' +
+        '    </label>' +
+        '    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">' +
+        '      <button type="button" id="flash-remote-test-btn"' +
+        (busy ? ' disabled' : '') +
+        ' class="btn-secondary">' +
+        (flashState.remoteBusy ? 'Working...' : 'Test &amp; Check Remote Cache') +
+        '</button>' +
+        '      <button type="button" id="flash-remote-save-btn"' +
+        (busy ? ' disabled' : '') +
+        ' class="btn-cyan-soft">Save Remote Credentials</button>' +
+        '    </div>' +
+        '  </div>' +
+        noticeHtml +
+        probeHtml +
+        '</div>'
+      );
+    }
+
     function renderFlashModal() {
       if (!flashState.open) return;
       var job = flashState.activeJob;
@@ -1911,6 +2281,20 @@
         ? '<div class="alert-box-rose">' + escapeHtml(flashState.errorMsg) + '</div>'
         : '';
 
+      var curNode = extractYamlNodeName(flashState.deviceYaml) || filenameStem(flashState.filename);
+      var binMatch = flashState.cachedBins.find(function (b) {
+        return b.node === curNode;
+      });
+      var binBadgeHtml = binMatch
+        ? '<div style="font-size:11px;color:#047857;font-family:var(--font-mono);align-self:center;">Pre-compiled .bin ready for <strong>' +
+          escapeHtml(binMatch.node) +
+          '</strong> (' +
+          (binMatch.factory_human ? 'factory ' + escapeHtml(binMatch.factory_human) : '') +
+          (binMatch.factory_human && binMatch.ota_human ? ' / ' : '') +
+          (binMatch.ota_human ? 'ota ' + escapeHtml(binMatch.ota_human) : '') +
+          ') — Upload Only flashes directly</div>'
+        : '';
+
       flashBackdrop.innerHTML =
         '<div class="modal-panel modal-6xl">' +
         '  <div class="modal-header">' +
@@ -1918,7 +2302,7 @@
         '      <h3 id="flash-modal-title" class="modal-title">' +
         ICON_ZAP +
         ' ESPHome Firmware Builder &amp; USB / OTA Flasher</h3>' +
-        '      <p class="modal-sub">Compile your node YAML + secrets.yaml directly inside Soil Monitor and flash via Pi 4B USB or Wi-Fi OTA.</p>' +
+        '      <p class="modal-sub">Compile locally on Pi 4B or offload compilation to a faster machine via SSH/SFTP, then flash over Pi 4B USB or Wi-Fi OTA.</p>' +
         '    </div>' +
         '    <button type="button" id="flash-modal-close" class="modal-close-btn">' +
         ICON_X +
@@ -1928,6 +2312,17 @@
         wifiWarnHtml +
         errHtml +
         '  <div class="subcard-slate" style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px;font-size:12px;">' +
+        '    <div>' +
+        '      <span class="field-label">Build Host</span>' +
+        '      <div class="segmented-bar">' +
+        '        <button type="button" data-flash-build-host="local" class="seg-btn' +
+        (flashState.buildHost === 'local' ? ' active' : '') +
+        '">Pi 4B (Local)</button>' +
+        '        <button type="button" data-flash-build-host="remote" class="seg-btn' +
+        (flashState.buildHost === 'remote' ? ' active' : '') +
+        '">Remote Host (SSH)</button>' +
+        '      </div>' +
+        '    </div>' +
         '    <div>' +
         '      <span class="field-label">Target Method</span>' +
         '      <div class="segmented-bar">' +
@@ -1940,7 +2335,7 @@
         '      </div>' +
         '    </div>' +
         (flashState.targetMode === 'usb'
-          ? '    <div style="flex:1;min-width:240px;">' +
+          ? '    <div style="flex:1;min-width:220px;">' +
             '      <label class="field-label">USB Serial Port (XIAO ESP32-S3 / C3)</label>' +
             '      <div style="display:flex;gap:8px;">' +
             '        <select id="flash-usb-select" class="field-select font-mono" style="flex:1;">' +
@@ -1951,13 +2346,15 @@
             ' Rescan USB</button>' +
             '      </div>' +
             '    </div>'
-          : '    <div style="flex:1;min-width:240px;">' +
+          : '    <div style="flex:1;min-width:220px;">' +
             '      <label class="field-label">OTA Hostname or IP Address</label>' +
             '      <input id="flash-ota-input" value="' +
             escapeHtml(flashState.otaTarget) +
             '" placeholder="moisture4.local or 192.168.1.85" class="field-input font-mono" />' +
             '    </div>') +
+        binBadgeHtml +
         '  </div>' +
+        buildRemoteConfigCardHtml(running) +
         '  <div class="flash-grid-2">' +
         '    <div class="flash-editor-col">' +
         '      <div class="flash-editor-hdr">' +
@@ -2018,7 +2415,9 @@
         '    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">' +
         '      <button type="button" id="flash-compile-only-btn"' +
         (running || flashState.busy || !flashState.esphomeAvailable ? ' disabled' : '') +
-        ' class="btn-secondary">Compile Only</button>' +
+        ' class="btn-secondary">' +
+        (flashState.buildHost === 'remote' ? 'Remote Compile Only' : 'Compile Only') +
+        '</button>' +
         '      <button type="button" id="flash-upload-only-btn"' +
         (running || flashState.busy || !flashState.esphomeAvailable ? ' disabled' : '') +
         ' class="btn-secondary">Upload Only</button>' +
@@ -2030,13 +2429,17 @@
         '      <button type="button" id="flash-close-btn" class="btn-secondary">Close</button>' +
         '      <button type="button" id="flash-build-flash-btn"' +
         (running || flashState.busy || !flashState.esphomeAvailable ? ' disabled' : '') +
-        ' class="btn-cyan">Build &amp; Flash Device</button>' +
+        ' class="btn-cyan">' +
+        (flashState.buildHost === 'remote' ? 'Remote Build &amp; Flash Device' : 'Build &amp; Flash Device') +
+        '</button>' +
         '    </div>' +
         '  </div>' +
         '</div>';
 
       document.getElementById('flash-device-yaml').value = flashState.deviceYaml;
       document.getElementById('flash-secrets-yaml').value = flashState.secretsYaml;
+      var sshKeyArea = document.getElementById('flash-remote-ssh-key');
+      if (sshKeyArea) sshKeyArea.value = flashState.remoteConfig.ssh_private_key || '';
       flashBackdrop.classList.remove('hidden');
       updateFlashJobConsoleOnly();
       updateFlashMismatchBannerOnly();
@@ -2050,6 +2453,53 @@
       var ymInput = document.getElementById('flash-device-yaml');
       if (fnInput) fnInput.addEventListener('input', updateFlashMismatchBannerOnly);
       if (ymInput) ymInput.addEventListener('input', updateFlashMismatchBannerOnly);
+
+      flashBackdrop.querySelectorAll('button[data-flash-build-host]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          syncFlashInputsToState();
+          flashState.buildHost = btn.getAttribute('data-flash-build-host') || 'local';
+          flashState.errorMsg = '';
+          renderFlashModal();
+        });
+      });
+
+      flashBackdrop.querySelectorAll('button[data-remote-auth-mode]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          syncFlashInputsToState();
+          flashState.remoteConfig.auth_mode =
+            btn.getAttribute('data-remote-auth-mode') === 'ssh_key' ? 'ssh_key' : 'password';
+          renderFlashModal();
+        });
+      });
+
+      var remoteTestBtn = document.getElementById('flash-remote-test-btn');
+      if (remoteTestBtn) remoteTestBtn.addEventListener('click', testRemoteBuildHost);
+      var remoteSaveBtn = document.getElementById('flash-remote-save-btn');
+      if (remoteSaveBtn) remoteSaveBtn.addEventListener('click', saveRemoteBuildConfig);
+
+      flashBackdrop.querySelectorAll('button[data-remote-clean]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          syncFlashInputsToState();
+          flashState.confirmRemoteCleanScope = btn.getAttribute('data-remote-clean') || 'builds';
+          renderFlashModal();
+        });
+      });
+      var rConfirmBtn = document.getElementById('flash-remote-clean-confirm-btn');
+      if (rConfirmBtn) {
+        rConfirmBtn.addEventListener('click', function () {
+          if (flashState.confirmRemoteCleanScope) {
+            executeRemoteCacheClean(flashState.confirmRemoteCleanScope);
+          }
+        });
+      }
+      var rCancelBtn = document.getElementById('flash-remote-clean-cancel-btn');
+      if (rCancelBtn) {
+        rCancelBtn.addEventListener('click', function () {
+          syncFlashInputsToState();
+          flashState.confirmRemoteCleanScope = '';
+          renderFlashModal();
+        });
+      }
 
       flashBackdrop.querySelectorAll('button[data-flash-target-mode]').forEach(function (btn) {
         btn.addEventListener('click', function () {
@@ -2150,7 +2600,9 @@
 
     async function openFlashModal() {
       flashState.errorMsg = '';
+      flashState.remoteNotice = '';
       flashState.confirmCleanScope = '';
+      flashState.confirmRemoteCleanScope = '';
       try {
         var res = await fetch('api/esphome/state');
         var json = await res.json();
