@@ -90,11 +90,11 @@ bash sh/build_and_package.sh [rhel|windows|both]   # default: both
 
 ## 6. `moisture2` Step-by-Step Assembly, Sealing & UI Flashing
 
-> End-to-end build guide for the **Cordless IP67 Blind-Mate `moisture2`** node (**Bare XIAO ESP32-S3**, **MAX17048 `#5580`**, **Capacitive Soil v1.2**, **`XT30U` LiPo Cassette**), supporting both **`v1 · Butt-Mate`** and **`v2 · 1/2" Collar`**.
+> End-to-end build guide for the **Cordless IP67 Blind-Mate `moisture2`** node (**Bare XIAO ESP32-S3**, **MAX17048 `#5580`**, **Capacitive Soil v1.2**, **`XT30U` LiPo Cassette**), supporting both **`v1.0 · Butt-Mate`** and **`v2.1 · 1/2" Collar`**.
 
 1. **Print & Install `14×` Heat-Set Brass Inserts (`M3×4×5`, `ASIN B0CLKCQ2SH`):**
    - Generate `.scad` (`part = "all_laid_out"`), inspect at [`openscad.ochafik.com`](https://openscad.ochafik.com/), convert to `.stl` at [`devtoolsdaily.com/openscad/scad-to-stl`](https://www.devtoolsdaily.com/openscad/scad-to-stl/). Print housing in **PETG/ASA** (`~140 g`) and `usbc_grommet` in **95A TPU** (or cut `2 mm` 50A silicone).
-   - At `~220 °C`, press `14× M3×4×5` inserts flush into all `4.2 mm` bores: `4× mcu_lid`, `4× battery_lid`, `2× -X probe_clamp`, `2× -Y usbc_cap`, `2× +X` draw lugs (`v1` external lugs / `v2` shoulder face).
+   - At `~220 °C`, press `14× M3×4×5` inserts flush into all `4.2 mm` bores: `4× mcu_lid`, `4× battery_lid`, `2× -X probe_clamp`, `2× -Y usbc_cap`, `2× +X` draw lugs (`v1.0` external lugs / `v2.1` shoulder face).
 2. **Soldering (Check Polarity Before Epoxy!):**
    - **MAX17048 `#5580` (no JST-PH `#4714` jumper):** Optionally cut the back `ON` LED trace. Solder bottom header **`VIN → 3V3`** *(never `5V`)*, **`GND → GND`**, **`SDA → D4 (GPIO5)`**, **`SCL → D5 (GPIO6)`** (leave `INT` & `QStart` open). Solder center **`BAT` / `GND`** holes *(verify back `+`/`-` silkscreen)* to post-`XT30U` `BAT+` / `BAT-`.
    - **Capacitive Soil v1.2 (`PH2.0-3P`):** **Black → Top Pin 2 `GND`**, **Red → Top Pin 3 `3V3`** *(never `5V`)*, **Yellow → Bottom `A0 (GPIO1)`**.
@@ -103,20 +103,20 @@ bash sh/build_and_package.sh [rhel|windows|both]   # default: both
    - Thread a small zip tie under the floor strain-relief saddle (`cube([5.5, 9.5, 3.0])`) inside Module 1, capture the `BAT+`/`BAT-` leads cleanly, cinch snug, and clip flush so docking forces never pull XIAO underside pads.
    - Dry-fit `XT30U-M` in Module 1 `+X` with its keyed `5.8 mm` male shroud protruding straight out `+X`, and dry-fit `XT30U-F` **100% flush** in Module 2 `-X`. Pack the inner wells with **Abatron STRUPOXY** 2-part thixotropic gel (keep off gold pins & O-ring grooves) and cure solid.
 4. **Device Placement Inside Module 1:**
-   - Attach the `+Y` `6.5 mm` (`1/4-36`) RP-SMA bulkhead if used (`v2` has an internal counterbore), and click the **`2.4 GHz U.FL`** coax plug flush onto the XIAO before powering.
+   - Attach the `+Y` `6.5 mm` (`1/4-36`) RP-SMA bulkhead if used (`v2.1` has an internal counterbore), and click the **`2.4 GHz U.FL`** coax plug flush onto the XIAO before powering.
    - Slide the Capacitive v1.2 blade out the `-X` slot (`24.4 × 3.2 mm`) with the upper SMD electronics safely inside Bay A.
    - Rotate the XIAO **90° sideways** into the printed cradle (`4.8 mm` rails + rear backstop) with **USB-C aimed straight out `-Y`**, and tuck MAX17048 `#5580` insulated inside Bay A below the lid rim.
 5. **Cord Placement (`2.5 mm` Buna-N 70A `#102283` + CA Glue):**
-   - Cut square ends and butt-glue with Loctite CA glue: **`mcu_lid`** (`~190–210 mm`), **`battery_lid`** (`~160–230 mm`), **`+X XT30U` face groove** (`~50 mm`), plus **`v2` only** `360°` radial piston groove on the `1/2"` stepped spigot (`~120–140 mm`). Press flat into each `2.6 × 1.6 mm` groove (light silicone grease helps `v2` radial piston slide).
+   - Cut square ends and butt-glue with Loctite CA glue: **`mcu_lid`** (`~190–210 mm`), **`battery_lid`** (`~160–230 mm`), **`+X XT30U` face groove** (`~50 mm`), plus **`v2.1` only** `360°` radial piston groove on the `1/2"` stepped spigot (`~120–140 mm`). Press flat into each `2.6 × 1.6 mm` groove (light silicone grease helps `v2.1` radial piston slide).
 6. **Battery Placement Inside Module 2:**
    - Seat **`2000 mAh #2011`** flat in Bay B, or drop in **`spacer_420mah`** and snap **`420 mAh #4236`** inside. Tuck lead slack clear of the lid O-ring groove.
 7. **Port & Lid Sealing (`DIN 912 M3 SS SHCS`, `ASIN B0GCSKJWNF`):**
    - Slip **`probe_clamp`** onto `-X`, pack **Permatex 82180** neutral oxime RTV *(never acetoxy RTV)* around the blade slot, bolt with **`2× M3×8 mm`**, and cure **lid-off 24 h**.
-   - Bolt **`mcu_lid`** (`4× M3×8 mm`) and **`battery_lid`** (`4× M3×8 mm`) in an X-pattern (`v2` drops flush into top rabbets with `6.2 × 3.2 mm` counterbores). *Leave `-Y usbc_cap` off until after USB-C flashing in step 9.*
+   - Bolt **`mcu_lid`** (`4× M3×8 mm`) and **`battery_lid`** (`4× M3×8 mm`) in an X-pattern (`v2.1` drops flush into top rabbets with `6.2 × 3.2 mm` counterbores). *Leave `-Y usbc_cap` off until after USB-C flashing in step 9.*
 8. **Module 1 to Module 2 Connection:**
-   - Align the asymmetric **`7.5 mm` hex guide pins** (`+1.5/-1.5 mm Z` stagger engages `1.7 mm` ahead of XT30U), push straight home compressing the `+X XT30U` face O-ring (and `v2` radial spigot O-ring), and tighten **`2× M3×14 mm`** draw-bolts *(never `M3×16`)* through `+X` draw-ears (`v1`) or by dropping them straight into Module 2's **`26.5 mm` (`+6 mm` beveled) side tool channels** (`v2`, sealed behind a solid `2.0 mm` inner wall) until flush.
+   - Align the asymmetric **`7.5 mm` hex guide pins** (`+1.5/-1.5 mm Z` stagger engages `1.7 mm` ahead of XT30U), push straight home compressing the `+X XT30U` face O-ring (and `v2.1` radial spigot O-ring), and tighten **`2× M3×14 mm`** draw-bolts *(never `M3×16`)* through `+X` draw-ears (`v1.0`) or by dropping them straight into Module 2's **`26.5 mm` (`+6 mm` beveled) side tool channels** (`v2.1`, sealed behind a solid `2.0 mm` inner wall) until flush.
 9. **Configure & Flash `moisture2` in the Sensor Monitor UI:**
    - Open **`Action ▾ → + Add Sensor`**: set `MQTT device_id = moisture2`, Friendly Name, Yard Zone, `Hardware Chip = XIAO ESP32-S3`, `Dry Calibration = 2.45`, `Wet Calibration = 1.05`, `Dry Alert = 28`, `Battery Alert (%) = 20`, `Deep Sleep = 30`, `Moisture Sensor Hardware = Auto-detect`, check **`Sensor Active (Watchdog Enabled)`**, and click **`Save Node`**.
    - Open **`Action ▾ → Flash Firmware`** *(or row `Actions ▾ → Flash Firmware`)*: **`Upload .yaml`** (`moisture2.yaml` from Studio **Firmware Builder**, or pick **`Preset: XIAO ESP32-S3 Soil Node (Default)`**, set **`Save as: moisture2.yaml`**, and click **`Sync YAML to moisture2`**). Keep **`Auto-generate missing *_api_key / *_ota_password & seed MQTT/webserver`** checked and confirm `secrets.yaml`.
    - Plug USB-C from the **Pi 4B** into `-Y`, choose Build Host **`Pi 4B (Local)`** or **`Remote Host (SSH)`**, set Target Method to **`USB Serial (Pi 4B)`**, click **`Rescan USB`** (`/dev/ttyACM*`), and click **`Build & Flash Device`** (or **`Remote Build & Flash Device`**).
-   - Once telemetry appears in **Sensor Fleet**, unplug USB, press **`usbc_grommet`** in `-Y`, and bolt **`usbc_cap`** with **`2× M3×8 mm`** (`+ 2× M3` washers on `v1`; flush counterbore on `v2`). Use **`Wi-Fi OTA`** for all future updates!
+   - Once telemetry appears in **Sensor Fleet**, unplug USB, press **`usbc_grommet`** in `-Y`, and bolt **`usbc_cap`** with **`2× M3×8 mm`** (`+ 2× M3` washers on `v1.0`; flush counterbore on `v2.1`). Use **`Wi-Fi OTA`** for all future updates!
