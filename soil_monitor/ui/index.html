@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Yard Soil Monitor — Home Assistant</title>
-    <link rel="stylesheet" href="./styles.css?v=0.1.87" />
+    <link rel="stylesheet" href="./styles.css?v=0.1.93" />
   </head>
   <body class="app-body">
     <div class="app-shell">
@@ -64,31 +64,49 @@
               </svg>
               Apply Restart
             </button>
-            <button type="button" id="btn-text-alerts" class="btn-secondary">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
-              </svg>
-              Text Alerts
-            </button>
-            <button type="button" id="btn-alert-log" class="btn-secondary">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M19 17V5a2 2 0 0 0-2-2H4"></path>
-                <path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"></path>
-              </svg>
-              <span id="btn-alert-log-label">Alert Log</span>
-            </button>
-            <button type="button" id="btn-flash-firmware" class="btn-cyan-soft">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"></path>
-              </svg>
-              Flash Firmware
-            </button>
-            <button type="button" id="btn-test-reading" class="btn-secondary">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path>
-              </svg>
-              Test Reading
-            </button>
+            <div class="top-action-dropdown">
+              <button
+                type="button"
+                id="btn-top-action"
+                class="actions-dropdown-btn top-action-btn"
+                aria-haspopup="menu"
+                aria-expanded="false"
+                aria-controls="top-action-menu"
+              >
+                <span>Action</span>
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6"></path>
+                </svg>
+              </button>
+              <div id="top-action-menu" class="actions-menu top-action-menu hidden" role="menu" aria-label="Dashboard actions">
+                <button type="button" id="btn-text-alerts" class="actions-menu-item" role="menuitem">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+                  </svg>
+                  <span>Text Alerts</span>
+                </button>
+                <button type="button" id="btn-alert-log" class="actions-menu-item" role="menuitem">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M19 17V5a2 2 0 0 0-2-2H4"></path>
+                    <path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"></path>
+                  </svg>
+                  <span id="btn-alert-log-label">Alert Log</span>
+                </button>
+                <button type="button" id="btn-flash-firmware" class="actions-menu-item is-flash" role="menuitem">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"></path>
+                  </svg>
+                  <span>Flash Firmware</span>
+                </button>
+                <div class="actions-menu-sep"></div>
+                <button type="button" id="btn-test-reading" class="actions-menu-item" role="menuitem">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path>
+                  </svg>
+                  <span>Test Reading</span>
+                </button>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -400,8 +418,8 @@
       <div id="fleet-actions-portal" class="actions-menu hidden" role="menu" aria-label="Sensor actions"></div>
     </div>
 
-    <script src="./charts.js?v=0.1.87"></script>
-    <script src="./modals.js?v=0.1.87"></script>
-    <script src="./app.js?v=0.1.87"></script>
+    <script src="./charts.js?v=0.1.93"></script>
+    <script src="./modals.js?v=0.1.93"></script>
+    <script src="./app.js?v=0.1.93"></script>
   </body>
 </html>

@@ -1098,6 +1098,31 @@
     });
   }
 
+  function closeTopActionMenu() {
+    var btn = document.getElementById('btn-top-action');
+    var menu = document.getElementById('top-action-menu');
+    if (menu) menu.classList.add('hidden');
+    if (btn) {
+      btn.classList.remove('is-open');
+      btn.setAttribute('aria-expanded', 'false');
+    }
+  }
+
+  function toggleTopActionMenu() {
+    var btn = document.getElementById('btn-top-action');
+    var menu = document.getElementById('top-action-menu');
+    if (!btn || !menu) return;
+    var opening = menu.classList.contains('hidden');
+    if (opening) {
+      closeActionsMenu();
+      menu.classList.remove('hidden');
+      btn.classList.add('is-open');
+      btn.setAttribute('aria-expanded', 'true');
+    } else {
+      closeTopActionMenu();
+    }
+  }
+
   function closeActionsMenu() {
     appState.openActionsDeviceId = null;
     var portal = document.getElementById('fleet-actions-portal');
@@ -1112,6 +1137,7 @@
   }
 
   function openActionsMenuForRow(row, anchorBtn) {
+    closeTopActionMenu();
     var portal = document.getElementById('fleet-actions-portal');
     if (!portal || !anchorBtn) return;
 
@@ -1200,36 +1226,55 @@
   }
 
   function bindStaticControls() {
+    var topActionBtn = document.getElementById('btn-top-action');
+    if (topActionBtn) {
+      topActionBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        toggleTopActionMenu();
+      });
+    }
     document.getElementById('nav-sms-btn').addEventListener('click', function () {
+      closeTopActionMenu();
       modals.openSmsModal();
     });
     document.getElementById('btn-text-alerts').addEventListener('click', function () {
+      closeTopActionMenu();
       modals.openSmsModal();
     });
     document.getElementById('nav-logs-btn').addEventListener('click', function () {
+      closeTopActionMenu();
       modals.openAlertLogsModal();
     });
     document.getElementById('btn-alert-log').addEventListener('click', function () {
+      closeTopActionMenu();
       modals.openAlertLogsModal();
     });
     document.getElementById('nav-flash-btn').addEventListener('click', function () {
+      closeTopActionMenu();
       modals.openFlashModal();
     });
     document.getElementById('btn-flash-firmware').addEventListener('click', function () {
+      closeTopActionMenu();
       modals.openFlashModal();
     });
     document.getElementById('nav-parms-btn').addEventListener('click', function () {
+      closeTopActionMenu();
       modals.openParmsModal();
     });
     document.getElementById('nav-docs-btn').addEventListener('click', function () {
+      closeTopActionMenu();
       modals.openDocsModal();
     });
     document.getElementById('nav-refresh-btn').addEventListener('click', fetchAll);
     document.getElementById('header-add-sensor-btn').addEventListener('click', function () {
+      closeTopActionMenu();
       modals.openSensorModal();
     });
     document.getElementById('btn-apply-restart').addEventListener('click', handleRestartEngine);
-    document.getElementById('btn-test-reading').addEventListener('click', handleSimulateTick);
+    document.getElementById('btn-test-reading').addEventListener('click', function () {
+      closeTopActionMenu();
+      handleSimulateTick();
+    });
 
     var mHoursSel = document.getElementById('m-hours-select');
     if (mHoursSel) {
@@ -1303,6 +1348,10 @@
     });
 
     document.addEventListener('click', function (e) {
+      var topWrap = document.querySelector('.top-action-dropdown');
+      if (topWrap && (!e.target || !topWrap.contains(e.target))) {
+        closeTopActionMenu();
+      }
       if (!appState.openActionsDeviceId) return;
       var portal = document.getElementById('fleet-actions-portal');
       if (portal && portal.contains(e.target)) return;
@@ -1311,12 +1360,14 @@
     });
 
     document.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape' && appState.openActionsDeviceId) {
-        closeActionsMenu();
+      if (e.key === 'Escape') {
+        closeTopActionMenu();
+        if (appState.openActionsDeviceId) closeActionsMenu();
       }
     });
 
     global.addEventListener('resize', function () {
+      closeTopActionMenu();
       if (appState.openActionsDeviceId) closeActionsMenu();
     });
   }
