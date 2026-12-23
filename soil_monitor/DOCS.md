@@ -14,14 +14,14 @@
 
 ## 1. Architecture & Workers
 
-- **Frontend (`ui/`):** Zero-build HTML/CSS/JS (`index.html`, `styles.css`, `charts.js`, `modals.js`, `app.js`) served directly from `/app/ui` using relative paths so it loads cleanly under both **Home Assistant Ingress** and direct HTTP (`http://<PI4B_LAN_IP>:7124`). Renders separate **Soil Moisture** and **Battery Power Remaining (%)** SVG charts with interactive pan/zoom down to 1-minute granularity.
-- **`MQTT_INGESTOR` (`mqtt_ingestor.py`):** Async `aiomqtt` listener subscribing to `<topic_prefix>/+/moisture`, `<topic_prefix>/+/battery`, and `<topic_prefix>/+/signal`. Dispatches on-demand RSSI checks (`POST /api/sensors/{device_id}/rssi-check` -> `<topic_prefix>/<device_id>/rssi_request`).
-- **`STORAGE_WORKER` (`storage.py`):** Batched SQLite WAL writer persisting telemetry in `/data/soil_monitor.db`. Includes `diagnose_sensor_presence()` and `filter_noisy_history_points()` so bare/floating pins display **`No moisture sensor`** (`level = "no_sensor"`, `moisture_pct = None`) and suppress ADC noise from Moisture charts while preserving Battery, Voltage, and RSSI. Supports per-node `sensor_mode` override (`auto`, `installed`, `none`).
+- **Frontend (`ui/`):** Zero-build HTML/CSS/JS (`index.html`, `styles.css`, `charts.js`, `modals.js`, `app.js`) served directly from `/app/ui` using relative paths so it loads cleanly under both **Home Assistant Ingress** and direct HTTP (`http://<PI4B_LAN_IP>:7124`). Renders separate **Soil Moisture**, **Battery Power Remaining (%)**, and **Wi-Fi Signal Strength (dBm)** SVG charts with interactive pan/zoom down to 1-minute granularity, plus the **Sensor Fleet** table with a per-row **Actions ▾** dropdown (**Flash Firmware**, **Edit Sensor**, **Delete Sensor**) and per-node **Firmware** badge.
+- **`MQTT_INGESTOR` (`mqtt_ingestor.py`):** Async `aiomqtt` listener subscribing to `<topic_prefix>/+/moisture`, `<topic_prefix>/+/battery`, and `<topic_prefix>/+/signal`. Extracts `ip_address`, `node_name`, and each sensor's own `firmware_version`, and dispatches on-demand RSSI checks (`POST /api/sensors/{device_id}/rssi-check` -> `<topic_prefix>/<device_id>/rssi_request`).
+- **`STORAGE_WORKER` (`storage.py`):** Batched SQLite WAL writer persisting telemetry in `/data/soil_monitor.db` (`readings`, `battery_readings`, `signal_readings`, `sensors`, `discovered_unregistered`, `alert_logs`). Includes `query_wifi_history()` (`GET /api/wifi-history`), `diagnose_sensor_presence()`, and `filter_noisy_history_points()` so bare/floating pins display **`No moisture sensor`** (`level = "no_sensor"`, `moisture_pct = None`) and suppress ADC noise from Moisture charts while preserving Battery, Voltage, and RSSI. Supports per-node `sensor_mode` override (`auto`, `installed`, `none`).
 - **`ANALYTICS_POOL` (`analytics.py`):** `ProcessPoolExecutor` computing linear drying slopes (`%/hr`) and irrigation jump events off the asyncio event loop.
 - **`STALE_WATCHDOG` (`coordinator.py`):** Flags nodes silent longer than `sleep_minutes * stale_multiplier + stale_grace_seconds`, and performs passive non-blocking `<node>.local` mDNS IPv4 resolution every `60s` for older nodes that have not yet reported `ip_address` in MQTT JSON.
 - **`PARMS_WATCHER` (`parms_watcher.py`):** Watches `/data/parms.ini` SHA-256 changes and preserves `<REDACTED>` secrets across dashboard edits.
 - **`SMS_ALERTER` (`sms_alerter.py`):** Sends dry alerts (`twilio`, `email_sms`, `webhook`) when active sensors cross `dry_alert_pct`, skipping `no_sensor` / `fault` nodes.
-- **`ESPHOME_FLASHER` (`esphome_flasher.py`):** Compiles YAML + masked `secrets.yaml` locally in `/opt/esphome-venv` or remotely via SSH/SFTP, then flashes over `/dev/ttyACM*` / `/dev/ttyUSB*` or Wi-Fi OTA. Built-in presets automatically publish `ip_address` (from `wifi_info`) and `node_name` (`App.get_name()`) over MQTT for display in the **IP / Node Name** fleet column.
+- **`ESPHOME_FLASHER` (`esphome_flasher.py`):** Auto-bumps `substitutions.firmware_version` (`-rN`) whenever device YAML changes, compiles YAML + masked `secrets.yaml` locally in `/opt/esphome-venv` or remotely via SSH/SFTP, then flashes over `/dev/ttyACM*` / `/dev/ttyUSB*` or Wi-Fi OTA. Built-in presets automatically publish `ip_address` (from `wifi_info`), `node_name` (`App.get_name()`), and `firmware_version` (`${firmware_version}`) over MQTT.
 
 ---
 
@@ -29,9 +29,9 @@
 
 - **Automatic Service Discovery (Recommended):** Leave `mqtt_password` blank in the add-on **Configuration** tab; Home Assistant Supervisor injects `core-mosquitto` credentials via `bashio::services mqtt`.
 - **Manual Override:** Set `mqtt_username` / `mqtt_password` in HA Add-on Options or edit `[mqtt]` in **Edit parms.ini** and restart (`exit 75`).
-- **Moisture JSON (`<topic_prefix>/<node_id>/moisture`):** `{ "device_id", "node_name", "ip_address", "chip", "voltage", "unit", "level", "sensor_present", "diag_reason", "source", "rssi_dbm", "battery_pct", "battery_v", "ts" }`
-- **Battery JSON (`<topic_prefix>/<node_id>/battery`):** `{ "device_id", "node_name", "ip_address", "battery_pct", "battery_v", "rssi_dbm", "ts" }`
-- **Signal JSON (`<topic_prefix>/<node_id>/signal`):** `{ "device_id", "node_name", "ip_address", "chip", "rssi_dbm", "source", "ts" }`
+- **Moisture JSON (`<topic_prefix>/<node_id>/moisture`):** `{ "device_id", "node_name", "firmware_version", "ip_address", "chip", "voltage", "unit", "level", "sensor_present", "diag_reason", "source", "rssi_dbm", "battery_pct", "battery_v", "ts" }`
+- **Battery JSON (`<topic_prefix>/<node_id>/battery`):** `{ "device_id", "node_name", "firmware_version", "ip_address", "battery_pct", "battery_v", "rssi_dbm", "ts" }`
+- **Signal JSON (`<topic_prefix>/<node_id>/signal`):** `{ "device_id", "node_name", "firmware_version", "ip_address", "chip", "rssi_dbm", "source", "ts" }`
 
 ---
 
@@ -49,8 +49,9 @@
    - **Pi 4B (Local):** Runs `/opt/esphome-venv` with `compile_process_limit: 1` (`ESPHOME_DEFAULT_COMPILE_PROCESS_LIMIT=1`) to avoid Pi 4B OOM kills.
    - **Remote Host (SSH):** Connects over `TCP/22` (`paramiko` + TOFU `known_hosts`) using `[remote_build]` in `/data/parms.ini` (`host`, `port`, `username`, `auth_mode`=`password|ssh_key`, `cache_dir` default `~/.cache/soilmonitor-esphome`, `clean_remote_secrets`). Bootstraps `venv-esphome-<ver>`, caches `PLATFORMIO_CORE_DIR`, strips `compile_process_limit: 1` for multi-core compiles, SFTP-downloads `.bin` files to `/data/esphome/bins/<node>/`, and flashes locally.
 2. **Target Method:** Select **USB Serial (Pi 4B)** (`/dev/ttyACM*` / `/dev/ttyUSB*`, `uart: true`) or **Wi-Fi OTA** (`<node>.local` / IP).
-3. **YAML & `secrets.yaml` (`/data/esphome/secrets.yaml`, `chmod 600`):** Load generic presets (`soil-node-s3`, `soil-node-c3`, `multi-sensor-node`) or paste custom YAML. Checking **Auto-generate missing `*_api_key` / `*_ota_password` & seed MQTT/webserver** populates missing `!secret` keys automatically.
+3. **YAML & `secrets.yaml` (`/data/esphome/secrets.yaml`, `chmod 600`):** Load generic presets (`soil-node-s3`, `soil-node-c3`, `multi-sensor-node`) or paste custom YAML. When you launch **Flash Firmware** from a row's **Actions ▾** menu in **Sensor Fleet**, Soil Monitor pre-selects that node's saved YAML (or matching preset) and OTA target (`ip_address` or `<node>.local`), and automatically increments `firmware_version` (`-rN`) whenever the YAML text changes. Checking **Auto-generate missing `*_api_key` / `*_ota_password` & seed MQTT/webserver** populates missing `!secret` keys automatically.
 4. **Cache Cleanup:** **Clean Build Cache** / **Purge Toolchains** / **Clean All** work for both local Pi 4B caches (`/data/build/`, `/data/esphome/.esphome/`, `/data/esphome/bins/`, `/data/.platformio/`) and remote SSH caches while preserving all `.yaml` and `secrets.yaml` files.
+5. **MAX17048 `#5580` Hardware Links:** [Adafruit Learn Guide PDF](https://cdn-learn.adafruit.com/downloads/pdf/adafruit-max17048-lipoly-liion-fuel-gauge-and-battery-monitor.pdf) · [Analog Devices MAX17048/17049 Datasheet PDF](https://www.analog.com/media/en/technical-documentation/data-sheets/max17048-max17049.pdf) · [YouTube Tutorial (@ 1:06)](https://www.youtube.com/watch?v=igxGBNyoMQw&t=66s)
 
 ---
 

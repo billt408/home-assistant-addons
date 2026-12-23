@@ -337,6 +337,7 @@ class SoilCoordinator:
             row["sms_cooldown_remaining_s"] = cooldown_left_s
             row["ip_address"] = str(s.get("ip_address") or "").strip() or None
             row["node_name"] = str(s.get("node_name") or "").strip() or None
+            row["firmware_version"] = str(s.get("firmware_version") or "").strip() or None
             row["analytics"] = self.analytics_by_sensor.get(dev_id, {})
             enriched_sensors.append(row)
 

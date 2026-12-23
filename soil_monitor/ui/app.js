@@ -23,20 +23,41 @@
     '<path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"></path>' +
     '</svg>';
 
+  var ICON_ZAP_SM =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"></path>' +
+    '</svg>';
+
+  var ICON_EDIT_SM =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M12 20h9"></path>' +
+    '<path d="M16.376 3.622a1 1 0 0 1 3.002 3.002L7.368 18.635a2 2 0 0 1-.855.506l-2.872.838a.5.5 0 0 1-.62-.62l.838-2.872a2 2 0 0 1 .506-.854z"></path>' +
+    '</svg>';
+
+  var ICON_CHEVRON_DOWN_SM =
+    '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="m6 9 6 6 6-6"></path>' +
+    '</svg>';
+
   var appState = {
     data: null,
     history: {},
     batteryHistory: {},
+    wifiHistory: {},
     hours: 24,
     batteryHours: 24,
+    wifiHours: 24,
     metric: 'moisture_pct',
     batteryMetric: 'battery_pct',
     zoneFilter: 'ALL',
     searchText: '',
     hiddenNodes: {},
     hiddenBatteryNodes: {},
+    hiddenWifiNodes: {},
     moistureZoom: null,
     batteryZoom: null,
+    wifiZoom: null,
+    openActionsDeviceId: null,
     loading: true,
     nowMs: Date.now(),
     resettingCooldownId: null,
@@ -185,6 +206,11 @@
         if (p.ts > latest) latest = p.ts;
       });
     });
+    Object.keys(appState.wifiHistory).forEach(function (k) {
+      (appState.wifiHistory[k] || []).forEach(function (p) {
+        if (p.ts > latest) latest = p.ts;
+      });
+    });
     return latest;
   }
 
@@ -254,6 +280,32 @@
     },
   });
 
+  var wifiChartCtrl = SoilCharts.createInteractiveChartController({
+    svgId: 'wifi-svg',
+    clipId: 'wifi-plot-clip',
+    emptyId: 'wifi-empty',
+    wrapId: 'wifi-chart-wrap',
+    legendId: 'wifi-legend',
+    cursorId: 'wifi-cursor',
+    panLeftId: 'w-pan-left',
+    zoomOutId: 'w-zoom-out',
+    zoomLabelId: 'w-zoom-label',
+    zoomInId: 'w-zoom-in',
+    panRightId: 'w-pan-right',
+    zoomResetId: 'w-zoom-reset',
+    rssiBands: true,
+    showRssiBadge: true,
+    onZoomChange: function (nextRange, shouldRefetch) {
+      appState.wifiZoom = nextRange;
+      renderWifiChart();
+      if (shouldRefetch) scheduleZoomFetch();
+    },
+    onToggleNode: function (deviceId) {
+      appState.hiddenWifiNodes[deviceId] = !appState.hiddenWifiNodes[deviceId];
+      renderWifiChart();
+    },
+  });
+
   function scheduleZoomFetch() {
     if (zoomFetchTimer) global.clearTimeout(zoomFetchTimer);
     zoomFetchTimer = global.setTimeout(fetchAll, 160);
@@ -291,14 +343,26 @@
         bParams.set('end_ts', String(Math.ceil(appState.batteryZoom.endTs + bPad)));
       }
 
+      var wParams = new URLSearchParams({ hours: String(appState.wifiHours) });
+      if (appState.wifiZoom) {
+        var wPad = Math.min(
+          1800,
+          Math.max(60, Math.round((appState.wifiZoom.endTs - appState.wifiZoom.startTs) * 0.35))
+        );
+        wParams.set('start_ts', String(Math.floor(appState.wifiZoom.startTs - wPad)));
+        wParams.set('end_ts', String(Math.ceil(appState.wifiZoom.endTs + wPad)));
+      }
+
       var responses = await Promise.all([
         fetch('api/state'),
         fetch('api/history?' + mParams.toString()),
         fetch('api/battery-history?' + bParams.toString()),
+        fetch('api/wifi-history?' + wParams.toString()),
       ]);
       var stRes = responses[0];
       var hRes = responses[1];
       var bRes = responses[2];
+      var wRes = responses[3];
 
       if (!stRes.ok) throw new Error('HTTP ' + stRes.status);
       appState.data = await stRes.json();
@@ -309,6 +373,10 @@
       if (bRes.ok) {
         var bJson = await bRes.json();
         appState.batteryHistory = bJson.series || {};
+      }
+      if (wRes.ok) {
+        var wJson = await wRes.json();
+        appState.wifiHistory = wJson.series || {};
       }
     } catch (err) {
       notify('err', 'Backend sync failed: ' + (err && err.message ? err.message : 'Unknown error'));
@@ -521,6 +589,17 @@
       'Publish <span class="font-mono">battery_pct</span> / <span class="font-mono">battery_v</span> to <span class="font-mono">' +
       escapeHtml(prefix) +
       '/+/battery</span> (or include in moisture JSON) or click Test Reading above.';
+    var wifiPrefixEl = document.getElementById('wifi-topic-prefix');
+    if (wifiPrefixEl) wifiPrefixEl.textContent = prefix;
+    var wifiEmptyEl = document.getElementById('wifi-empty-sub');
+    if (wifiEmptyEl) {
+      wifiEmptyEl.innerHTML =
+        'Publish <span class="font-mono">rssi_dbm</span> / <span class="font-mono">wifi_rssi</span> to <span class="font-mono">' +
+        escapeHtml(prefix) +
+        '/+/signal</span> or <span class="font-mono">' +
+        escapeHtml(prefix) +
+        '/+/moisture</span>, or click Check in Sensor Fleet.';
+    }
 
     renderClockAndMeta();
   }
@@ -609,6 +688,7 @@
           chip: (found && found.chip) || 'XIAO ESP32-S3',
           ip_address: (found && found.ip_address) || '',
           node_name: (found && found.node_name) || '',
+          firmware_version: (found && found.firmware_version) || '',
         });
       });
     });
@@ -657,6 +737,30 @@
       yMaxPct: 100,
       yMinVolt: 3.2,
       yMaxVolt: 4.3,
+      timezone: appState.data ? appState.data.timezone : undefined,
+    });
+  }
+
+  function renderWifiChart() {
+    var sensors = (appState.data && appState.data.sensors) || [];
+    wifiChartCtrl.render({
+      sensors: sensors,
+      historyByDevice: appState.wifiHistory,
+      hiddenNodes: appState.hiddenWifiNodes,
+      sensorStyleMap: buildSensorStyleMap(sensors),
+      metric: 'rssi_dbm',
+      fieldKey: 'rssi_dbm',
+      isPct: false,
+      hours: appState.wifiHours,
+      zoomRange: appState.wifiZoom,
+      sharedMaxTs: computeSharedMaxTs(),
+      height: 250,
+      padL: 58,
+      yMin: -100,
+      yMax: -20,
+      yTicks: [-100, -80, -60, -40, -20],
+      yUnit: ' dBm',
+      yDecimals: 0,
       timezone: appState.data ? appState.data.timezone : undefined,
     });
   }
@@ -726,7 +830,9 @@
           ' ' +
           (s.ip_address || '') +
           ' ' +
-          (s.node_name || '')
+          (s.node_name || '') +
+          ' ' +
+          (s.firmware_version || '')
         )
           .toLowerCase()
           .indexOf(q) === -1
@@ -809,6 +915,14 @@
           : s.ip_address
           ? s.device_id
           : 'Not reported';
+        var fwStr = String(s.firmware_version || '').trim();
+        var fwHtml = fwStr
+          ? '<span class="fw-badge font-mono" title="Firmware reported by ' +
+            escapeHtml(s.device_id) +
+            '">' +
+            escapeHtml(fwStr.charAt(0).toLowerCase() === 'v' ? fwStr : 'v' + fwStr) +
+            '</span>'
+          : '<span class="text-slate-400 font-mono" title="Update &amp; flash node firmware to report version">--</span>';
 
         return (
           '<tr class="' +
@@ -829,6 +943,9 @@
           '    <div class="node-sub font-mono">' +
           escapeHtml(netHostStr) +
           '</div>' +
+          '  </td>' +
+          '  <td class="whitespace-nowrap">' +
+          fwHtml +
           '  </td>' +
           '  <td class="text-right font-mono tabular-nums font-semibold text-slate-900">' +
           (!isNoSensor && s.last_moisture_pct !== null && s.last_moisture_pct !== undefined
@@ -912,13 +1029,14 @@
           '    </div>' +
           '  </td>' +
           '  <td class="text-right whitespace-nowrap">' +
-          '    <button type="button" data-edit-sensor="' +
+          '    <button type="button" data-actions-menu="' +
           escapeHtml(s.device_id) +
-          '" class="btn-link-cyan">Edit</button>' +
-          '    <button type="button" data-delete-sensor="' +
-          escapeHtml(s.device_id) +
-          '" title="Delete sensor" class="btn-link-rose">' +
-          ICON_TRASH_SM +
+          '" aria-haspopup="menu" aria-expanded="' +
+          (appState.openActionsDeviceId === s.device_id ? 'true' : 'false') +
+          '" class="actions-dropdown-btn' +
+          (appState.openActionsDeviceId === s.device_id ? ' is-open' : '') +
+          '"><span>Actions</span>' +
+          ICON_CHEVRON_DOWN_SM +
           '</button>' +
           '  </td>' +
           '</tr>'
@@ -927,12 +1045,13 @@
       .join('');
 
     container.innerHTML =
-      '<div class="table-scroll">' +
+      '<div class="table-scroll" id="fleet-table-scroll">' +
       '  <table class="fleet-table">' +
       '    <thead>' +
       '      <tr>' +
       '        <th>Node / Zone</th>' +
       '        <th>IP / Node Name</th>' +
+      '        <th>Firmware</th>' +
       '        <th class="text-right">Moisture</th>' +
       '        <th class="text-right">Voltage</th>' +
       '        <th class="text-right">Battery</th>' +
@@ -950,6 +1069,11 @@
       '  </table>' +
       '</div>';
 
+    var scrollWrap = document.getElementById('fleet-table-scroll');
+    if (scrollWrap) {
+      scrollWrap.addEventListener('scroll', closeActionsMenu, { passive: true });
+    }
+
     container.querySelectorAll('button[data-check-rssi]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         handleCheckSensorRssi(btn.getAttribute('data-check-rssi'));
@@ -962,20 +1086,87 @@
       });
     });
 
-    container.querySelectorAll('button[data-edit-sensor]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        var devId = btn.getAttribute('data-edit-sensor');
+    container.querySelectorAll('button[data-actions-menu]').forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var devId = btn.getAttribute('data-actions-menu');
+        if (appState.openActionsDeviceId === devId) {
+          closeActionsMenu();
+          return;
+        }
         var row = list.find(function (r) {
           return r.device_id === devId;
         });
-        if (row) modals.openSensorModal(row);
+        if (row) {
+          openActionsMenuForRow(row, btn);
+        }
       });
     });
+  }
 
-    container.querySelectorAll('button[data-delete-sensor]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        handleDeleteSensor(btn.getAttribute('data-delete-sensor'));
-      });
+  function closeActionsMenu() {
+    appState.openActionsDeviceId = null;
+    var portal = document.getElementById('fleet-actions-portal');
+    if (portal) {
+      portal.classList.add('hidden');
+      portal.innerHTML = '';
+    }
+    document.querySelectorAll('button[data-actions-menu].is-open').forEach(function (btn) {
+      btn.classList.remove('is-open');
+      btn.setAttribute('aria-expanded', 'false');
+    });
+  }
+
+  function openActionsMenuForRow(row, anchorBtn) {
+    var portal = document.getElementById('fleet-actions-portal');
+    if (!portal || !anchorBtn) return;
+
+    document.querySelectorAll('button[data-actions-menu].is-open').forEach(function (btn) {
+      btn.classList.remove('is-open');
+      btn.setAttribute('aria-expanded', 'false');
+    });
+
+    appState.openActionsDeviceId = row.device_id;
+    anchorBtn.classList.add('is-open');
+    anchorBtn.setAttribute('aria-expanded', 'true');
+
+    portal.innerHTML =
+      '<button type="button" data-portal-action="flash" class="actions-menu-item is-flash" role="menuitem">' +
+      ICON_ZAP_SM +
+      '<span>Flash Firmware</span></button>' +
+      '<button type="button" data-portal-action="edit" class="actions-menu-item" role="menuitem">' +
+      ICON_EDIT_SM +
+      '<span>Edit Sensor</span></button>' +
+      '<div class="actions-menu-sep"></div>' +
+      '<button type="button" data-portal-action="delete" class="actions-menu-item is-danger" role="menuitem">' +
+      ICON_TRASH_SM +
+      '<span>Delete Sensor</span></button>';
+
+    portal.style.visibility = 'hidden';
+    portal.classList.remove('hidden');
+
+    var btnRect = anchorBtn.getBoundingClientRect();
+    var menuRect = portal.getBoundingClientRect();
+    var left = Math.max(8, Math.min(global.innerWidth - menuRect.width - 8, btnRect.right - menuRect.width));
+    var top = btnRect.bottom + 4;
+    if (top + menuRect.height > global.innerHeight - 8) {
+      top = Math.max(8, btnRect.top - menuRect.height - 4);
+    }
+    portal.style.left = Math.round(left) + 'px';
+    portal.style.top = Math.round(top) + 'px';
+    portal.style.visibility = 'visible';
+
+    portal.querySelector('[data-portal-action="flash"]').addEventListener('click', function () {
+      closeActionsMenu();
+      modals.openFlashModal({ sensor: row });
+    });
+    portal.querySelector('[data-portal-action="edit"]').addEventListener('click', function () {
+      closeActionsMenu();
+      modals.openSensorModal(row);
+    });
+    portal.querySelector('[data-portal-action="delete"]').addEventListener('click', function () {
+      closeActionsMenu();
+      handleDeleteSensor(row.device_id);
     });
   }
 
@@ -1009,6 +1200,7 @@
     renderUnregisteredSection();
     renderMoistureChart();
     renderBatteryChart();
+    renderWifiChart();
     renderFleetTable();
     renderWorkersGrid();
   }
@@ -1097,9 +1289,43 @@
       });
     });
 
+    var wHoursGrp = document.getElementById('w-hours-group');
+    if (wHoursGrp) {
+      wHoursGrp.querySelectorAll('button[data-hours]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          wHoursGrp.querySelectorAll('button[data-hours]').forEach(function (b) {
+            b.classList.remove('active');
+          });
+          btn.classList.add('active');
+          appState.wifiZoom = null;
+          appState.wifiHours = Number(btn.getAttribute('data-hours'));
+          renderWifiChart();
+          fetchAll();
+        });
+      });
+    }
+
     document.getElementById('fleet-search-input').addEventListener('input', function (e) {
       appState.searchText = e.target.value;
       renderFleetTable();
+    });
+
+    document.addEventListener('click', function (e) {
+      if (!appState.openActionsDeviceId) return;
+      var portal = document.getElementById('fleet-actions-portal');
+      if (portal && portal.contains(e.target)) return;
+      if (e.target && e.target.closest && e.target.closest('button[data-actions-menu]')) return;
+      closeActionsMenu();
+    });
+
+    document.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && appState.openActionsDeviceId) {
+        closeActionsMenu();
+      }
+    });
+
+    global.addEventListener('resize', function () {
+      if (appState.openActionsDeviceId) closeActionsMenu();
     });
   }
 

@@ -574,7 +574,8 @@ code, pre, .font-mono {
   height: 280px;
 }
 
-.chart-svg-battery {
+.chart-svg-battery,
+.chart-svg-wifi {
   height: 250px;
 }
 
@@ -916,6 +917,98 @@ code, pre, .font-mono {
 
 .btn-link-rose:hover {
   color: #9f1239;
+}
+
+.fw-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background-color: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  color: #0f172a;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.actions-dropdown-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background-color: #ffffff;
+  color: #0f172a;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.actions-dropdown-btn:hover,
+.actions-dropdown-btn.is-open {
+  background-color: #f8fafc;
+  border-color: #0891b2;
+  color: #0e7490;
+}
+
+.actions-menu {
+  position: fixed;
+  z-index: 60;
+  min-width: 176px;
+  padding: 4px;
+  border-radius: 8px;
+  border: 1px solid #cbd5e1;
+  background-color: #ffffff;
+  box-shadow: 0 10px 25px -5px rgba(15, 23, 42, 0.16), 0 4px 10px -4px rgba(15, 23, 42, 0.1);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.actions-menu-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: #0f172a;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.actions-menu-item:hover {
+  background-color: #f1f5f9;
+}
+
+.actions-menu-item.is-flash {
+  color: #0e7490;
+}
+
+.actions-menu-item.is-flash:hover {
+  background-color: #ecfeff;
+}
+
+.actions-menu-item.is-danger {
+  color: #e11d48;
+}
+
+.actions-menu-item.is-danger:hover {
+  background-color: #fff1f2;
+}
+
+.actions-menu-sep {
+  height: 1px;
+  margin: 2px 4px;
+  background-color: #e2e8f0;
 }
 
 /* Workers Strip */

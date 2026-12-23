@@ -249,6 +249,12 @@
         '" class="field-input font-mono" />' +
         '    </div>' +
         '    <div style="grid-column:1 / -1;">' +
+        '      <label class="field-label">Reported Firmware Version (auto-captured from node MQTT telemetry)</label>' +
+        '      <input id="sf-firmware-version" value="' +
+        escapeHtml(p.firmware_version || '') +
+        '" placeholder="Unreported (reported automatically by updated firmware)" class="field-input font-mono" />' +
+        '    </div>' +
+        '    <div style="grid-column:1 / -1;">' +
         '      <label class="field-label">Moisture Sensor Hardware</label>' +
         '      <select id="sf-sensor-mode" class="field-select">' +
         '        <option value="auto"' +
@@ -298,6 +304,12 @@
           active: document.getElementById('sf-active').checked,
           notes: sensorNotesCarry,
         };
+        var fwVal = document.getElementById('sf-firmware-version').value.trim();
+        if (fwVal) {
+          body.firmware_version = fwVal;
+        } else if (p.firmware_version) {
+          body.firmware_version = '';
+        }
         try {
           var res = await fetch('api/sensors', {
             method: 'POST',
@@ -2300,6 +2312,9 @@
         });
         var json = await res.json();
         if (!res.ok) throw new Error(json.message || 'Could not start ESPHome job');
+        if (json.job && json.job.device_yaml) {
+          flashState.deviceYaml = json.job.device_yaml;
+        }
         flashState.activeJob = json.job;
         flashState.busy = false;
         renderFlashModal();
@@ -2397,6 +2412,74 @@
       return updated;
     }
 
+    function bumpYamlFwRevision(yamlText) {
+      var text = String(yamlText || '');
+      var m = text.match(/^[ \t]*firmware_version[ \t]*:[ \t]*["']?([^"'\r\n#]+)["']?/m);
+      if (m && m[1]) {
+        var cur = m[1].trim();
+        var revMatch = cur.match(/^(.*)-r(\d+)$/);
+        var nextVer = revMatch ? revMatch[1] + '-r' + (parseInt(revMatch[2], 10) + 1) : cur + '-r2';
+        return text.replace(
+          /^([ \t]*firmware_version[ \t]*:[ \t]*["']?)([^"'\r\n#]+)(["']?)/m,
+          '$1' + nextVer + '$3'
+        );
+      }
+      var st = deps.getState ? deps.getState() : null;
+      var baseVer = (st && st.app_version ? String(st.app_version) : '0.1.86') + '-r1';
+      if (/^substitutions:[ \t]*$/m.test(text)) {
+        return text.replace(/^substitutions:[ \t]*$/m, 'substitutions:\n  firmware_version: "' + baseVer + '"');
+      }
+      return text;
+    }
+
+    function applyFlashSensorTarget(sensor) {
+      if (!sensor) return;
+      var candidates = [];
+      [sensor.node_name, sensor.device_id].forEach(function (v) {
+        var clean = String(v || '').trim();
+        if (!clean) return;
+        candidates.push(clean.toLowerCase());
+        candidates.push(clean.toLowerCase().replace(/[^a-z0-9_-]/g, '-'));
+        candidates.push(clean.toLowerCase().replace(/-/g, '_'));
+      });
+      var savedMatch = flashState.savedDevices.find(function (d) {
+        var stem = filenameStem(d.filename).toLowerCase();
+        var yNode = extractYamlNodeName(d.content).toLowerCase();
+        return candidates.indexOf(stem) !== -1 || (yNode && candidates.indexOf(yNode) !== -1);
+      });
+      if (savedMatch) {
+        flashState.filename = savedMatch.filename;
+        flashState.deviceYaml = savedMatch.content;
+        flashState.selectedTemplateKey = 'saved:' + savedMatch.filename;
+      } else {
+        var chipStr = String(sensor.chip || '').toLowerCase();
+        var devLower = String(sensor.device_id || '').toLowerCase();
+        var presetMatch =
+          flashState.presets.find(function (p) {
+            return devLower === 'device1' && p.id === 'device1_s3';
+          }) ||
+          flashState.presets.find(function (p) {
+            return chipStr.indexOf('c3') !== -1 && p.id.indexOf('c3') !== -1;
+          }) ||
+          flashState.presets[0];
+        if (presetMatch) {
+          var targetStem = String(sensor.node_name || sensor.device_id || filenameStem(presetMatch.filename))
+            .trim()
+            .replace(/[^A-Za-z0-9_-]/g, '-');
+          flashState.filename = targetStem + '.yaml';
+          flashState.deviceYaml = syncYamlNodeName(presetMatch.content, targetStem);
+          flashState.selectedTemplateKey = 'preset:' + presetMatch.id;
+        }
+      }
+      var targetHost = String(sensor.ip_address || '').trim() ||
+        (String(sensor.node_name || sensor.device_id || '').trim()
+          ? String(sensor.node_name || sensor.device_id).trim() + '.local'
+          : '');
+      if (targetHost) {
+        flashState.otaTarget = targetHost;
+      }
+    }
+
     function updateFlashMismatchBannerOnly() {
       var wrap = document.getElementById('flash-node-mismatch-wrap');
       if (!wrap) return;
@@ -2411,11 +2494,11 @@
           syncFlashInputsToState();
           var targetStem = filenameStem(flashState.filename);
           if (!targetStem) return;
-          flashState.deviceYaml = syncYamlNodeName(flashState.deviceYaml, targetStem);
+          flashState.deviceYaml = bumpYamlFwRevision(syncYamlNodeName(flashState.deviceYaml, targetStem));
           var ymArea = document.getElementById('flash-device-yaml');
           if (ymArea) ymArea.value = flashState.deviceYaml;
           updateFlashMismatchBannerOnly();
-          deps.notify('ok', 'Synced YAML device_name & secret keys to "' + targetStem + '"');
+          deps.notify('ok', 'Synced YAML device_name & firmware_version revision for "' + targetStem + '"');
         });
       }
     }
@@ -3141,7 +3224,7 @@
         .addEventListener('click', cancelActiveFlashJob);
     }
 
-    async function openFlashModal() {
+    async function openFlashModal(opts) {
       flashState.errorMsg = '';
       flashState.remoteNotice = '';
       flashState.confirmCleanScope = '';
@@ -3151,6 +3234,9 @@
         var json = await res.json();
         if (!res.ok) throw new Error(json.message || 'HTTP ' + res.status);
         applyFlashStateSnapshot(json, false);
+        if (opts && opts.sensor) {
+          applyFlashSensorTarget(opts.sensor);
+        }
         flashState.open = true;
         renderFlashModal();
         if (flashState.activeJob && flashState.activeJob.status === 'running') {

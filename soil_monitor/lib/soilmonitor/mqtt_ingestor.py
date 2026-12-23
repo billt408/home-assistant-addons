@@ -60,6 +60,15 @@ class MqttIngestorWorker:
             return None
         return s[:120]
 
+    @staticmethod
+    def _clean_firmware_version(raw: object) -> Optional[str]:
+        if raw is None or isinstance(raw, bool):
+            return None
+        s = str(raw).strip()
+        if not s or s.lower() in ("unknown", "none", "null", "nan", "unavailable"):
+            return None
+        return s[:64]
+
     @classmethod
     def parse_moisture_payload(cls, topic: str, raw_text: str) -> Optional[dict]:
         """Validate & normalize tumi/<id>/(moisture|battery|signal) payloads."""
@@ -160,8 +169,14 @@ class MqttIngestorWorker:
             if node_name:
                 break
 
+        firmware_version = None
+        for fw_key in ("firmware_version", "fw_version", "fw", "sw_version", "version"):
+            firmware_version = cls._clean_firmware_version(data.get(fw_key))
+            if firmware_version:
+                break
+
         if topic_kind == "signal":
-            if rssi_dbm is None and ip_address is None and node_name is None:
+            if rssi_dbm is None and ip_address is None and node_name is None and firmware_version is None:
                 return None
             return {
                 "kind": "signal",
@@ -170,6 +185,7 @@ class MqttIngestorWorker:
                 "rssi_dbm": rssi_dbm,
                 "ip_address": ip_address,
                 "node_name": node_name,
+                "firmware_version": firmware_version,
                 "source": str(data.get("source") or "mqtt_signal").strip(),
                 "ts": ts,
                 "topic": topic,
@@ -177,7 +193,7 @@ class MqttIngestorWorker:
             }
 
         if topic_kind == "battery":
-            if bat_pct is None and bat_v is None and ip_address is None and node_name is None:
+            if bat_pct is None and bat_v is None and ip_address is None and node_name is None and firmware_version is None:
                 return None
             return {
                 "kind": "battery",
@@ -187,6 +203,7 @@ class MqttIngestorWorker:
                 "battery_v": bat_v,
                 "ip_address": ip_address,
                 "node_name": node_name,
+                "firmware_version": firmware_version,
                 "source": str(data.get("source") or "mqtt_battery").strip(),
                 "rssi_dbm": rssi_dbm,
                 "ts": ts,
@@ -222,6 +239,7 @@ class MqttIngestorWorker:
             "diag_reason": str(data.get("diag_reason") or "").strip()[:160],
             "ip_address": ip_address,
             "node_name": node_name,
+            "firmware_version": firmware_version,
             "source": str(data.get("source") or "mqtt").strip(),
             "rssi_dbm": rssi_dbm,
             "battery_pct": bat_pct,

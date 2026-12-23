@@ -197,6 +197,87 @@ def extract_yaml_node_name(device_yaml: str, fallback_filename: str = "node.yaml
     return re.sub(r"[^A-Za-z0-9._-]", "_", stem) or "node"
 
 
+def extract_yaml_firmware_version(device_yaml: str) -> str:
+    text = str(device_yaml or "")
+    m = re.search(
+        r"^[ \t]*firmware_version[ \t]*:[ \t]*[\"']?([^\"'\r\n#]+)[\"']?",
+        text,
+        re.MULTILINE,
+    )
+    return m.group(1).strip() if m and m.group(1) else ""
+
+
+def _increment_firmware_revision(cur_ver: str) -> str:
+    clean = str(cur_ver or "").strip()
+    if not clean:
+        return f"{_cfg.APP_VERSION}-r1"
+    m = re.match(r"^(.*?)-r(\d+)$", clean)
+    if m:
+        return f"{m.group(1)}-r{int(m.group(2)) + 1}"
+    return f"{clean}-r2"
+
+
+def _upsert_yaml_firmware_substitution(device_yaml: str, fw_ver: str) -> str:
+    norm = str(device_yaml or "").replace("\r\n", "\n")
+    pat = re.compile(
+        r"^([ \t]*firmware_version[ \t]*:[ \t]*)([\"']?[^\"'\r\n#]*[\"']?)([ \t]*(?:#.*)?)$",
+        re.MULTILINE,
+    )
+    if pat.search(norm):
+        return pat.sub(lambda m: f'{m.group(1)}"{fw_ver}"{m.group(3)}', norm, count=1)
+
+    lines = norm.splitlines(keepends=True)
+    for idx, line in enumerate(lines):
+        if re.match(r"^\s*substitutions\s*:\s*(?:#.*)?$", line.rstrip("\r\n")):
+            indent = "  "
+            for follow in lines[idx + 1 :]:
+                if not follow.strip() or follow.lstrip().startswith("#"):
+                    continue
+                m_ind = re.match(r"^([ \t]+)\S", follow)
+                if m_ind:
+                    indent = m_ind.group(1)
+                break
+            lines.insert(idx + 1, f'{indent}firmware_version: "{fw_ver}"\n')
+            return "".join(lines)
+
+    insert_at = 0
+    while insert_at < len(lines) and (not lines[insert_at].strip() or lines[insert_at].lstrip().startswith("#")):
+        insert_at += 1
+    lines.insert(insert_at, f'substitutions:\n  firmware_version: "{fw_ver}"\n\n')
+    return "".join(lines)
+
+
+def bump_yaml_firmware_version(new_yaml: str, previous_yaml: Optional[str] = None) -> tuple[str, str, bool]:
+    """Ensure YAML carries firmware_version and auto-bump revision whenever YAML content changes."""
+    norm_new = str(new_yaml or "").replace("\r\n", "\n")
+    if norm_new and not norm_new.endswith("\n"):
+        norm_new += "\n"
+    cur_ver = extract_yaml_firmware_version(norm_new)
+
+    if previous_yaml is not None:
+        norm_prev = str(previous_yaml or "").replace("\r\n", "\n")
+        if norm_prev and not norm_prev.endswith("\n"):
+            norm_prev += "\n"
+        prev_ver = extract_yaml_firmware_version(norm_prev)
+        if norm_new.strip() == norm_prev.strip() and cur_ver:
+            return norm_new, cur_ver, False
+        if cur_ver and prev_ver and cur_ver != prev_ver:
+            return norm_new, cur_ver, False
+        next_ver = _increment_firmware_revision(cur_ver or prev_ver) if (cur_ver or prev_ver) else f"{_cfg.APP_VERSION}-r1"
+        updated = _upsert_yaml_firmware_substitution(norm_new, next_ver)
+        if not updated.endswith("\n"):
+            updated += "\n"
+        return updated, next_ver, True
+
+    if cur_ver:
+        return norm_new, cur_ver, False
+    init_ver = f"{_cfg.APP_VERSION}-r1"
+    updated = _upsert_yaml_firmware_substitution(norm_new, init_ver)
+    if not updated.endswith("\n"):
+        updated += "\n"
+    return updated, init_ver, True
+
+
 def _prepare_yaml_for_fast_remote(device_yaml: str) -> str:
     """Remove low-RAM Pi compile_process_limit: 1 cap on remote copy so fast build hosts use all cores."""
     out_lines: list[str] = []
@@ -629,9 +710,11 @@ def list_usb_ports() -> list[dict[str, Any]]:
 def get_builtin_presets() -> list[dict[str, str]]:
     prefix = _cfg.MQTT_TOPIC_PREFIX or "tumi"
     tz_name = _cfg.DISPLAY_TZ_NAME or "America/Los_Angeles"
+    default_fw = f"{_cfg.APP_VERSION}-r1"
     s3_moisture_yaml = f"""# Bare Seeed Studio XIAO ESP32-S3 Soil Moisture Node (Deep Sleep)
 substitutions:
   device_name: moisture4
+  firmware_version: "{default_fw}"
   sleep_minutes: "30"
   dry_voltage: "2.45"
   wet_voltage: "1.05"
@@ -695,6 +778,7 @@ mqtt:
             payload: |-
               root["device_id"] = "${{device_name}}";
               root["node_name"] = App.get_name().c_str();
+              root["firmware_version"] = "${{firmware_version}}";
               root["chip"] = "XIAO ESP32-S3";
               root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
               if (id(wifi_ip_addr).has_state()) {{
@@ -749,6 +833,7 @@ sensor:
             payload: |-
               root["device_id"] = "${{device_name}}";
               root["node_name"] = App.get_name().c_str();
+              root["firmware_version"] = "${{firmware_version}}";
               root["chip"] = "XIAO ESP32-S3";
               root["voltage"] = roundf(x * 1000.0f) / 1000.0f;
               root["sensor_present"] = id(diag_sensor_present);
@@ -794,6 +879,7 @@ text_sensor:
     c3_moisture_yaml = f"""# Bare Seeed Studio XIAO ESP32-C3 Soil Moisture Node (RISC-V)
 substitutions:
   device_name: c3-moisture4
+  firmware_version: "{default_fw}"
   sleep_minutes: "30"
 
 esphome:
@@ -846,6 +932,7 @@ mqtt:
             payload: |-
               root["device_id"] = "${{device_name}}";
               root["node_name"] = App.get_name().c_str();
+              root["firmware_version"] = "${{firmware_version}}";
               root["chip"] = "XIAO ESP32-C3";
               root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
               if (id(wifi_ip_addr).has_state()) {{
@@ -926,6 +1013,7 @@ sensor:
             payload: |-
               root["device_id"] = "${{device_name}}";
               root["node_name"] = App.get_name().c_str();
+              root["firmware_version"] = "${{firmware_version}}";
               root["chip"] = "XIAO ESP32-C3";
               root["voltage"] = roundf(x * 1000.0f) / 1000.0f;
               root["sensor_present"] = id(diag_sensor_present);
@@ -943,6 +1031,7 @@ sensor:
     device1_yaml = f"""# device1 — XIAO ESP32-S3 + Grove Base + AHT20 + Capacitive Soil + PIR
 substitutions:
   device_name: device1
+  firmware_version: "{default_fw}"
 
 time:
   - platform: sntp
@@ -1010,6 +1099,7 @@ mqtt:
             payload: |-
               root["device_id"] = "${{device_name}}";
               root["node_name"] = App.get_name().c_str();
+              root["firmware_version"] = "${{firmware_version}}";
               root["chip"] = "XIAO ESP32-S3";
               root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
               if (id(wifi_ip_addr).has_state()) {{
@@ -1090,6 +1180,7 @@ sensor:
             payload: |-
               root["device_id"] = "${{device_name}}";
               root["node_name"] = App.get_name().c_str();
+              root["firmware_version"] = "${{firmware_version}}";
               root["chip"] = "XIAO ESP32-S3";
               root["voltage"] = roundf(x * 1000.0f) / 1000.0f;
               root["sensor_present"] = id(diag_sensor_present);
@@ -1139,6 +1230,8 @@ class BuildFlashJob:
     finished_ts: Optional[float] = None
     exit_code: Optional[int] = None
     error: Optional[str] = None
+    firmware_version: Optional[str] = None
+    device_yaml: Optional[str] = None
     seeded_secrets: list[str] = field(default_factory=list)
     logs: deque[str] = field(default_factory=lambda: deque(maxlen=MAX_JOB_LOG_LINES))
     process: Optional[asyncio.subprocess.Process] = field(default=None, repr=False)
@@ -1159,6 +1252,8 @@ class BuildFlashJob:
             "elapsed_s": round(max(0.0, end - self.started_ts), 1),
             "exit_code": self.exit_code,
             "error": self.error,
+            "firmware_version": self.firmware_version,
+            "device_yaml": self.device_yaml,
             "seeded_secrets": list(self.seeded_secrets),
             "logs": list(self.logs),
         }
@@ -1631,11 +1726,19 @@ class EspHomeFlasherManager:
             validate_yaml_text(merged_sec, label="secrets.yaml", require_mapping=True)
             _atomic_write(sec_path, merged_sec, mode=0o600)
 
-        # Save device YAML
+        # Save device YAML & auto-bump firmware_version whenever YAML content changes
         dev_path = _esphome_dir() / clean_file
+        prev_yaml = dev_path.read_text(encoding="utf-8", errors="replace") if dev_path.is_file() else None
         normalized_dev_yaml = device_yaml.replace("\r\n", "\n")
         if not normalized_dev_yaml.endswith("\n"):
             normalized_dev_yaml += "\n"
+        fw_bumped = False
+        if clean_mode in ("compile_and_flash", "compile_only") or not dev_path.is_file():
+            normalized_dev_yaml, fw_version, fw_bumped = bump_yaml_firmware_version(
+                normalized_dev_yaml, prev_yaml
+            )
+        else:
+            fw_version = extract_yaml_firmware_version(normalized_dev_yaml)
         _atomic_write(dev_path, normalized_dev_yaml, mode=0o644)
 
         job_id = uuid4().hex[:10]
@@ -1645,10 +1748,16 @@ class EspHomeFlasherManager:
             filename=clean_file,
             target_device=target or "(compile only)",
             build_host=clean_host if clean_mode != "upload_only" else "local",
+            firmware_version=fw_version or None,
+            device_yaml=normalized_dev_yaml,
             seeded_secrets=seeded_keys,
         )
         if seeded_keys:
             job.logs.append(f"[soilmonitor] Auto-generated secrets in {sec_path}: {', '.join(seeded_keys)}")
+        if fw_bumped and fw_version:
+            job.logs.append(f"[soilmonitor] Auto-updated YAML firmware_version -> {fw_version}")
+        elif fw_version:
+            job.logs.append(f"[soilmonitor] Firmware version stamped: {fw_version}")
         job.logs.append(f"[soilmonitor] Saved {dev_path} ({len(normalized_dev_yaml.splitlines())} lines)")
 
         self._jobs[job_id] = job

@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Yard Soil Monitor — Home Assistant</title>
-    <link rel="stylesheet" href="./styles.css?v=0.1.84" />
+    <link rel="stylesheet" href="./styles.css?v=0.1.86" />
   </head>
   <body class="app-body">
     <div class="app-shell">
@@ -268,11 +268,79 @@
           </div>
         </section>
 
-        <!-- Yard Sensor Fleet Table + CRUD -->
+        <!-- Separate Wi-Fi Signal Strength (dBm) Chart -->
+        <section class="panel-card">
+          <div class="panel-header-row">
+            <div>
+              <h2 class="panel-title">Wi-Fi Signal Strength (dBm)</h2>
+              <p class="panel-subtitle">
+                Tracks RSSI (dBm) published to <span id="wifi-topic-prefix" class="font-mono">tumi</span>/+/signal &amp; moisture · Drag or scroll to zoom (1m min).
+              </p>
+            </div>
+
+            <div class="chart-controls-wrap">
+              <div class="segmented-bar">
+                <button type="button" id="w-pan-left" title="Pan earlier" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m15 18-6-6 6-6"></path>
+                  </svg>
+                </button>
+                <button type="button" id="w-zoom-out" title="Zoom out" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <path d="m21 21-4.3-4.3"></path>
+                    <path d="M8 11h6"></path>
+                  </svg>
+                </button>
+                <span id="w-zoom-label" class="zoom-span-label font-mono tabular-nums">24h</span>
+                <button type="button" id="w-zoom-in" title="Zoom in (1m min)" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <path d="m21 21-4.3-4.3"></path>
+                    <path d="M11 8v6"></path>
+                    <path d="M8 11h6"></path>
+                  </svg>
+                </button>
+                <button type="button" id="w-pan-right" title="Pan later" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m9 18 6-6-6-6"></path>
+                  </svg>
+                </button>
+                <button type="button" id="w-zoom-reset" class="zoom-reset-btn hidden">Reset</button>
+              </div>
+
+              <div id="w-hours-group" class="segmented-bar">
+                <button type="button" data-hours="6" class="seg-btn">6h</button>
+                <button type="button" data-hours="24" class="seg-btn active">24h</button>
+                <button type="button" data-hours="168" class="seg-btn">7d</button>
+                <button type="button" data-hours="720" class="seg-btn">30d</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="wifi-empty" class="chart-empty chart-empty-sm hidden">
+            <p class="empty-title">No Wi-Fi signal telemetry recorded in this window</p>
+            <p id="wifi-empty-sub" class="empty-sub">
+              Publish <span class="font-mono">rssi_dbm</span> / <span class="font-mono">wifi_rssi</span> to <span class="font-mono">tumi/+/signal</span> or <span class="font-mono">tumi/+/moisture</span>, or click Check in Sensor Fleet.
+            </p>
+          </div>
+
+          <div id="wifi-chart-wrap" class="chart-body-wrap">
+            <div class="svg-scroll-wrap">
+              <svg id="wifi-svg" viewBox="0 0 920 250" class="chart-svg chart-svg-wifi cursor-crosshair"></svg>
+            </div>
+            <div class="legend-footer">
+              <div id="wifi-legend" class="legend-items"></div>
+              <span id="wifi-cursor" class="cursor-readout font-mono tabular-nums hidden"></span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Sensor Fleet Table + CRUD -->
         <section class="table-card">
           <div class="table-card-header">
             <div>
-              <h2 class="panel-title">Yard Sensor Fleet</h2>
+              <h2 class="panel-title">Sensor Fleet</h2>
               <p class="panel-subtitle">
                 Calibrate dry/wet thresholds, sleep cadence, and inspect ProcessPool drying slopes without reflashing nodes.
               </p>
@@ -317,10 +385,11 @@
       <div id="sms-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sms-modal-title"></div>
       <div id="alert-logs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="alert-logs-modal-title"></div>
       <div id="flash-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="flash-modal-title"></div>
+      <div id="fleet-actions-portal" class="actions-menu hidden" role="menu" aria-label="Sensor actions"></div>
     </div>
 
-    <script src="./charts.js?v=0.1.84"></script>
-    <script src="./modals.js?v=0.1.84"></script>
-    <script src="./app.js?v=0.1.84"></script>
+    <script src="./charts.js?v=0.1.86"></script>
+    <script src="./modals.js?v=0.1.86"></script>
+    <script src="./app.js?v=0.1.86"></script>
   </body>
 </html>

@@ -135,7 +135,7 @@
     var minTs = activeRange ? activeRange.startTs : outerMinTs;
     var maxTs = activeRange ? activeRange.endTs : outerMaxTs;
     var tsSpan = Math.max(MIN_ZOOM_SPAN_SECONDS, maxTs - minTs);
-    var fieldKey = cfg.metric === cfg.pctMetric ? cfg.pctField : cfg.voltField;
+    var fieldKey = cfg.fieldKey || (cfg.metric === cfg.pctMetric ? cfg.pctField : cfg.voltField);
 
     var rawSeriesList = visibleSensors
       .map(function (s) {
@@ -183,12 +183,14 @@
       return a - b;
     });
 
-    var isPct = cfg.metric === cfg.pctMetric;
-    var yMin = isPct ? cfg.yMinPct : cfg.yMinVolt;
-    var yMax = isPct ? cfg.yMaxPct : cfg.yMaxVolt;
+    var isPct = cfg.isPct !== undefined ? !!cfg.isPct : cfg.metric === cfg.pctMetric;
+    var yMin = cfg.yMin !== undefined ? cfg.yMin : isPct ? cfg.yMinPct : cfg.yMinVolt;
+    var yMax = cfg.yMax !== undefined ? cfg.yMax : isPct ? cfg.yMaxPct : cfg.yMaxVolt;
+    var yUnit = cfg.yUnit !== undefined ? cfg.yUnit : isPct ? '%' : 'V';
+    var yDecimals = cfg.yDecimals !== undefined ? cfg.yDecimals : isPct ? 0 : 1;
     var width = 920;
     var height = cfg.height;
-    var padL = 46;
+    var padL = cfg.padL !== undefined ? cfg.padL : 46;
     var padR = 16;
     var padT = 18;
     var padB = 34;
@@ -223,6 +225,9 @@
       fieldKey: fieldKey,
       yMin: yMin,
       yMax: yMax,
+      yTicks: cfg.yTicks || null,
+      yUnit: yUnit,
+      yDecimals: yDecimals,
       seriesList: seriesList,
       uniqueSortedTs: uniqueSortedTs,
       toX: toX,
@@ -512,8 +517,8 @@
       defs.appendChild(clipPath);
       svg.appendChild(defs);
 
-      // Threshold shaded bands (for % metrics)
-      if (model.isPct) {
+      // Threshold shaded bands (for % metrics or RSSI dBm bands)
+      if (model.isPct && opts.lowBandTop != null && opts.highBandBottom != null) {
         var lowTop = model.toY(opts.lowBandTop);
         var lowBot = model.toY(0);
         svg.appendChild(
@@ -536,11 +541,38 @@
             fill: '#ecfeff',
           })
         );
+      } else if (opts.rssiBands) {
+        var weakTop = model.toY(-85);
+        var weakBot = model.toY(model.yMin);
+        svg.appendChild(
+          svgEl('rect', {
+            x: model.padL,
+            y: weakTop,
+            width: model.plotW,
+            height: Math.max(0, weakBot - weakTop),
+            fill: '#fef2f2',
+          })
+        );
+        var goodTop = model.toY(model.yMax);
+        var goodBot = model.toY(-67);
+        svg.appendChild(
+          svgEl('rect', {
+            x: model.padL,
+            y: goodTop,
+            width: model.plotW,
+            height: Math.max(0, goodBot - goodTop),
+            fill: '#ecfdf5',
+          })
+        );
       }
 
       // Horizontal gridlines & Y-axis labels
-      [0, 0.25, 0.5, 0.75, 1].forEach(function (frac) {
-        var val = model.yMin + frac * (model.yMax - model.yMin);
+      var tickVals = model.yTicks
+        ? model.yTicks
+        : [0, 0.25, 0.5, 0.75, 1].map(function (frac) {
+            return model.yMin + frac * (model.yMax - model.yMin);
+          });
+      tickVals.forEach(function (val) {
         var y = model.toY(val);
         svg.appendChild(
           svgEl('line', {
@@ -558,7 +590,8 @@
           'text-anchor': 'end',
           class: 'svg-axis-label',
         });
-        txt.textContent = model.isPct ? Math.round(val) + '%' : val.toFixed(1) + 'V';
+        txt.textContent =
+          (model.yDecimals === 0 ? Math.round(val) : val.toFixed(model.yDecimals)) + model.yUnit;
         svg.appendChild(txt);
       });
 
@@ -669,9 +702,16 @@
                   ? s.last_battery_pct.toFixed(0) + '%'
                   : '--') +
                 '</span>'
+              : opts.showRssiBadge
+              ? '<span class="font-mono text-slate-500">' +
+                (s.last_rssi_dbm !== null && s.last_rssi_dbm !== undefined
+                  ? s.last_rssi_dbm + ' dBm'
+                  : '--') +
+                '</span>'
               : '';
             var noSensorTag =
               !opts.showBatteryBadge &&
+              !opts.showRssiBadge &&
               (s.sensor_mode === 'none' ||
                 s.moisture_sensor_present === false ||
                 s.last_level === 'no_sensor')

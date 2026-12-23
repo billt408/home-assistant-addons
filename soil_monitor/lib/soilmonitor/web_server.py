@@ -63,6 +63,7 @@ class SoilWebServer:
         app.router.add_get("/api/state", self.handle_state)
         app.router.add_get("/api/history", self.handle_history)
         app.router.add_get("/api/battery-history", self.handle_battery_history)
+        app.router.add_get("/api/wifi-history", self.handle_wifi_history)
         app.router.add_get("/api/sensors", self.handle_list_sensors)
         app.router.add_post("/api/sensors", self.handle_upsert_sensor)
         app.router.add_put("/api/sensors/{device_id}", self.handle_upsert_sensor)
@@ -146,6 +147,32 @@ class SoilWebServer:
         ids = [d.strip() for d in raw_ids.split(",") if d.strip()] if raw_ids else None
         hist = await asyncio.to_thread(
             self.coordinator.storage.query_battery_history,
+            device_ids=ids,
+            hours=hours,
+            start_ts=start_ts,
+            end_ts=end_ts,
+        )
+        return web.json_response({"hours": hours, "start_ts": start_ts, "end_ts": end_ts, "series": hist})
+
+    async def handle_wifi_history(self, request: web.Request) -> web.Response:
+        try:
+            hours = float(request.query.get("hours", "24"))
+        except ValueError:
+            hours = 24.0
+        start_ts: int | None = None
+        end_ts: int | None = None
+        try:
+            if request.query.get("start_ts"):
+                start_ts = int(float(request.query["start_ts"]))
+            if request.query.get("end_ts"):
+                end_ts = int(float(request.query["end_ts"]))
+        except ValueError:
+            start_ts = None
+            end_ts = None
+        raw_ids = request.query.get("device_ids", "")
+        ids = [d.strip() for d in raw_ids.split(",") if d.strip()] if raw_ids else None
+        hist = await asyncio.to_thread(
+            self.coordinator.storage.query_wifi_history,
             device_ids=ids,
             hours=hours,
             start_ts=start_ts,
@@ -557,6 +584,7 @@ class SoilWebServer:
         bat_v = float((payload or {}).get("battery_v") or round(3.30 + (bat_pct / 100.0) * 0.90, 3))
         sim_ip = str((payload or {}).get("ip_address") or f"192.168.1.{140 + (sum(ord(c) for c in dev_id) % 40)}").strip()
         sim_nn = str((payload or {}).get("node_name") or dev_id).strip()
+        sim_fw = str((payload or {}).get("firmware_version") or _cfg.APP_VERSION).strip()
         msg = {
             "kind": "moisture",
             "device_id": dev_id,
@@ -569,6 +597,7 @@ class SoilWebServer:
             "rssi_dbm": int((payload or {}).get("rssi_dbm") or random.randint(-76, -48)),
             "ip_address": sim_ip,
             "node_name": sim_nn,
+            "firmware_version": sim_fw,
             "ts": int(time.time()),
             "topic": f"{_cfg.MQTT_TOPIC_PREFIX}/{dev_id}/moisture",
             "raw_payload": json.dumps(
@@ -576,6 +605,7 @@ class SoilWebServer:
                     "device_id": dev_id,
                     "node_name": sim_nn,
                     "ip_address": sim_ip,
+                    "firmware_version": sim_fw,
                     "voltage": voltage,
                     "battery_pct": bat_pct,
                     "battery_v": bat_v,

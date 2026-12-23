@@ -270,6 +270,7 @@ class SoilStorage:
                     last_rssi_ts INTEGER,
                     ip_address TEXT,
                     node_name TEXT,
+                    firmware_version TEXT,
                     created_ts INTEGER NOT NULL,
                     updated_ts INTEGER NOT NULL
                 );
@@ -299,6 +300,8 @@ class SoilStorage:
                 cur.execute("ALTER TABLE sensors ADD COLUMN ip_address TEXT;")
             if "node_name" not in cols:
                 cur.execute("ALTER TABLE sensors ADD COLUMN node_name TEXT;")
+            if "firmware_version" not in cols:
+                cur.execute("ALTER TABLE sensors ADD COLUMN firmware_version TEXT;")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS readings (
@@ -332,6 +335,19 @@ class SoilStorage:
             cur.execute("CREATE INDEX IF NOT EXISTS idx_battery_dev_ts ON battery_readings(device_id, ts);")
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS signal_readings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id TEXT NOT NULL,
+                    ts INTEGER NOT NULL,
+                    rssi_dbm INTEGER NOT NULL,
+                    source TEXT,
+                    raw_payload TEXT
+                );
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_signal_dev_ts ON signal_readings(device_id, ts);")
+            cur.execute(
+                """
                 CREATE TABLE IF NOT EXISTS discovered_unregistered (
                     device_id TEXT PRIMARY KEY,
                     chip TEXT,
@@ -342,6 +358,7 @@ class SoilStorage:
                     last_battery_v REAL,
                     ip_address TEXT,
                     node_name TEXT,
+                    firmware_version TEXT,
                     topic TEXT,
                     last_seen_ts INTEGER NOT NULL,
                     message_count INTEGER NOT NULL DEFAULT 1
@@ -360,6 +377,8 @@ class SoilStorage:
                 cur.execute("ALTER TABLE discovered_unregistered ADD COLUMN ip_address TEXT;")
             if "node_name" not in unreg_cols:
                 cur.execute("ALTER TABLE discovered_unregistered ADD COLUMN node_name TEXT;")
+            if "firmware_version" not in unreg_cols:
+                cur.execute("ALTER TABLE discovered_unregistered ADD COLUMN firmware_version TEXT;")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS alert_logs (
@@ -487,10 +506,11 @@ class SoilStorage:
 
         with self._lock:
             existing = self._conn.execute(
-                "SELECT created_ts, ip_address, node_name FROM sensors WHERE device_id = ?", (device_id,)
+                "SELECT created_ts, ip_address, node_name, firmware_version FROM sensors WHERE device_id = ?",
+                (device_id,),
             ).fetchone()
             unreg = self._conn.execute(
-                "SELECT ip_address, node_name FROM discovered_unregistered WHERE device_id = ?",
+                "SELECT ip_address, node_name, firmware_version FROM discovered_unregistered WHERE device_id = ?",
                 (device_id,),
             ).fetchone()
             created_ts = int(existing["created_ts"]) if existing else now_ts
@@ -510,13 +530,21 @@ class SoilStorage:
                     (existing["node_name"] if existing else None)
                     or (unreg["node_name"] if unreg else None)
                 )
+            if "firmware_version" in payload:
+                raw_fw = str(payload.get("firmware_version") or "").strip()[:64]
+                eff_fw: Optional[str] = raw_fw or None
+            else:
+                eff_fw = (
+                    (existing["firmware_version"] if existing else None)
+                    or (unreg["firmware_version"] if unreg else None)
+                )
             self._conn.execute(
                 """
                 INSERT INTO sensors (
                     device_id, friendly_name, zone, chip, dry_v, wet_v,
                     dry_alert_pct, sleep_minutes, active, sensor_mode, notes,
-                    ip_address, node_name, created_ts, updated_ts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ip_address, node_name, firmware_version, created_ts, updated_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(device_id) DO UPDATE SET
                     friendly_name = excluded.friendly_name,
                     zone = excluded.zone,
@@ -530,12 +558,13 @@ class SoilStorage:
                     notes = excluded.notes,
                     ip_address = excluded.ip_address,
                     node_name = excluded.node_name,
+                    firmware_version = excluded.firmware_version,
                     updated_ts = excluded.updated_ts;
                 """,
                 (
                     device_id, friendly_name, zone, chip, dry_v, wet_v,
                     dry_alert_pct, sleep_minutes, active, sensor_mode, notes,
-                    eff_ip, eff_nn, created_ts, now_ts,
+                    eff_ip, eff_nn, eff_fw, created_ts, now_ts,
                 ),
             )
             self._conn.execute(
@@ -552,6 +581,8 @@ class SoilStorage:
             cur = self._conn.execute("DELETE FROM sensors WHERE device_id = ?", (clean,))
             if purge_history:
                 self._conn.execute("DELETE FROM readings WHERE device_id = ?", (clean,))
+                self._conn.execute("DELETE FROM battery_readings WHERE device_id = ?", (clean,))
+                self._conn.execute("DELETE FROM signal_readings WHERE device_id = ?", (clean,))
             self._conn.commit()
             return cur.rowcount > 0
 
@@ -578,6 +609,7 @@ class SoilStorage:
         diag_reason: str = "",
         ip_address: Optional[str] = None,
         node_name: Optional[str] = None,
+        firmware_version: Optional[str] = None,
         topic: str = "",
         raw_payload: str = "",
     ) -> dict[str, Any]:
@@ -586,6 +618,7 @@ class SoilStorage:
         eff_bat_pct = clamp_battery_pct(battery_pct, battery_v)
         eff_ip = str(ip_address).strip()[:64] if ip_address and str(ip_address).strip() else None
         eff_nn = str(node_name).strip()[:120] if node_name and str(node_name).strip() else None
+        eff_fw = str(firmware_version).strip()[:64] if firmware_version and str(firmware_version).strip() else None
         lvl_low = str(level or "").strip().lower()
         explicit_absent = (sensor_present is False) or (lvl_low in ("no_sensor", "no moisture sensor", "no_moisture_sensor", "missing", "unconnected"))
         with self._lock:
@@ -598,9 +631,9 @@ class SoilStorage:
                     """
                     INSERT INTO discovered_unregistered (
                         device_id, chip, last_voltage, last_level, last_rssi_dbm,
-                        last_battery_pct, last_battery_v, ip_address, node_name,
+                        last_battery_pct, last_battery_v, ip_address, node_name, firmware_version,
                         topic, last_seen_ts, message_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                     ON CONFLICT(device_id) DO UPDATE SET
                         chip = excluded.chip,
                         last_voltage = COALESCE(excluded.last_voltage, discovered_unregistered.last_voltage),
@@ -610,11 +643,12 @@ class SoilStorage:
                         last_battery_v = COALESCE(excluded.last_battery_v, discovered_unregistered.last_battery_v),
                         ip_address = COALESCE(excluded.ip_address, discovered_unregistered.ip_address),
                         node_name = COALESCE(excluded.node_name, discovered_unregistered.node_name),
+                        firmware_version = COALESCE(excluded.firmware_version, discovered_unregistered.firmware_version),
                         topic = excluded.topic,
                         last_seen_ts = excluded.last_seen_ts,
                         message_count = discovered_unregistered.message_count + 1;
                     """,
-                    (clean_id, chip, voltage, unreg_level, rssi_dbm, eff_bat_pct, battery_v, eff_ip, eff_nn, topic, eff_ts),
+                    (clean_id, chip, voltage, unreg_level, rssi_dbm, eff_bat_pct, battery_v, eff_ip, eff_nn, eff_fw, topic, eff_ts),
                 )
                 self._conn.commit()
                 return {
@@ -622,6 +656,7 @@ class SoilStorage:
                     "device_id": clean_id,
                     "ip_address": eff_ip,
                     "node_name": eff_nn,
+                    "firmware_version": eff_fw,
                     "ts": eff_ts,
                 }
 
@@ -677,15 +712,24 @@ class SoilStorage:
                     "UPDATE sensors SET last_rssi_dbm = ?, last_rssi_ts = ? WHERE device_id = ?;",
                     (int(rssi_dbm), eff_ts, clean_id),
                 )
-            if eff_ip or eff_nn:
+                self._conn.execute(
+                    """
+                    INSERT INTO signal_readings (
+                        device_id, ts, rssi_dbm, source, raw_payload
+                    ) VALUES (?, ?, ?, ?, ?);
+                    """,
+                    (clean_id, eff_ts, int(rssi_dbm), source, raw_payload[:1000]),
+                )
+            if eff_ip or eff_nn or eff_fw:
                 self._conn.execute(
                     """
                     UPDATE sensors
                     SET ip_address = COALESCE(?, ip_address),
-                        node_name = COALESCE(?, node_name)
+                        node_name = COALESCE(?, node_name),
+                        firmware_version = COALESCE(?, firmware_version)
                     WHERE device_id = ?;
                     """,
-                    (eff_ip, eff_nn, clean_id),
+                    (eff_ip, eff_nn, eff_fw, clean_id),
                 )
             if eff_bat_pct is not None or battery_v is not None:
                 self._conn.execute(
@@ -705,6 +749,7 @@ class SoilStorage:
                 "chip": chip,
                 "ip_address": eff_ip or sensor["ip_address"],
                 "node_name": eff_nn or sensor["node_name"],
+                "firmware_version": eff_fw or sensor["firmware_version"],
                 "dry_v": float(sensor["dry_v"]),
                 "wet_v": float(sensor["wet_v"]),
                 "dry_alert_pct": float(sensor["dry_alert_pct"]),
@@ -735,6 +780,7 @@ class SoilStorage:
         rssi_dbm: Optional[int] = None,
         ip_address: Optional[str] = None,
         node_name: Optional[str] = None,
+        firmware_version: Optional[str] = None,
         ts: Optional[int] = None,
         topic: str = "",
         raw_payload: str = "",
@@ -744,7 +790,8 @@ class SoilStorage:
         eff_bat_pct = clamp_battery_pct(battery_pct, battery_v)
         eff_ip = str(ip_address).strip()[:64] if ip_address and str(ip_address).strip() else None
         eff_nn = str(node_name).strip()[:120] if node_name and str(node_name).strip() else None
-        if eff_bat_pct is None and battery_v is None and eff_ip is None and eff_nn is None:
+        eff_fw = str(firmware_version).strip()[:64] if firmware_version and str(firmware_version).strip() else None
+        if eff_bat_pct is None and battery_v is None and eff_ip is None and eff_nn is None and eff_fw is None:
             return {"registered": False, "device_id": clean_id, "ts": eff_ts, "recorded": False}
         with self._lock:
             sensor = self._conn.execute(
@@ -755,9 +802,9 @@ class SoilStorage:
                     """
                     INSERT INTO discovered_unregistered (
                         device_id, chip, last_voltage, last_level, last_rssi_dbm,
-                        last_battery_pct, last_battery_v, ip_address, node_name,
+                        last_battery_pct, last_battery_v, ip_address, node_name, firmware_version,
                         topic, last_seen_ts, message_count
-                    ) VALUES (?, ?, NULL, 'battery', ?, ?, ?, ?, ?, ?, ?, 1)
+                    ) VALUES (?, ?, NULL, 'battery', ?, ?, ?, ?, ?, ?, ?, ?, 1)
                     ON CONFLICT(device_id) DO UPDATE SET
                         chip = excluded.chip,
                         last_rssi_dbm = COALESCE(excluded.last_rssi_dbm, discovered_unregistered.last_rssi_dbm),
@@ -765,11 +812,12 @@ class SoilStorage:
                         last_battery_v = COALESCE(excluded.last_battery_v, discovered_unregistered.last_battery_v),
                         ip_address = COALESCE(excluded.ip_address, discovered_unregistered.ip_address),
                         node_name = COALESCE(excluded.node_name, discovered_unregistered.node_name),
+                        firmware_version = COALESCE(excluded.firmware_version, discovered_unregistered.firmware_version),
                         topic = excluded.topic,
                         last_seen_ts = excluded.last_seen_ts,
                         message_count = discovered_unregistered.message_count + 1;
                     """,
-                    (clean_id, chip, rssi_dbm, eff_bat_pct, battery_v, eff_ip, eff_nn, topic, eff_ts),
+                    (clean_id, chip, rssi_dbm, eff_bat_pct, battery_v, eff_ip, eff_nn, eff_fw, topic, eff_ts),
                 )
                 self._conn.commit()
                 return {"registered": False, "device_id": clean_id, "ts": eff_ts, "recorded": False}
@@ -788,15 +836,24 @@ class SoilStorage:
                     "UPDATE sensors SET last_rssi_dbm = ?, last_rssi_ts = ? WHERE device_id = ?;",
                     (int(rssi_dbm), eff_ts, clean_id),
                 )
-            if eff_ip or eff_nn:
+                self._conn.execute(
+                    """
+                    INSERT INTO signal_readings (
+                        device_id, ts, rssi_dbm, source, raw_payload
+                    ) VALUES (?, ?, ?, ?, ?);
+                    """,
+                    (clean_id, eff_ts, int(rssi_dbm), source, raw_payload[:1000]),
+                )
+            if eff_ip or eff_nn or eff_fw:
                 self._conn.execute(
                     """
                     UPDATE sensors
                     SET ip_address = COALESCE(?, ip_address),
-                        node_name = COALESCE(?, node_name)
+                        node_name = COALESCE(?, node_name),
+                        firmware_version = COALESCE(?, firmware_version)
                     WHERE device_id = ?;
                     """,
-                    (eff_ip, eff_nn, clean_id),
+                    (eff_ip, eff_nn, eff_fw, clean_id),
                 )
             self._conn.commit()
             return {
@@ -807,6 +864,7 @@ class SoilStorage:
                 "battery_v": battery_v,
                 "ip_address": eff_ip or sensor["ip_address"],
                 "node_name": eff_nn or sensor["node_name"],
+                "firmware_version": eff_fw or sensor["firmware_version"],
                 "rssi_dbm": int(rssi_dbm) if rssi_dbm is not None else None,
                 "recorded": True,
             }
@@ -820,6 +878,7 @@ class SoilStorage:
         source: str = "mqtt_signal",
         ip_address: Optional[str] = None,
         node_name: Optional[str] = None,
+        firmware_version: Optional[str] = None,
         ts: Optional[int] = None,
         topic: str = "",
         raw_payload: str = "",
@@ -828,7 +887,8 @@ class SoilStorage:
         eff_ts = int(ts) if ts and int(ts) > 1_600_000_000 else int(time.time())
         eff_ip = str(ip_address).strip()[:64] if ip_address and str(ip_address).strip() else None
         eff_nn = str(node_name).strip()[:120] if node_name and str(node_name).strip() else None
-        if not clean_id or (rssi_dbm is None and eff_ip is None and eff_nn is None):
+        eff_fw = str(firmware_version).strip()[:64] if firmware_version and str(firmware_version).strip() else None
+        if not clean_id or (rssi_dbm is None and eff_ip is None and eff_nn is None and eff_fw is None):
             return {"registered": False, "device_id": clean_id, "ts": eff_ts, "recorded": False}
         eff_rssi = int(rssi_dbm) if rssi_dbm is not None else None
         with self._lock:
@@ -840,18 +900,19 @@ class SoilStorage:
                     """
                     INSERT INTO discovered_unregistered (
                         device_id, chip, last_voltage, last_level, last_rssi_dbm,
-                        ip_address, node_name, topic, last_seen_ts, message_count
-                    ) VALUES (?, ?, NULL, 'signal', ?, ?, ?, ?, ?, 1)
+                        ip_address, node_name, firmware_version, topic, last_seen_ts, message_count
+                    ) VALUES (?, ?, NULL, 'signal', ?, ?, ?, ?, ?, ?, 1)
                     ON CONFLICT(device_id) DO UPDATE SET
                         chip = excluded.chip,
                         last_rssi_dbm = COALESCE(excluded.last_rssi_dbm, discovered_unregistered.last_rssi_dbm),
                         ip_address = COALESCE(excluded.ip_address, discovered_unregistered.ip_address),
                         node_name = COALESCE(excluded.node_name, discovered_unregistered.node_name),
+                        firmware_version = COALESCE(excluded.firmware_version, discovered_unregistered.firmware_version),
                         topic = excluded.topic,
                         last_seen_ts = excluded.last_seen_ts,
                         message_count = discovered_unregistered.message_count + 1;
                     """,
-                    (clean_id, chip, eff_rssi, eff_ip, eff_nn, topic, eff_ts),
+                    (clean_id, chip, eff_rssi, eff_ip, eff_nn, eff_fw, topic, eff_ts),
                 )
                 self._conn.commit()
                 return {
@@ -861,6 +922,7 @@ class SoilStorage:
                     "rssi_dbm": eff_rssi,
                     "ip_address": eff_ip,
                     "node_name": eff_nn,
+                    "firmware_version": eff_fw,
                     "source": source,
                     "recorded": False,
                 }
@@ -870,15 +932,24 @@ class SoilStorage:
                     "UPDATE sensors SET last_rssi_dbm = ?, last_rssi_ts = ? WHERE device_id = ?;",
                     (eff_rssi, eff_ts, clean_id),
                 )
-            if eff_ip or eff_nn:
+                self._conn.execute(
+                    """
+                    INSERT INTO signal_readings (
+                        device_id, ts, rssi_dbm, source, raw_payload
+                    ) VALUES (?, ?, ?, ?, ?);
+                    """,
+                    (clean_id, eff_ts, eff_rssi, source, raw_payload[:1000]),
+                )
+            if eff_ip or eff_nn or eff_fw:
                 self._conn.execute(
                     """
                     UPDATE sensors
                     SET ip_address = COALESCE(?, ip_address),
-                        node_name = COALESCE(?, node_name)
+                        node_name = COALESCE(?, node_name),
+                        firmware_version = COALESCE(?, firmware_version)
                     WHERE device_id = ?;
                     """,
-                    (eff_ip, eff_nn, clean_id),
+                    (eff_ip, eff_nn, eff_fw, clean_id),
                 )
             self._conn.commit()
             return {
@@ -888,6 +959,7 @@ class SoilStorage:
                 "rssi_dbm": eff_rssi,
                 "ip_address": eff_ip or sensor["ip_address"],
                 "node_name": eff_nn or sensor["node_name"],
+                "firmware_version": eff_fw or sensor["firmware_version"],
                 "source": source,
                 "recorded": True,
             }
@@ -1199,6 +1271,82 @@ class SoilStorage:
                 out[dev_id] = [dict(r) for r in rows]
             return out
 
+    def query_wifi_history(
+        self,
+        *,
+        device_ids: Optional[list[str]] = None,
+        hours: float = 24.0,
+        limit_per_sensor: int = 900,
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        now_s = int(time.time())
+        eff_end = int(end_ts) if end_ts is not None else now_s
+        if start_ts is not None:
+            eff_start = min(int(start_ts), eff_end - 60)
+        else:
+            eff_start = int(eff_end - max(1.0 / 60.0, float(hours)) * 3600)
+        limit = max(2, int(limit_per_sensor))
+        with self._lock:
+            if device_ids:
+                ids = [str(d).strip() for d in device_ids if str(d).strip()]
+            else:
+                ids = [
+                    r["device_id"]
+                    for r in self._conn.execute("SELECT device_id FROM sensors WHERE active = 1").fetchall()
+                ]
+            out: dict[str, list[dict[str, Any]]] = {}
+            for dev_id in ids:
+                sig_rows = self._conn.execute(
+                    """
+                    SELECT ts, rssi_dbm, source
+                    FROM signal_readings
+                    WHERE device_id = ? AND ts >= ? AND ts <= ?
+                    ORDER BY ts ASC, id ASC;
+                    """,
+                    (dev_id, eff_start, eff_end),
+                ).fetchall()
+                read_rows = self._conn.execute(
+                    """
+                    SELECT ts, rssi_dbm, source
+                    FROM readings
+                    WHERE device_id = ? AND ts >= ? AND ts <= ? AND rssi_dbm IS NOT NULL
+                    ORDER BY ts ASC, id ASC;
+                    """,
+                    (dev_id, eff_start, eff_end),
+                ).fetchall()
+                if not sig_rows and not read_rows:
+                    out[dev_id] = []
+                    continue
+
+                by_ts: dict[int, dict[str, Any]] = {}
+                for r in read_rows:
+                    ts_val = int(r["ts"])
+                    by_ts[ts_val] = {
+                        "ts": ts_val,
+                        "rssi_dbm": int(r["rssi_dbm"]),
+                        "source": r["source"],
+                    }
+                for r in sig_rows:
+                    ts_val = int(r["ts"])
+                    by_ts[ts_val] = {
+                        "ts": ts_val,
+                        "rssi_dbm": int(r["rssi_dbm"]),
+                        "source": r["source"],
+                    }
+                merged = [by_ts[k] for k in sorted(by_ts.keys())]
+                total = len(merged)
+                if total <= limit:
+                    out[dev_id] = merged
+                else:
+                    step = max(2, math.ceil((total - 1) / (limit - 1)))
+                    out[dev_id] = [
+                        merged[i]
+                        for i in range(total)
+                        if i == 0 or i == total - 1 or (i % step) == 0
+                    ]
+            return out
+
     def insert_alert_log(
         self,
         *,
@@ -1327,19 +1475,21 @@ class SoilStorage:
         with self._lock:
             cur1 = self._conn.execute("DELETE FROM readings WHERE ts < ?", (cutoff,))
             cur2 = self._conn.execute("DELETE FROM battery_readings WHERE ts < ?", (cutoff,))
+            cur_sig = self._conn.execute("DELETE FROM signal_readings WHERE ts < ?", (cutoff,))
             cur3_count = 0
             if alert_log_retention_days is not None:
                 alert_cutoff = int(time.time() - max(1, int(alert_log_retention_days)) * 86400)
                 cur3 = self._conn.execute("DELETE FROM alert_logs WHERE ts < ?", (alert_cutoff,))
                 cur3_count = int(cur3.rowcount or 0)
             self._conn.commit()
-            return int((cur1.rowcount or 0) + (cur2.rowcount or 0) + cur3_count)
+            return int((cur1.rowcount or 0) + (cur2.rowcount or 0) + (cur_sig.rowcount or 0) + cur3_count)
 
     def db_stats(self) -> dict[str, Any]:
         with self._lock:
             s_cnt = self._conn.execute("SELECT COUNT(*) FROM sensors").fetchone()[0]
             r_cnt = self._conn.execute("SELECT COUNT(*) FROM readings").fetchone()[0]
             b_cnt = self._conn.execute("SELECT COUNT(*) FROM battery_readings").fetchone()[0]
+            sig_cnt = self._conn.execute("SELECT COUNT(*) FROM signal_readings").fetchone()[0]
             a_cnt = self._conn.execute("SELECT COUNT(*) FROM alert_logs").fetchone()[0]
             u_cnt = self._conn.execute("SELECT COUNT(*) FROM discovered_unregistered").fetchone()[0]
         try:
@@ -1350,6 +1500,7 @@ class SoilStorage:
             "sensors_count": int(s_cnt),
             "readings_count": int(r_cnt),
             "battery_readings_count": int(b_cnt),
+            "signal_readings_count": int(sig_cnt),
             "alert_logs_count": int(a_cnt),
             "unregistered_count": int(u_cnt),
             "db_size_kb": size_kb,
