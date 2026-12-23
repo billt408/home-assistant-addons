@@ -39,7 +39,7 @@
 
 - Configure recipients, provider (`twilio`, `email_sms`, `webhook`), `cooldown_hours`, `hysteresis_pct`, `send_window` (default `09:00-19:00`), and `alert_log_retention_days` (default `90`) in **SMS Alerts**.
 - Secrets (`twilio_auth_token`, `smtp_password`, `webhook_token`) persist in `/data/parms.ini` and render as `<REDACTED>` in API/UI reads.
-- Repeat alerts are strictly blocked until `cooldown_hours` elapses; per-sensor **Reset** clears only `sms_cooldown_ts` while preserving **Alert Log** history (`alert_logs`).
+- Repeat alerts are strictly blocked until `cooldown_hours` elapses; per-sensor **Reset** clears only `sms_cooldown_ts` while preserving **Alert Log** history (`alert_logs`). Inside **Alert Log**, **Clear log** deletes all stored `alert_logs` entries immediately (`DELETE /api/sms-alerts/logs`).
 
 ---
 

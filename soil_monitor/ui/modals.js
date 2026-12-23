@@ -104,6 +104,7 @@
     var logsState = {
       open: false,
       loading: false,
+      clearing: false,
       logs: [],
       totalCount: 0,
       retentionDays: 90,
@@ -1446,11 +1447,54 @@
       }
     }
 
+    async function handleClearAlertLogs() {
+      if (logsState.clearing) return;
+      logsState.clearing = true;
+      renderAlertLogsModal();
+      try {
+        var res = await fetch('api/sms-alerts/logs', { method: 'DELETE' });
+        var json = {};
+        try {
+          json = await res.json();
+        } catch (_e) {
+          json = {};
+        }
+        if (!res.ok || json.status === 'error') {
+          throw new Error(json.message || 'HTTP ' + res.status);
+        }
+        logsState.logs = [];
+        logsState.totalCount = 0;
+        logsState.expandedId = null;
+        var deleted = Number(json.deleted != null ? json.deleted : 0);
+        deps.notify(
+          'ok',
+          deleted > 0
+            ? 'Cleared ' + deleted + ' alert log entr' + (deleted === 1 ? 'y' : 'ies') + '.'
+            : 'Alert log cleared.'
+        );
+        if (deps.fetchAll) {
+          await deps.fetchAll();
+        }
+      } catch (err) {
+        deps.notify(
+          'err',
+          'Could not clear alert log: ' + (err && err.message ? err.message : err)
+        );
+      } finally {
+        logsState.clearing = false;
+        renderAlertLogsModal();
+      }
+    }
+
     function renderAlertLogsModal() {
       if (!logsState.open) return;
       var st = deps.getState();
       var tz = st ? st.timezone : undefined;
       var sensors = (st && st.sensors) || [];
+      var totalStoredLogs =
+        logsState.deviceFilter === 'ALL'
+          ? logsState.totalCount
+          : Math.max(logsState.totalCount, (st && st.db_stats && st.db_stats.alert_logs_count) || 0);
 
       var visibleLogs = logsState.logs.filter(function (entry) {
         if (logsState.filter === 'sent') return entry.status === 'ok' || entry.status === 'partial';
@@ -1633,10 +1677,16 @@
           .join('') +
         '      </select>' +
         '      <button type="button" id="logs-refresh-btn"' +
-        (logsState.loading ? ' disabled' : '') +
+        (logsState.loading || logsState.clearing ? ' disabled' : '') +
         ' class="btn-secondary">' +
         ICON_REFRESH +
         ' Refresh</button>' +
+        '      <button type="button" id="logs-clear-btn"' +
+        (logsState.loading || logsState.clearing || totalStoredLogs === 0 ? ' disabled' : '') +
+        ' class="btn-rose-soft" title="Delete all alert log entries immediately">' +
+        ICON_TRASH +
+        (logsState.clearing ? ' Clearing...' : ' Clear log') +
+        '</button>' +
         '    </div>' +
         '  </div>' +
         '  <div class="scroll-box-logs">' +
@@ -1670,6 +1720,10 @@
 
       document.getElementById('logs-refresh-btn').addEventListener('click', function () {
         fetchAlertLogs();
+      });
+
+      document.getElementById('logs-clear-btn').addEventListener('click', function () {
+        handleClearAlertLogs();
       });
 
       logsBackdrop.querySelectorAll('button[data-toggle-log]').forEach(function (btn) {

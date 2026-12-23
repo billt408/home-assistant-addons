@@ -74,6 +74,8 @@ class SoilWebServer:
         app.router.add_get("/api/sms-alerts", self.handle_get_sms_alerts)
         app.router.add_put("/api/sms-alerts", self.handle_save_sms_alerts)
         app.router.add_get("/api/sms-alerts/logs", self.handle_get_sms_alert_logs)
+        app.router.add_delete("/api/sms-alerts/logs", self.handle_clear_sms_alert_logs)
+        app.router.add_post("/api/sms-alerts/logs/clear", self.handle_clear_sms_alert_logs)
         app.router.add_post("/api/sms-alerts/test", self.handle_test_sms_alert)
         app.router.add_get("/api/esphome/state", self.handle_esphome_state)
         app.router.add_get("/api/esphome/usb-ports", self.handle_esphome_usb_ports)
@@ -306,6 +308,15 @@ class SoilWebServer:
             )
         except Exception as exc:
             logging.error("GET_SMS_ALERT_LOGS_ERROR detail=%s", exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    async def handle_clear_sms_alert_logs(self, _request: web.Request) -> web.Response:
+        try:
+            deleted = await asyncio.to_thread(self.coordinator.storage.clear_alert_logs)
+            logging.info("SMS_ALERT_LOGS_CLEARED deleted=%d", deleted)
+            return web.json_response({"status": "ok", "deleted": deleted, "total_count": 0})
+        except Exception as exc:
+            logging.error("CLEAR_SMS_ALERT_LOGS_ERROR detail=%s", exc)
             return web.json_response({"status": "error", "message": str(exc)}, status=500)
 
     async def handle_test_sms_alert(self, request: web.Request) -> web.Response:

@@ -1184,6 +1184,12 @@ class SoilStorage:
             self._conn.commit()
             return int(cur.rowcount or 0)
 
+    def clear_alert_logs(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM alert_logs;")
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
     def prune_old_readings(
         self,
         retention_days: int,
