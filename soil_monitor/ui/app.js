@@ -1270,6 +1270,34 @@
       closeTopActionMenu();
       modals.openSensorModal();
     });
+    var actionAddBtn = document.getElementById('btn-action-add-sensor');
+    if (actionAddBtn) {
+      actionAddBtn.addEventListener('click', function () {
+        closeTopActionMenu();
+        modals.openSensorModal();
+      });
+    }
+    var actionParmsBtn = document.getElementById('btn-action-parms');
+    if (actionParmsBtn) {
+      actionParmsBtn.addEventListener('click', function () {
+        closeTopActionMenu();
+        modals.openParmsModal();
+      });
+    }
+    var actionDocsBtn = document.getElementById('btn-action-docs');
+    if (actionDocsBtn) {
+      actionDocsBtn.addEventListener('click', function () {
+        closeTopActionMenu();
+        modals.openDocsModal();
+      });
+    }
+    var actionRefreshBtn = document.getElementById('btn-action-refresh');
+    if (actionRefreshBtn) {
+      actionRefreshBtn.addEventListener('click', function () {
+        closeTopActionMenu();
+        fetchAll();
+      });
+    }
     document.getElementById('btn-apply-restart').addEventListener('click', handleRestartEngine);
     document.getElementById('btn-test-reading').addEventListener('click', function () {
       closeTopActionMenu();

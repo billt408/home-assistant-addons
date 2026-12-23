@@ -312,15 +312,6 @@ code, pre, .font-mono {
   font-weight: 600;
 }
 
-.top-action-menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  left: auto;
-  min-width: 192px;
-  z-index: 50;
-}
-
 /* Color Helpers */
 .text-slate-900 { color: #0f172a; }
 .text-slate-800 { color: #1e293b; }
@@ -1026,6 +1017,17 @@ code, pre, .font-mono {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.actions-menu.top-action-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  left: auto;
+  min-width: 210px;
+  max-height: calc(100vh - 130px);
+  overflow-y: auto;
+  z-index: 80;
 }
 
 .actions-menu-item {
