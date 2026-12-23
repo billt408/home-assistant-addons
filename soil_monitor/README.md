@@ -1,4 +1,4 @@
-# Yard Soil Monitor — Documentation Table of Contents
+# Sensor Monitor — Documentation Table of Contents
 
 > Generic Home Assistant Add-on & standalone container documentation.
 > All credentials, IP addresses, Wi-Fi SSIDs, usernames, and node names are redacted with `<PLACEHOLDER>` tokens.
@@ -11,5 +11,6 @@
 4. **Configuration Reference (`/data/parms.ini`)** — Template merging, `<REDACTED>` secret masking, and add-on option precedence
 5. **ESPHome Compiler & USB / OTA Flasher** — Local (`Pi 4B`) vs Remote (`NUC SSH/SFTP`) compilation, presets, and `secrets.yaml`
 6. **Bash Scripts & Standalone Containers** — Complete guide for `sh/getlatest.sh`, `sh/build_and_package.sh`, and `ha_addon/soil_monitor/run.sh`
+7. **`moisture2` Assembly, Sealing & UI Flashing** — Step-by-step build instructions: heat-set inserts, soldering, XT30U potting, zip-tie & O-ring cord placement, battery placement, lid sealing, Module 1 ↔ Module 2 connection, and UI config/flashing
 
 See `DOCS.md` for full details and the **Network Topology (Pan & Zoom)** tab for an interactive diagram of the NUC, Pi 4B, optional NAS, and ESP32 node fleet.

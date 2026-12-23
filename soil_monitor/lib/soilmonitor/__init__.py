@@ -1,4 +1,4 @@
-"""Yard Soil Monitor backend package."""
+"""Sensor Monitor backend package."""
 
 __all__ = [
     "config",

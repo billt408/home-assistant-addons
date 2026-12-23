@@ -1,4 +1,4 @@
-"""Self-contained ESPHome YAML Compiler & USB/OTA Flasher for Yard Soil Monitor."""
+"""Self-contained ESPHome YAML Compiler & USB/OTA Flasher for Sensor Monitor."""
 
 from __future__ import annotations
 

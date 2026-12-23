@@ -623,7 +623,7 @@ class SoilWebServer:
                 headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
             )
         return web.Response(
-            text="Yard Soil Monitor backend running. Expected ui/index.html to serve frontend.",
+            text="Sensor Monitor backend running. Expected ui/index.html to serve frontend.",
             content_type="text/plain",
         )
 

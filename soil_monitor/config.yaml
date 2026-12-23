@@ -1,5 +1,5 @@
-name: Yard Soil Monitor
-version: "0.1.95"
+name: Sensor Monitor
+version: "0.1.97"
 slug: soil_monitor
 description: "Multi-sensor ESP32 soil moisture monitor with SQLite storage, ProcessPool analytics, ESPHome USB flasher, and plain HTML/JS UI"
 url: "https://github.com/billt408/home-assistant-addons"
@@ -12,7 +12,7 @@ uart: true
 ingress: true
 ingress_port: 7124
 panel_icon: mdi:sprout
-panel_title: Soil Monitor
+panel_title: Sensor Monitor
 webui: "http://[HOST]:[PORT:7124]"
 services:
   - mqtt:want

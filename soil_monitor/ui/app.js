@@ -494,7 +494,8 @@
 
   function renderHeaderToolbarKpis() {
     var st = appState.data;
-    var siteName = (st && st.site_name) || 'Yard Soil Monitor';
+    var siteName = (st && st.site_name) || 'Sensor Monitor';
+    document.title = siteName + ' — Home Assistant';
     document.getElementById('header-site-name').textContent = siteName;
     document.getElementById('footer-site-name').textContent = siteName;
     document.getElementById('footer-version').textContent = st && st.app_version ? 'v' + st.app_version : '--';
@@ -528,10 +529,8 @@
       smsEl.className = 'font-mono text-slate-500';
     }
 
-    var logsCount = st && st.db_stats && st.db_stats.alert_logs_count;
-    document.getElementById('btn-alert-log-label').textContent = logsCount
-      ? 'Alert Log (' + logsCount + ')'
-      : 'Alert Log';
+    var alertLogLabel = document.getElementById('btn-alert-log-label');
+    if (alertLogLabel) alertLogLabel.textContent = 'Alert Log';
 
     // KPIs
     var sensors = (st && st.sensors) || [];

@@ -1,4 +1,4 @@
-"""Centralized runtime configuration loader for Yard Soil Monitor HA Add-on.
+"""Centralized runtime configuration loader for Sensor Monitor HA Add-on.
 
 Loads defaults from lib/parms.ini (or /data/parms.ini inside Home Assistant OS),
 applies environment overrides populated by run.sh / bashio, and exposes a live
@@ -14,7 +14,7 @@ import shutil
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-APP_VERSION = "0.1.95"
+APP_VERSION = "0.1.97"
 APP_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = Path(os.getenv("SOIL_DATA_DIR", str(APP_ROOT / "data"))).expanduser()
 PARMS_TEMPLATE_PATH = APP_ROOT / "lib" / "parms.ini"
@@ -25,7 +25,7 @@ PARMS_PATH = Path(
 # Live configuration globals (populated by load_settings())
 DISPLAY_TZ_NAME = "America/Los_Angeles"
 DISPLAY_TZ = ZoneInfo(DISPLAY_TZ_NAME)
-SITE_NAME = "Yard Soil Monitor"
+SITE_NAME = "Sensor Monitor"
 RETENTION_DAYS = 90
 ROLLUP_INTERVAL_SECONDS = 300
 
@@ -187,6 +187,16 @@ def _merge_parms_with_template(cur_text: str, tpl_text: str) -> str:
         if st.startswith("[") and "]" in st:
             _flush_missing(cur_sec)
             cur_sec = st[1 : st.index("]")].strip().lower()
+        elif (
+            cur_sec == "general"
+            and "=" in line
+            and st
+            and st[0] not in (";", "#")
+        ):
+            k_part, v_part = line.split("=", 1)
+            if k_part.strip().lower() == "site_name" and _strip_comment(v_part) == "Yard Soil Monitor":
+                line = line.replace("Yard Soil Monitor", "Sensor Monitor", 1)
+                changed = True
         out_lines.append(line)
     _flush_missing(cur_sec)
 
@@ -212,7 +222,7 @@ def ensure_parms_file() -> Path:
     if not PARMS_PATH.exists() and PARMS_TEMPLATE_PATH.exists():
         shutil.copy2(PARMS_TEMPLATE_PATH, PARMS_PATH)
     elif not PARMS_PATH.exists():
-        PARMS_PATH.write_text("[general]\nsite_name = Yard Soil Monitor\n", encoding="utf-8")
+        PARMS_PATH.write_text("[general]\nsite_name = Sensor Monitor\n", encoding="utf-8")
     elif PARMS_TEMPLATE_PATH.exists():
         try:
             cur_text = PARMS_PATH.read_text(encoding="utf-8-sig")

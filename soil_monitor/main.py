@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Yard Soil Monitor — Parallel Async & Multiprocessing HA Add-on Engine.
+"""Sensor Monitor — Parallel Async & Multiprocessing HA Add-on Engine.
 
 Patterned directly after multiStreamRSI.py's fault-isolated asyncio worker
 architecture (WORKER_REGISTRY + run_worker_isolated + single-owner Coordinator)
@@ -145,7 +145,7 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
     )
-    parser = argparse.ArgumentParser(description="Yard Soil Monitor Home Assistant Add-on")
+    parser = argparse.ArgumentParser(description="Sensor Monitor Home Assistant Add-on")
     parser.add_argument("--port", type=int, default=None, help="Override HTTP/Ingress port (default 7124)")
     parser.add_argument("--ini", type=str, default=None, help="Optional path to parms.ini")
     args = parser.parse_args()

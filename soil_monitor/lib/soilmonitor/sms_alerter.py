@@ -59,7 +59,7 @@ class _IPv4SMTP_SSL(smtplib.SMTP_SSL):
 
 def format_dry_alert_message(outcome: dict[str, Any], *, is_test: bool = False) -> str:
     """Format a complete SMS containing location, timestamp, and all sensor readings."""
-    site = _cfg.SITE_NAME or "Yard Soil Monitor"
+    site = _cfg.SITE_NAME or "Sensor Monitor"
     dev_id = str(outcome.get("device_id") or "moisture1")
     name = str(outcome.get("friendly_name") or dev_id)
     zone = str(outcome.get("zone") or "Garden")

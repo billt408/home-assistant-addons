@@ -1,6 +1,6 @@
 #!/usr/bin/with-contenv bashio
 
-bashio::log.info "Starting Yard Soil Monitor Home Assistant Add-on"
+bashio::log.info "Starting Sensor Monitor Home Assistant Add-on"
 
 PORT=$(bashio::config 'port')
 [ -z "${PORT}" ] || [ "${PORT}" = "null" ] && PORT=7124
@@ -50,7 +50,7 @@ while true; do
     unset SOIL_MQTT_PASSWORD || true
   fi
 
-  bashio::log.info "Launching Yard Soil Monitor on port ${PORT} (MQTT ${SOIL_MQTT_HOST:-parms.ini}:${SOIL_MQTT_PORT:-1883}, user=${SOIL_MQTT_USER:-parms.ini}, prefix=${SOIL_MQTT_TOPIC_PREFIX})"
+  bashio::log.info "Launching Sensor Monitor on port ${PORT} (MQTT ${SOIL_MQTT_HOST:-parms.ini}:${SOIL_MQTT_PORT:-1883}, user=${SOIL_MQTT_USER:-parms.ini}, prefix=${SOIL_MQTT_TOPIC_PREFIX})"
   python3 main.py --port "${PORT}"
   EXIT_CODE=$?
   if [ "${EXIT_CODE}" -eq 75 ]; then

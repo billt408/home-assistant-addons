@@ -612,7 +612,7 @@
         '<text x="446" y="191" font-size="9.5" fill="#065f46" font-family="monospace">TCP :1883 · &lt;topic_prefix&gt;/+/moisture|battery|signal</text>' +
         '<text x="446" y="203" font-size="9" fill="#047857" font-family="monospace">Commands: deep_sleep · sleep_now · rssi_request</text>' +
         '<rect x="434" y="222" width="308" height="196" rx="6" fill="#ecfeff" stroke="#67e8f9"></rect>' +
-        '<text x="446" y="241" font-size="11.5" font-weight="700" fill="#164e63">Yard Soil Monitor Add-on (:7124 / Ingress)</text>' +
+        '<text x="446" y="241" font-size="11.5" font-weight="700" fill="#164e63">Sensor Monitor Add-on (:7124 / Ingress)</text>' +
         '<text x="446" y="256" font-size="9.5" fill="#0e7490" font-family="monospace">run.sh (bashio + exit 75) -&gt; main.py (aiohttp)</text>' +
         '<rect x="446" y="266" width="138" height="48" rx="5" fill="#ffffff" stroke="#a5f3fc"></rect>' +
         '<text x="454" y="282" font-size="10" font-weight="600" fill="#0f172a">MQTT_INGESTOR</text>' +
@@ -732,7 +732,7 @@
             '  <div class="modal-header">' +
             '    <h3 id="docs-modal-title" class="modal-title">' +
             ICON_BOOK +
-            ' Yard Soil Monitor Documentation</h3>' +
+            ' Sensor Monitor Documentation</h3>' +
             '    <button type="button" id="docs-modal-close" class="modal-close-btn">' +
             ICON_X +
             '</button>' +
@@ -1017,7 +1017,7 @@
       var d = smsState.draft;
       var st = deps.getState();
       var tz = st ? st.timezone : undefined;
-      var siteName = (st && st.site_name) || 'Yard Soil Monitor';
+      var siteName = (st && st.site_name) || 'Sensor Monitor';
       var winParts = splitSendWindow(d.send_window);
 
       var carrierButtonsHtml = '';
