@@ -328,6 +328,9 @@ def read_sms_alerts_config() -> dict:
         "recipients": list(_cfg.SMS_RECIPIENTS),
         "cooldown_hours": float(_cfg.SMS_COOLDOWN_HOURS),
         "hysteresis_pct": float(_cfg.SMS_HYSTERESIS_PCT),
+        "battery_alert_enabled": bool(_cfg.SMS_BATTERY_ENABLED),
+        "battery_cooldown_hours": float(_cfg.SMS_BATTERY_COOLDOWN_HOURS),
+        "battery_hysteresis_pct": float(_cfg.SMS_BATTERY_HYSTERESIS_PCT),
         "send_window": _cfg.SMS_SEND_WINDOW,
         "send_window_timezone": _cfg.SMS_SEND_WINDOW_TZ_NAME,
         "alert_log_retention_days": int(_cfg.SMS_ALERT_LOG_RETENTION_DAYS),
@@ -359,6 +362,9 @@ def save_sms_alerts_config(payload: dict) -> dict:
 
     cooldown = max(0.25, min(168.0, float(payload.get("cooldown_hours", 12.0))))
     hysteresis = max(0.0, min(30.0, float(payload.get("hysteresis_pct", 5.0))))
+    bat_enabled = bool(payload.get("battery_alert_enabled", _cfg.SMS_BATTERY_ENABLED))
+    bat_cooldown = max(0.25, min(168.0, float(payload.get("battery_cooldown_hours", _cfg.SMS_BATTERY_COOLDOWN_HOURS))))
+    bat_hysteresis = max(0.0, min(30.0, float(payload.get("battery_hysteresis_pct", _cfg.SMS_BATTERY_HYSTERESIS_PCT))))
     send_window_norm, _, _ = _cfg.normalize_send_window(str(payload.get("send_window") or "09:00-19:00"))
     send_window_tz, _ = _cfg.resolve_zoneinfo(str(payload.get("send_window_timezone") or "America/Los_Angeles"))
     retention_days = max(1, min(3650, int(payload.get("alert_log_retention_days", 90))))
@@ -370,6 +376,9 @@ def save_sms_alerts_config(payload: dict) -> dict:
         "recipients": ", ".join(recips),
         "cooldown_hours": f"{cooldown:g}",
         "hysteresis_pct": f"{hysteresis:g}",
+        "battery_alert_enabled": "true" if bat_enabled else "false",
+        "battery_cooldown_hours": f"{bat_cooldown:g}",
+        "battery_hysteresis_pct": f"{bat_hysteresis:g}",
         "send_window": send_window_norm,
         "send_window_timezone": send_window_tz,
         "alert_log_retention_days": str(retention_days),

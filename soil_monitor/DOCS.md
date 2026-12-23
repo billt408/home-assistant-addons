@@ -6,7 +6,7 @@
 
 - [1. Architecture & Workers](#1-architecture--workers)
 - [2. MQTT Authentication & Payloads](#2-mqtt-authentication--payloads)
-- [3. Dry-Soil SMS Alerts & Cooldowns](#3-dry-soil-sms-alerts--cooldowns)
+- [3. Dry-Soil & Low-Battery SMS Alerts & Cooldowns](#3-dry-soil--low-battery-sms-alerts--cooldowns)
 - [4. ESPHome Compiler, Remote SSH Builds & USB/OTA Flashing](#4-esphome-compiler-remote-ssh-builds--usbota-flashing)
 - [5. Bash Scripts & Standalone Container Packaging](#5-bash-scripts--standalone-container-packaging)
 - [6. `moisture2` Step-by-Step Assembly, Sealing & UI Flashing](#6-moisture2-step-by-step-assembly-sealing--ui-flashing)
@@ -21,7 +21,7 @@
 - **`ANALYTICS_POOL` (`analytics.py`):** `ProcessPoolExecutor` computing linear drying slopes (`%/hr`) and irrigation jump events off the asyncio event loop.
 - **`STALE_WATCHDOG` (`coordinator.py`):** Flags nodes silent longer than `sleep_minutes * stale_multiplier + stale_grace_seconds`, and performs passive non-blocking `<node>.local` mDNS IPv4 resolution every `60s` for older nodes that have not yet reported `ip_address` in MQTT JSON.
 - **`PARMS_WATCHER` (`parms_watcher.py`):** Watches `/data/parms.ini` SHA-256 changes and preserves `<REDACTED>` secrets across dashboard edits.
-- **`SMS_ALERTER` (`sms_alerter.py`):** Sends dry alerts (`twilio`, `email_sms`, `webhook`) when active sensors cross `dry_alert_pct`, skipping `no_sensor` / `fault` nodes.
+- **`SMS_ALERTER` (`sms_alerter.py`):** Sends dry-soil alerts (`twilio`, `email_sms`, `webhook`) when active sensors cross `dry_alert_pct` (skipping `no_sensor` / `fault` nodes) and low-battery alerts when battery `%` drops to or below per-node `battery_alert_pct` (even on `no_sensor` nodes reporting battery telemetry).
 - **`ESPHOME_FLASHER` (`esphome_flasher.py`):** Auto-bumps `substitutions.firmware_version` (`-rN`) whenever device YAML changes, compiles YAML + masked `secrets.yaml` locally in `/opt/esphome-venv` or remotely via SSH/SFTP, then flashes over `/dev/ttyACM*` / `/dev/ttyUSB*` or Wi-Fi OTA. Built-in presets automatically publish `ip_address` (from `wifi_info`), `node_name` (`App.get_name()`), and `firmware_version` (`${firmware_version}`) over MQTT.
 
 ---
@@ -36,11 +36,12 @@
 
 ---
 
-## 3. Dry-Soil SMS Alerts & Cooldowns
+## 3. Dry-Soil & Low-Battery SMS Alerts & Cooldowns
 
-- Configure recipients, provider (`twilio`, `email_sms`, `webhook`), `cooldown_hours`, `hysteresis_pct`, `send_window` (default `09:00-19:00`), and `alert_log_retention_days` (default `90`) in **SMS Alerts**.
+- Configure recipients, provider (`twilio`, `email_sms`, `webhook`), dry alert settings (`cooldown_hours`, `hysteresis_pct`), low-battery alert settings (`battery_alert_enabled`, `battery_cooldown_hours`, `battery_hysteresis_pct`), shared `send_window` (default `09:00-19:00`), and `alert_log_retention_days` (default `90`) in **SMS Alerts**.
+- Configure each node's **Dry Alert (%)** (`dry_alert_pct`, default `28%`) and **Battery Alert (%)** (`battery_alert_pct`, default `20%`) independently per sensor. Low-battery alerts track their own cooldown (`battery_sms_cooldown_ts`) and recovery hysteresis so dry-soil and low-battery notifications never suppress one another—and work even on `no_sensor` moisture nodes reporting `battery_pct`.
 - Secrets (`twilio_auth_token`, `smtp_password`, `webhook_token`) persist in `/data/parms.ini` and render as `<REDACTED>` in API/UI reads.
-- Repeat alerts are strictly blocked until `cooldown_hours` elapses; per-sensor **Reset** clears only `sms_cooldown_ts` while preserving **Alert Log** history (`alert_logs`). Inside **Alert Log**, **Clear log** deletes all stored `alert_logs` entries immediately (`DELETE /api/sms-alerts/logs`).
+- Repeat alerts are strictly blocked until `cooldown_hours` (dry soil) or `battery_cooldown_hours` (low battery) elapses; per-sensor **Reset** clears `sms_cooldown_ts` or `battery_sms_cooldown_ts` individually while preserving **Alert Log** history (`alert_logs`). Inside **Alert Log**, **Clear log** deletes all stored `alert_logs` entries immediately (`DELETE /api/sms-alerts/logs`).
 
 ---
 
@@ -115,7 +116,7 @@ bash sh/build_and_package.sh [rhel|windows|both]   # default: both
 8. **Module 1 to Module 2 Connection:**
    - Align the asymmetric **`7.5 mm` hex guide pins** (`+1.5/-1.5 mm Z` stagger engages `1.7 mm` ahead of XT30U), push straight home compressing the `+X XT30U` face O-ring (and `v2` radial spigot O-ring), and tighten **`2× M3×14 mm`** draw-bolts *(never `M3×16`)* through `+X` draw-ears (`v1`) or concealed side wrench pockets (`v2`) until dead-flush.
 9. **Configure & Flash `moisture2` in the Sensor Monitor UI:**
-   - Open **`Action ▾ → + Add Sensor`**: set `MQTT device_id = moisture2`, Friendly Name, Yard Zone, `Hardware Chip = XIAO ESP32-S3`, `Dry Calibration = 2.45`, `Wet Calibration = 1.05`, `Dry Alert = 28`, `Deep Sleep = 30`, `Moisture Sensor Hardware = Auto-detect`, check **`Sensor Active (Watchdog Enabled)`**, and click **`Save Node`**.
+   - Open **`Action ▾ → + Add Sensor`**: set `MQTT device_id = moisture2`, Friendly Name, Yard Zone, `Hardware Chip = XIAO ESP32-S3`, `Dry Calibration = 2.45`, `Wet Calibration = 1.05`, `Dry Alert = 28`, `Battery Alert (%) = 20`, `Deep Sleep = 30`, `Moisture Sensor Hardware = Auto-detect`, check **`Sensor Active (Watchdog Enabled)`**, and click **`Save Node`**.
    - Open **`Action ▾ → Flash Firmware`** *(or row `Actions ▾ → Flash Firmware`)*: **`Upload .yaml`** (`moisture2.yaml` from Studio **Firmware Builder**, or pick **`Preset: XIAO ESP32-S3 Soil Node (Default)`**, set **`Save as: moisture2.yaml`**, and click **`Sync YAML to moisture2`**). Keep **`Auto-generate missing *_api_key / *_ota_password & seed MQTT/webserver`** checked and confirm `secrets.yaml`.
    - Plug USB-C from the **Pi 4B** into `-Y`, choose Build Host **`Pi 4B (Local)`** or **`Remote Host (SSH)`**, set Target Method to **`USB Serial (Pi 4B)`**, click **`Rescan USB`** (`/dev/ttyACM*`), and click **`Build & Flash Device`** (or **`Remote Build & Flash Device`**).
    - Once telemetry appears in **Sensor Fleet**, unplug USB, press **`usbc_grommet`** in `-Y`, and bolt **`usbc_cap`** with **`2× M3×8 mm`** (`+ 2× M3` washers on `v1`; flush counterbore on `v2`). Use **`Wi-Fi OTA`** for all future updates!

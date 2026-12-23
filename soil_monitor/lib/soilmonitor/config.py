@@ -14,7 +14,7 @@ import shutil
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-APP_VERSION = "0.1.97"
+APP_VERSION = "0.1.98"
 APP_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = Path(os.getenv("SOIL_DATA_DIR", str(APP_ROOT / "data"))).expanduser()
 PARMS_TEMPLATE_PATH = APP_ROOT / "lib" / "parms.ini"
@@ -61,6 +61,9 @@ SMS_PROVIDER = "twilio"
 SMS_RECIPIENTS: list[str] = []
 SMS_COOLDOWN_HOURS = 12.0
 SMS_HYSTERESIS_PCT = 5.0
+SMS_BATTERY_ENABLED = True
+SMS_BATTERY_COOLDOWN_HOURS = 12.0
+SMS_BATTERY_HYSTERESIS_PCT = 5.0
 SMS_SEND_WINDOW = "09:00-19:00"
 SMS_SEND_WINDOW_TZ_NAME = "America/Los_Angeles"
 SMS_SEND_WINDOW_TZ = ZoneInfo(SMS_SEND_WINDOW_TZ_NAME)
@@ -413,6 +416,7 @@ def normalize_send_window(raw: str) -> tuple[str, int, int]:
 
 def _apply_sms_from_parser(parser: configparser.ConfigParser) -> None:
     global SMS_ENABLED, SMS_PROVIDER, SMS_RECIPIENTS, SMS_COOLDOWN_HOURS, SMS_HYSTERESIS_PCT
+    global SMS_BATTERY_ENABLED, SMS_BATTERY_COOLDOWN_HOURS, SMS_BATTERY_HYSTERESIS_PCT
     global SMS_SEND_WINDOW, SMS_SEND_WINDOW_TZ_NAME, SMS_SEND_WINDOW_TZ, SMS_ALERT_LOG_RETENTION_DAYS
     global SMS_TWILIO_ACCOUNT_SID, SMS_TWILIO_AUTH_TOKEN, SMS_TWILIO_FROM_NUMBER
     global SMS_SMTP_HOST, SMS_SMTP_PORT, SMS_SMTP_USERNAME, SMS_SMTP_PASSWORD
@@ -429,6 +433,14 @@ def _apply_sms_from_parser(parser: configparser.ConfigParser) -> None:
     SMS_RECIPIENTS = _parse_recipients(_sget("recipients", ""))
     SMS_COOLDOWN_HOURS = _as_float(_sget("cooldown_hours", "12.0"), 12.0, 0.25, 168.0)
     SMS_HYSTERESIS_PCT = _as_float(_sget("hysteresis_pct", "5.0"), 5.0, 0.0, 30.0)
+    SMS_BATTERY_ENABLED = _as_bool(_sget("battery_alert_enabled", "true"), True)
+    SMS_BATTERY_COOLDOWN_HOURS = _as_float(
+        _sget("battery_cooldown_hours", str(SMS_COOLDOWN_HOURS)),
+        SMS_COOLDOWN_HOURS,
+        0.25,
+        168.0,
+    )
+    SMS_BATTERY_HYSTERESIS_PCT = _as_float(_sget("battery_hysteresis_pct", "5.0"), 5.0, 0.0, 30.0)
     try:
         SMS_SEND_WINDOW, _, _ = normalize_send_window(_sget("send_window", "09:00-19:00"))
     except ValueError:

@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Sensor Monitor — Home Assistant</title>
-    <link rel="stylesheet" href="./styles.css?v=0.1.97" />
+    <link rel="stylesheet" href="./styles.css?v=0.1.98" />
   </head>
   <body class="app-body">
     <div class="app-shell">
@@ -134,9 +134,9 @@
           </div>
 
           <div class="kpi-card">
-            <div class="kpi-label">Dry / Fault Alerts</div>
+            <div class="kpi-label">Active Alerts</div>
             <div id="kpi-alerts" class="kpi-value font-mono tabular-nums text-emerald-700">0</div>
-            <div class="kpi-sub">Threshold &lt; node dry_alert_pct or &lt; 0.40V</div>
+            <div id="kpi-alerts-sub" class="kpi-sub">Dry &lt;= dry_alert_pct · Bat &lt;= battery_alert_pct · &lt; 0.40V</div>
           </div>
 
           <div class="kpi-card">
@@ -433,8 +433,8 @@
       <div id="fleet-actions-portal" class="actions-menu hidden" role="menu" aria-label="Sensor actions"></div>
     </div>
 
-    <script src="./charts.js?v=0.1.97"></script>
-    <script src="./modals.js?v=0.1.97"></script>
-    <script src="./app.js?v=0.1.97"></script>
+    <script src="./charts.js?v=0.1.98"></script>
+    <script src="./modals.js?v=0.1.98"></script>
+    <script src="./app.js?v=0.1.98"></script>
   </body>
 </html>

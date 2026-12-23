@@ -29,7 +29,10 @@ from lib.soilmonitor.parms_watcher import (
     save_remote_build_config,
     save_sms_alerts_config,
 )
-from lib.soilmonitor.sms_alerter import format_dry_alert_message
+from lib.soilmonitor.sms_alerter import (
+    format_battery_alert_message,
+    format_dry_alert_message,
+)
 
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
@@ -208,20 +211,47 @@ class SoilWebServer:
         sensor = await asyncio.to_thread(self.coordinator.storage.get_sensor, device_id)
         if sensor is None:
             return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
-        await asyncio.to_thread(
-            self.coordinator.storage.update_sensor_sms_state,
-            device_id,
-            sms_armed=True,
-            sms_cooldown_ts=0,
-        )
-        logging.info("SMS_COOLDOWN_RESET device=%s", device_id)
+        alert_type = "all"
+        try:
+            if request.can_read_body:
+                raw_body = (await request.text()).strip()
+                if raw_body:
+                    payload = json.loads(raw_body)
+                    if isinstance(payload, dict) and payload.get("alert_type"):
+                        alert_type = str(payload["alert_type"]).strip().lower()
+        except Exception:
+            alert_type = "all"
+        reset_dry = alert_type in ("all", "dry", "dry_soil", "")
+        reset_bat = alert_type in ("all", "battery", "low_battery", "")
+        if not reset_dry and not reset_bat:
+            reset_dry = True
+            reset_bat = True
+        if reset_dry:
+            await asyncio.to_thread(
+                self.coordinator.storage.update_sensor_sms_state,
+                device_id,
+                sms_armed=True,
+                sms_cooldown_ts=0,
+            )
+        if reset_bat:
+            await asyncio.to_thread(
+                self.coordinator.storage.update_sensor_battery_sms_state,
+                device_id,
+                battery_sms_armed=True,
+                battery_sms_cooldown_ts=0,
+            )
+        logging.info("SMS_COOLDOWN_RESET device=%s alert_type=%s", device_id, alert_type)
         return web.json_response(
             {
                 "status": "ok",
                 "device_id": device_id,
-                "sms_armed": True,
-                "sms_cooldown_ts": None,
-                "sms_cooldown_remaining_s": 0,
+                "alert_type": alert_type,
+                "sms_armed": True if reset_dry else bool(sensor.get("sms_armed", 1)),
+                "sms_cooldown_ts": None if reset_dry else sensor.get("sms_cooldown_ts"),
+                "sms_cooldown_remaining_s": 0 if reset_dry else None,
+                "battery_sms_armed": True if reset_bat else bool(sensor.get("battery_sms_armed", 1)),
+                "battery_sms_cooldown_ts": None if reset_bat else sensor.get("battery_sms_cooldown_ts"),
+                "battery_sms_cooldown_remaining_s": 0 if reset_bat else None,
             }
         )
 
@@ -348,12 +378,17 @@ class SoilWebServer:
 
     async def handle_test_sms_alert(self, request: web.Request) -> web.Response:
         recipients_override: Optional[list[str]] = None
+        alert_type = "dry_soil"
         try:
             if request.can_read_body:
                 raw_body = (await request.text()).strip()
                 if raw_body:
                     payload = json.loads(raw_body)
                     if isinstance(payload, dict):
+                        if payload.get("alert_type"):
+                            raw_t = str(payload["alert_type"]).strip().lower()
+                            if raw_t in ("low_battery", "battery"):
+                                alert_type = "low_battery"
                         if isinstance(payload.get("recipients"), list):
                             recipients_override = [
                                 str(x).strip() for x in payload["recipients"] if str(x).strip()
@@ -367,20 +402,37 @@ class SoilWebServer:
 
         sensors = await asyncio.to_thread(self.coordinator.storage.list_sensors, True)
         first = sensors[0] if sensors else {}
-        sample = {
-            "device_id": first.get("device_id") or "moisture1",
-            "friendly_name": first.get("friendly_name") or "Front Tomato Bed",
-            "zone": first.get("zone") or "Raised Beds",
-            "chip": first.get("chip") or "XIAO ESP32-S3",
-            "dry_v": first.get("dry_v") or 2.45,
-            "wet_v": first.get("wet_v") or 1.05,
-            "dry_alert_pct": first.get("dry_alert_pct") or 28.0,
-            "moisture_pct": round(max(5.0, float(first.get("dry_alert_pct") or 28.0) - 4.5), 1),
-            "voltage": 2.11,
-            "level": "dry",
-            "rssi_dbm": first.get("last_rssi_dbm") if first.get("last_rssi_dbm") is not None else -58,
-            "ts": int(time.time()),
-        }
+        if alert_type == "low_battery":
+            bat_thresh = float(first.get("battery_alert_pct") if first.get("battery_alert_pct") is not None else 20.0)
+            bat_pct = round(max(2.0, bat_thresh - 4.0), 1)
+            sample = {
+                "alert_type": "low_battery",
+                "device_id": first.get("device_id") or "moisture1",
+                "friendly_name": first.get("friendly_name") or "Front Tomato Bed",
+                "zone": first.get("zone") or "Raised Beds",
+                "chip": first.get("chip") or "XIAO ESP32-S3",
+                "battery_alert_pct": bat_thresh,
+                "battery_pct": bat_pct,
+                "battery_v": round(3.30 + (bat_pct / 100.0) * 0.90, 2),
+                "rssi_dbm": first.get("last_rssi_dbm") if first.get("last_rssi_dbm") is not None else -58,
+                "ts": int(time.time()),
+            }
+        else:
+            sample = {
+                "alert_type": "dry_soil",
+                "device_id": first.get("device_id") or "moisture1",
+                "friendly_name": first.get("friendly_name") or "Front Tomato Bed",
+                "zone": first.get("zone") or "Raised Beds",
+                "chip": first.get("chip") or "XIAO ESP32-S3",
+                "dry_v": first.get("dry_v") or 2.45,
+                "wet_v": first.get("wet_v") or 1.05,
+                "dry_alert_pct": first.get("dry_alert_pct") or 28.0,
+                "moisture_pct": round(max(5.0, float(first.get("dry_alert_pct") or 28.0) - 4.5), 1),
+                "voltage": 2.11,
+                "level": "dry",
+                "rssi_dbm": first.get("last_rssi_dbm") if first.get("last_rssi_dbm") is not None else -58,
+                "ts": int(time.time()),
+            }
         if self.coordinator.sms_worker is None:
             return web.json_response({"status": "error", "message": "SMS worker unavailable."}, status=500)
         try:
@@ -392,11 +444,16 @@ class SoilWebServer:
             status_code = 200 if res.get("status") in ("ok", "partial") else 400
             return web.json_response(res, status=status_code)
         except Exception as exc:
+            preview = (
+                format_battery_alert_message(sample, is_test=True)
+                if alert_type == "low_battery"
+                else format_dry_alert_message(sample, is_test=True)
+            )
             return web.json_response(
                 {
                     "status": "error",
                     "message": str(exc),
-                    "preview_message": format_dry_alert_message(sample, is_test=True),
+                    "preview_message": preview,
                 },
                 status=400,
             )

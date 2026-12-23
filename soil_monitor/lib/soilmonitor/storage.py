@@ -259,6 +259,7 @@ class SoilStorage:
                     dry_v REAL NOT NULL DEFAULT 2.45,
                     wet_v REAL NOT NULL DEFAULT 1.05,
                     dry_alert_pct REAL NOT NULL DEFAULT 28.0,
+                    battery_alert_pct REAL NOT NULL DEFAULT 20.0,
                     sleep_minutes INTEGER NOT NULL DEFAULT 30,
                     active INTEGER NOT NULL DEFAULT 1,
                     sensor_mode TEXT NOT NULL DEFAULT 'auto',
@@ -266,6 +267,9 @@ class SoilStorage:
                     last_dry_sms_ts INTEGER NOT NULL DEFAULT 0,
                     sms_cooldown_ts INTEGER NOT NULL DEFAULT 0,
                     sms_armed INTEGER NOT NULL DEFAULT 1,
+                    last_battery_sms_ts INTEGER NOT NULL DEFAULT 0,
+                    battery_sms_cooldown_ts INTEGER NOT NULL DEFAULT 0,
+                    battery_sms_armed INTEGER NOT NULL DEFAULT 1,
                     last_rssi_dbm INTEGER,
                     last_rssi_ts INTEGER,
                     ip_address TEXT,
@@ -302,6 +306,14 @@ class SoilStorage:
                 cur.execute("ALTER TABLE sensors ADD COLUMN node_name TEXT;")
             if "firmware_version" not in cols:
                 cur.execute("ALTER TABLE sensors ADD COLUMN firmware_version TEXT;")
+            if "battery_alert_pct" not in cols:
+                cur.execute("ALTER TABLE sensors ADD COLUMN battery_alert_pct REAL NOT NULL DEFAULT 20.0;")
+            if "last_battery_sms_ts" not in cols:
+                cur.execute("ALTER TABLE sensors ADD COLUMN last_battery_sms_ts INTEGER NOT NULL DEFAULT 0;")
+            if "battery_sms_cooldown_ts" not in cols:
+                cur.execute("ALTER TABLE sensors ADD COLUMN battery_sms_cooldown_ts INTEGER NOT NULL DEFAULT 0;")
+            if "battery_sms_armed" not in cols:
+                cur.execute("ALTER TABLE sensors ADD COLUMN battery_sms_armed INTEGER NOT NULL DEFAULT 1;")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS readings (
@@ -390,9 +402,13 @@ class SoilStorage:
                     provider TEXT NOT NULL,
                     status TEXT NOT NULL,
                     is_test INTEGER NOT NULL DEFAULT 0,
+                    alert_type TEXT NOT NULL DEFAULT 'dry_soil',
                     moisture_pct REAL,
                     dry_alert_pct REAL,
                     voltage REAL,
+                    battery_pct REAL,
+                    battery_alert_pct REAL,
+                    battery_v REAL,
                     recipients_json TEXT NOT NULL DEFAULT '[]',
                     sent_json TEXT NOT NULL DEFAULT '[]',
                     errors_json TEXT NOT NULL DEFAULT '[]',
@@ -400,6 +416,18 @@ class SoilStorage:
                 );
                 """
             )
+            alert_cols = {
+                r["name"]
+                for r in cur.execute("PRAGMA table_info(alert_logs);").fetchall()
+            }
+            if "alert_type" not in alert_cols:
+                cur.execute("ALTER TABLE alert_logs ADD COLUMN alert_type TEXT NOT NULL DEFAULT 'dry_soil';")
+            if "battery_pct" not in alert_cols:
+                cur.execute("ALTER TABLE alert_logs ADD COLUMN battery_pct REAL;")
+            if "battery_alert_pct" not in alert_cols:
+                cur.execute("ALTER TABLE alert_logs ADD COLUMN battery_alert_pct REAL;")
+            if "battery_v" not in alert_cols:
+                cur.execute("ALTER TABLE alert_logs ADD COLUMN battery_v REAL;")
             cur.execute("CREATE INDEX IF NOT EXISTS idx_alert_logs_ts ON alert_logs(ts DESC, id DESC);")
             self._conn.commit()
 
@@ -498,6 +526,8 @@ class SoilStorage:
         if dry_v <= wet_v + 0.05:
             raise ValueError("dry_v must be at least 0.05V higher than wet_v")
         dry_alert_pct = max(5.0, min(85.0, round(float(payload.get("dry_alert_pct", 28.0)), 1)))
+        raw_bat_alert = payload.get("battery_alert_pct")
+        battery_alert_pct = max(1.0, min(95.0, round(float(20.0 if raw_bat_alert is None or raw_bat_alert == "" else raw_bat_alert), 1)))
         sleep_minutes = max(1, min(1440, int(payload.get("sleep_minutes", 30))))
         active = 1 if bool(payload.get("active", True)) else 0
         sensor_mode = normalize_sensor_mode(payload.get("sensor_mode"))
@@ -542,9 +572,9 @@ class SoilStorage:
                 """
                 INSERT INTO sensors (
                     device_id, friendly_name, zone, chip, dry_v, wet_v,
-                    dry_alert_pct, sleep_minutes, active, sensor_mode, notes,
+                    dry_alert_pct, battery_alert_pct, sleep_minutes, active, sensor_mode, notes,
                     ip_address, node_name, firmware_version, created_ts, updated_ts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(device_id) DO UPDATE SET
                     friendly_name = excluded.friendly_name,
                     zone = excluded.zone,
@@ -552,6 +582,7 @@ class SoilStorage:
                     dry_v = excluded.dry_v,
                     wet_v = excluded.wet_v,
                     dry_alert_pct = excluded.dry_alert_pct,
+                    battery_alert_pct = excluded.battery_alert_pct,
                     sleep_minutes = excluded.sleep_minutes,
                     active = excluded.active,
                     sensor_mode = excluded.sensor_mode,
@@ -563,7 +594,7 @@ class SoilStorage:
                 """,
                 (
                     device_id, friendly_name, zone, chip, dry_v, wet_v,
-                    dry_alert_pct, sleep_minutes, active, sensor_mode, notes,
+                    dry_alert_pct, battery_alert_pct, sleep_minutes, active, sensor_mode, notes,
                     eff_ip, eff_nn, eff_fw, created_ts, now_ts,
                 ),
             )
@@ -753,6 +784,7 @@ class SoilStorage:
                 "dry_v": float(sensor["dry_v"]),
                 "wet_v": float(sensor["wet_v"]),
                 "dry_alert_pct": float(sensor["dry_alert_pct"]),
+                "battery_alert_pct": float(sensor["battery_alert_pct"] if "battery_alert_pct" in sensor.keys() and sensor["battery_alert_pct"] is not None else 20.0),
                 "active": bool(sensor["active"]),
                 "sensor_mode": mode,
                 "moisture_sensor_present": eff_present,
@@ -760,6 +792,9 @@ class SoilStorage:
                 "last_dry_sms_ts": int(sensor["last_dry_sms_ts"] or 0),
                 "sms_cooldown_ts": int(sensor["sms_cooldown_ts"] or 0),
                 "sms_armed": bool(sensor["sms_armed"] if sensor["sms_armed"] is not None else 1),
+                "last_battery_sms_ts": int(sensor["last_battery_sms_ts"] or 0) if "last_battery_sms_ts" in sensor.keys() else 0,
+                "battery_sms_cooldown_ts": int(sensor["battery_sms_cooldown_ts"] or 0) if "battery_sms_cooldown_ts" in sensor.keys() else 0,
+                "battery_sms_armed": bool(sensor["battery_sms_armed"] if "battery_sms_armed" in sensor.keys() and sensor["battery_sms_armed"] is not None else 1),
                 "ts": eff_ts,
                 "voltage": voltage,
                 "moisture_pct": pct,
@@ -859,13 +894,21 @@ class SoilStorage:
             return {
                 "registered": True,
                 "device_id": clean_id,
+                "friendly_name": sensor["friendly_name"],
+                "zone": sensor["zone"],
+                "chip": chip or sensor["chip"],
+                "active": bool(sensor["active"]),
+                "battery_alert_pct": float(sensor["battery_alert_pct"] if "battery_alert_pct" in sensor.keys() and sensor["battery_alert_pct"] is not None else 20.0),
+                "last_battery_sms_ts": int(sensor["last_battery_sms_ts"] or 0) if "last_battery_sms_ts" in sensor.keys() else 0,
+                "battery_sms_cooldown_ts": int(sensor["battery_sms_cooldown_ts"] or 0) if "battery_sms_cooldown_ts" in sensor.keys() else 0,
+                "battery_sms_armed": bool(sensor["battery_sms_armed"] if "battery_sms_armed" in sensor.keys() and sensor["battery_sms_armed"] is not None else 1),
                 "ts": eff_ts,
                 "battery_pct": eff_bat_pct,
                 "battery_v": battery_v,
                 "ip_address": eff_ip or sensor["ip_address"],
                 "node_name": eff_nn or sensor["node_name"],
                 "firmware_version": eff_fw or sensor["firmware_version"],
-                "rssi_dbm": int(rssi_dbm) if rssi_dbm is not None else None,
+                "rssi_dbm": int(rssi_dbm) if rssi_dbm is not None else sensor["last_rssi_dbm"],
                 "recorded": True,
             }
 
@@ -1109,6 +1152,130 @@ class SoilStorage:
                 "action": "deadband",
                 "dry_alert_pct": dry_thresh,
                 "sms_cooldown_ts": cooldown_anchor,
+            }
+
+    def update_sensor_battery_sms_state(
+        self,
+        device_id: str,
+        *,
+        battery_sms_armed: Optional[bool] = None,
+        last_battery_sms_ts: Optional[int] = None,
+        battery_sms_cooldown_ts: Optional[int] = None,
+    ) -> None:
+        clean_id = str(device_id or "").strip()
+        if not clean_id:
+            return
+        updates: list[str] = []
+        params: list[Any] = []
+        if battery_sms_armed is not None:
+            updates.append("battery_sms_armed = ?")
+            params.append(1 if battery_sms_armed else 0)
+        if last_battery_sms_ts is not None:
+            updates.append("last_battery_sms_ts = ?")
+            params.append(int(last_battery_sms_ts))
+        if battery_sms_cooldown_ts is not None:
+            updates.append("battery_sms_cooldown_ts = ?")
+            params.append(int(battery_sms_cooldown_ts))
+        if not updates:
+            return
+        params.append(clean_id)
+        with self._lock:
+            self._conn.execute(f"UPDATE sensors SET {', '.join(updates)} WHERE device_id = ?", params)
+            self._conn.commit()
+
+    def evaluate_and_update_battery_sms_state(
+        self,
+        device_id: str,
+        *,
+        battery_pct: float,
+        hysteresis_pct: float,
+        cooldown_s: float,
+        eval_ts: int,
+        sms_enabled: bool,
+        battery_alert_enabled: bool,
+        has_recipients: bool,
+        in_send_window: bool,
+    ) -> dict[str, Any]:
+        """Atomically evaluate low-battery recovery/cooldown against authoritative SQLite sensor state."""
+        clean_id = str(device_id or "").strip()
+        if not clean_id:
+            return {"action": "skip", "reason": "missing_device_id"}
+
+        pct = float(battery_pct)
+        hyst = max(0.0, float(hysteresis_pct))
+        eff_eval_ts = int(eval_ts)
+
+        with self._lock:
+            sensor = self._conn.execute(
+                """
+                SELECT
+                    device_id, active, battery_alert_pct,
+                    battery_sms_armed, last_battery_sms_ts, battery_sms_cooldown_ts
+                FROM sensors
+                WHERE device_id = ?
+                """,
+                (clean_id,),
+            ).fetchone()
+            if sensor is None or not bool(sensor["active"]):
+                return {"action": "skip", "reason": "inactive_or_missing"}
+
+            bat_thresh = float(sensor["battery_alert_pct"] if sensor["battery_alert_pct"] is not None else 20.0)
+            armed = bool(sensor["battery_sms_armed"] if sensor["battery_sms_armed"] is not None else 1)
+            cooldown_anchor = int(sensor["battery_sms_cooldown_ts"] or 0)
+
+            # Recovery marks battery_sms_armed=1 WITHOUT resetting active battery_sms_cooldown_ts
+            if pct >= (bat_thresh + hyst):
+                if not armed:
+                    self._conn.execute(
+                        "UPDATE sensors SET battery_sms_armed = 1 WHERE device_id = ?;",
+                        (clean_id,),
+                    )
+                    self._conn.commit()
+                return {
+                    "action": "recovered",
+                    "battery_alert_pct": bat_thresh,
+                    "battery_sms_armed": True,
+                    "battery_sms_cooldown_ts": cooldown_anchor,
+                }
+
+            if pct <= bat_thresh and sms_enabled and battery_alert_enabled and has_recipients:
+                if not in_send_window:
+                    return {
+                        "action": "outside_window",
+                        "battery_alert_pct": bat_thresh,
+                        "battery_sms_cooldown_ts": cooldown_anchor,
+                    }
+
+                cooldown_elapsed = (cooldown_anchor <= 0) or ((eff_eval_ts - cooldown_anchor) >= float(cooldown_s))
+                if not cooldown_elapsed:
+                    remaining_s = max(0, int(math.ceil((cooldown_anchor + float(cooldown_s)) - eff_eval_ts)))
+                    return {
+                        "action": "cooldown_active",
+                        "battery_alert_pct": bat_thresh,
+                        "battery_sms_cooldown_ts": cooldown_anchor,
+                        "remaining_s": remaining_s,
+                    }
+
+                self._conn.execute(
+                    """
+                    UPDATE sensors
+                    SET battery_sms_armed = 0, last_battery_sms_ts = ?, battery_sms_cooldown_ts = ?
+                    WHERE device_id = ?;
+                    """,
+                    (eff_eval_ts, eff_eval_ts, clean_id),
+                )
+                self._conn.commit()
+                return {
+                    "action": "send",
+                    "battery_alert_pct": bat_thresh,
+                    "eval_ts": eff_eval_ts,
+                    "prev_cooldown_ts": cooldown_anchor,
+                }
+
+            return {
+                "action": "deadband",
+                "battery_alert_pct": bat_thresh,
+                "battery_sms_cooldown_ts": cooldown_anchor,
             }
 
     def query_history(
@@ -1356,9 +1523,13 @@ class SoilStorage:
         provider: str,
         status: str,
         is_test: bool = False,
+        alert_type: str = "dry_soil",
         moisture_pct: Optional[float] = None,
         dry_alert_pct: Optional[float] = None,
         voltage: Optional[float] = None,
+        battery_pct: Optional[float] = None,
+        battery_alert_pct: Optional[float] = None,
+        battery_v: Optional[float] = None,
         recipients: Optional[list[str]] = None,
         sent: Optional[list[str]] = None,
         errors: Optional[list[str]] = None,
@@ -1367,14 +1538,16 @@ class SoilStorage:
     ) -> int:
         eff_ts = int(ts) if ts and int(ts) > 1_600_000_000 else int(time.time())
         clean_id = str(device_id or "").strip() or "unknown"
+        eff_type = "low_battery" if str(alert_type or "").strip().lower() == "low_battery" else "dry_soil"
         with self._lock:
             cur = self._conn.execute(
                 """
                 INSERT INTO alert_logs (
-                    ts, device_id, friendly_name, zone, provider, status, is_test,
+                    ts, device_id, friendly_name, zone, provider, status, is_test, alert_type,
                     moisture_pct, dry_alert_pct, voltage,
+                    battery_pct, battery_alert_pct, battery_v,
                     recipients_json, sent_json, errors_json, message_body
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 (
                     eff_ts,
@@ -1384,9 +1557,13 @@ class SoilStorage:
                     str(provider or "twilio")[:32],
                     str(status or "ok")[:24],
                     1 if is_test else 0,
+                    eff_type,
                     float(moisture_pct) if moisture_pct is not None else None,
                     float(dry_alert_pct) if dry_alert_pct is not None else None,
                     float(voltage) if voltage is not None else None,
+                    float(battery_pct) if battery_pct is not None else None,
+                    float(battery_alert_pct) if battery_alert_pct is not None else None,
+                    float(battery_v) if battery_v is not None else None,
                     json.dumps(list(recipients or [])),
                     json.dumps(list(sent or [])),
                     json.dumps(list(errors or [])),
@@ -1425,7 +1602,8 @@ class SoilStorage:
                 f"""
                 SELECT
                     id, ts, device_id, friendly_name, zone, provider, status, is_test,
-                    moisture_pct, dry_alert_pct, voltage,
+                    alert_type, moisture_pct, dry_alert_pct, voltage,
+                    battery_pct, battery_alert_pct, battery_v,
                     recipients_json, sent_json, errors_json, message_body
                 FROM alert_logs
                 {where_sql}
@@ -1439,6 +1617,7 @@ class SoilStorage:
         for r in rows:
             item = dict(r)
             item["is_test"] = bool(item.get("is_test"))
+            item["alert_type"] = str(item.get("alert_type") or "dry_soil")
             for src_key, dst_key in (
                 ("recipients_json", "recipients"),
                 ("sent_json", "sent"),

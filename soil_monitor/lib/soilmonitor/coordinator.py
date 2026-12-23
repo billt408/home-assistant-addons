@@ -121,11 +121,17 @@ class SoilCoordinator:
                             for fut in waiters:
                                 if not fut.done():
                                     fut.set_result(reply)
-                    if self.sms_worker is not None and res.get("kind") not in ("battery", "signal"):
-                        try:
-                            await self.sms_worker.evaluate_reading(res)
-                        except Exception as sms_exc:
-                            logging.warning("SMS_EVALUATE_ERROR detail=%s", sms_exc)
+                    if self.sms_worker is not None:
+                        if res.get("kind") not in ("battery", "signal"):
+                            try:
+                                await self.sms_worker.evaluate_reading(res)
+                            except Exception as sms_exc:
+                                logging.warning("SMS_EVALUATE_ERROR detail=%s", sms_exc)
+                        if res.get("kind") in ("moisture", "battery") and res.get("battery_pct") is not None:
+                            try:
+                                await self.sms_worker.evaluate_battery_reading(res)
+                            except Exception as bat_exc:
+                                logging.warning("BATTERY_SMS_EVALUATE_ERROR detail=%s", bat_exc)
             except asyncio.TimeoutError:
                 pass
             except asyncio.CancelledError:
@@ -296,6 +302,7 @@ class SoilCoordinator:
         )
         now_ts = int(time.time())
         cooldown_s = max(900, int(round(float(_cfg.SMS_COOLDOWN_HOURS) * 3600.0)))
+        bat_cooldown_s = max(900, int(round(float(_cfg.SMS_BATTERY_COOLDOWN_HOURS) * 3600.0)))
         enriched_sensors: list[dict[str, Any]] = []
         for s in sensors:
             dev_id = s["device_id"]
@@ -311,6 +318,14 @@ class SoilCoordinator:
                 cooldown_left_s = 0
             else:
                 cooldown_left_s = max(0, (cooldown_ts + cooldown_s) - now_ts)
+            last_bat_sms_ts = int(s.get("last_battery_sms_ts") or 0)
+            raw_bat_cooldown_ts = s.get("battery_sms_cooldown_ts")
+            bat_cooldown_ts = int(raw_bat_cooldown_ts) if raw_bat_cooldown_ts is not None else last_bat_sms_ts
+            bat_sms_armed = bool(s.get("battery_sms_armed") if s.get("battery_sms_armed") is not None else 1)
+            if bat_cooldown_ts <= 0:
+                bat_cooldown_left_s = 0
+            else:
+                bat_cooldown_left_s = max(0, (bat_cooldown_ts + bat_cooldown_s) - now_ts)
             last_rssi_ts = s.get("last_rssi_ts") or (last_ts if s.get("last_rssi_dbm") is not None else None)
             row = dict(s)
             row["active"] = bool(s.get("active"))
@@ -335,6 +350,11 @@ class SoilCoordinator:
             row["sms_cooldown_ts"] = cooldown_ts if cooldown_ts > 0 else None
             row["sms_armed"] = sms_armed
             row["sms_cooldown_remaining_s"] = cooldown_left_s
+            row["battery_alert_pct"] = float(s.get("battery_alert_pct") if s.get("battery_alert_pct") is not None else 20.0)
+            row["last_battery_sms_ts"] = last_bat_sms_ts if last_bat_sms_ts > 0 else None
+            row["battery_sms_cooldown_ts"] = bat_cooldown_ts if bat_cooldown_ts > 0 else None
+            row["battery_sms_armed"] = bat_sms_armed
+            row["battery_sms_cooldown_remaining_s"] = bat_cooldown_left_s
             row["ip_address"] = str(s.get("ip_address") or "").strip() or None
             row["node_name"] = str(s.get("node_name") or "").strip() or None
             row["firmware_version"] = str(s.get("firmware_version") or "").strip() or None

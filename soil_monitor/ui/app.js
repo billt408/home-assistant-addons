@@ -399,16 +399,20 @@
     }
   }
 
-  async function handleResetSensorCooldown(deviceId) {
+  async function handleResetSensorCooldown(deviceId, alertType) {
+    var mode = alertType || 'all';
     appState.resettingCooldownId = deviceId;
     renderFleetTable();
     try {
       var res = await fetch('api/sensors/' + encodeURIComponent(deviceId) + '/sms-cooldown/reset', {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ alert_type: mode }),
       });
       var json = await res.json();
       if (!res.ok) throw new Error(json.message || 'Cooldown reset failed');
-      notify('ok', 'SMS cooldown reset for ' + deviceId);
+      var label = mode === 'battery' ? 'Battery SMS cooldown' : mode === 'dry' ? 'Dry SMS cooldown' : 'SMS cooldown';
+      notify('ok', label + ' reset for ' + deviceId);
       await fetchAll();
     } catch (err) {
       notify('err', err && err.message ? err.message : 'Could not reset cooldown');
@@ -544,6 +548,26 @@
         (s.last_level === 'dry' || s.last_level === 'fault')
       );
     }).length;
+    var lowBatCount = active.filter(function (s) {
+      var batThresh = s.battery_alert_pct != null ? s.battery_alert_pct : 20;
+      return (
+        s.last_battery_pct !== null &&
+        s.last_battery_pct !== undefined &&
+        s.last_battery_pct <= batThresh
+      );
+    }).length;
+    var totalAlerts = active.filter(function (s) {
+      var isDry =
+        s.moisture_sensor_present !== false &&
+        s.sensor_mode !== 'none' &&
+        (s.last_level === 'dry' || s.last_level === 'fault');
+      var batThresh = s.battery_alert_pct != null ? s.battery_alert_pct : 20;
+      var isLowBat =
+        s.last_battery_pct !== null &&
+        s.last_battery_pct !== undefined &&
+        s.last_battery_pct <= batThresh;
+      return isDry || isLowBat;
+    }).length;
     var stale = active.filter(function (s) {
       return s.is_stale;
     }).length;
@@ -557,9 +581,16 @@
       ' KB';
 
     var alertsEl = document.getElementById('kpi-alerts');
-    alertsEl.textContent = String(dryOrFault);
+    alertsEl.textContent = String(totalAlerts);
     alertsEl.className =
-      'kpi-value font-mono tabular-nums ' + (dryOrFault > 0 ? 'text-rose-700' : 'text-emerald-700');
+      'kpi-value font-mono tabular-nums ' + (totalAlerts > 0 ? 'text-rose-700' : 'text-emerald-700');
+    var alertsSubEl = document.getElementById('kpi-alerts-sub');
+    if (alertsSubEl) {
+      alertsSubEl.textContent =
+        totalAlerts > 0
+          ? 'Dry/Fault: ' + dryOrFault + ' · Low Battery: ' + lowBatCount
+          : 'Dry <= dry_alert_pct · Bat <= battery_alert_pct · < 0.40V';
+    }
 
     var staleEl = document.getElementById('kpi-stale');
     staleEl.textContent = String(stale);
@@ -851,15 +882,16 @@
 
     var rowsHtml = filtered
       .map(function (s) {
-        var cooldownLeft = s.sms_cooldown_remaining_s != null ? s.sms_cooldown_remaining_s : 0;
-        var needsReset = cooldownLeft > 0;
+        var dryCooldownLeft = s.sms_cooldown_remaining_s != null ? s.sms_cooldown_remaining_s : 0;
+        var batCooldownLeft = s.battery_sms_cooldown_remaining_s != null ? s.battery_sms_cooldown_remaining_s : 0;
+        var batThresh = s.battery_alert_pct != null ? s.battery_alert_pct : 20;
         var batPct = s.last_battery_pct;
         var batTone =
           batPct === null || batPct === undefined
             ? 'text-slate-400'
-            : batPct < 20
+            : batPct <= batThresh
             ? 'text-rose-700 font-semibold'
-            : batPct < 35
+            : batPct <= batThresh + 15
             ? 'text-amber-700 font-semibold'
             : 'text-emerald-700 font-semibold';
 
@@ -884,8 +916,10 @@
             : '--';
 
         var isResettingCooldown = appState.resettingCooldownId === s.device_id;
-        var cooldownClass = cooldownLeft > 0 ? 'text-amber-700 font-semibold' : 'text-emerald-700';
-        var cooldownLabel = cooldownLeft > 0 ? formatCooldownRemaining(cooldownLeft) : 'Ready';
+        var dryCooldownClass = dryCooldownLeft > 0 ? 'text-amber-700 font-semibold' : 'text-emerald-700';
+        var dryCooldownLabel = dryCooldownLeft > 0 ? formatCooldownRemaining(dryCooldownLeft) : 'Ready';
+        var batCooldownClass = batCooldownLeft > 0 ? 'text-amber-700 font-semibold' : 'text-emerald-700';
+        var batCooldownLabel = batCooldownLeft > 0 ? formatCooldownRemaining(batCooldownLeft) : 'Ready';
         var isNoSensor =
           s.last_level === 'no_sensor' ||
           s.sensor_mode === 'none' ||
@@ -950,7 +984,9 @@
             ? s.last_voltage.toFixed(3) + ' V'
             : '--') +
           '</td>' +
-          '  <td class="text-right font-mono tabular-nums">' +
+          '  <td class="text-right font-mono tabular-nums" title="Low-battery alert threshold: &lt;= ' +
+          escapeHtml(batThresh) +
+          '%">' +
           '    <div class="' +
           batTone +
           '">' +
@@ -1001,19 +1037,38 @@
           escapeHtml(formatRelativeAge(s.age_seconds)) +
           '</td>' +
           '  <td class="whitespace-nowrap">' +
-          '    <div class="font-mono tabular-nums text-slate-700" style="font-size:11px;">' +
+          '    <div style="display:flex;align-items:center;gap:6px;font-size:11px;">' +
+          '      <span class="font-mono tabular-nums text-slate-600">Dry: ' +
           (s.last_dry_sms_ts ? escapeHtml(formatClock(s.last_dry_sms_ts, tz)) : 'Never') +
-          '</div>' +
-          '    <div style="display:flex;align-items:center;gap:8px;margin-top:2px;font-size:11px;">' +
-          '      <span class="font-mono tabular-nums ' +
-          cooldownClass +
-          '">' +
-          escapeHtml(cooldownLabel) +
           '</span>' +
-          (needsReset
+          '      <span class="font-mono tabular-nums ' +
+          dryCooldownClass +
+          '">' +
+          escapeHtml(dryCooldownLabel) +
+          '</span>' +
+          (dryCooldownLeft > 0
             ? '<button type="button" data-fleet-reset="' +
               escapeHtml(s.device_id) +
-              '"' +
+              '" data-reset-type="dry"' +
+              (isResettingCooldown ? ' disabled' : '') +
+              ' class="btn-cooldown-reset">' +
+              (isResettingCooldown ? '...' : 'Reset') +
+              '</button>'
+            : '') +
+          '    </div>' +
+          '    <div style="display:flex;align-items:center;gap:6px;margin-top:2px;font-size:11px;">' +
+          '      <span class="font-mono tabular-nums text-slate-600">Bat: ' +
+          (s.last_battery_sms_ts ? escapeHtml(formatClock(s.last_battery_sms_ts, tz)) : 'Never') +
+          '</span>' +
+          '      <span class="font-mono tabular-nums ' +
+          batCooldownClass +
+          '">' +
+          escapeHtml(batCooldownLabel) +
+          '</span>' +
+          (batCooldownLeft > 0
+            ? '<button type="button" data-fleet-reset="' +
+              escapeHtml(s.device_id) +
+              '" data-reset-type="battery"' +
               (isResettingCooldown ? ' disabled' : '') +
               ' class="btn-cooldown-reset">' +
               (isResettingCooldown ? '...' : 'Reset') +
@@ -1075,7 +1130,10 @@
 
     container.querySelectorAll('button[data-fleet-reset]').forEach(function (btn) {
       btn.addEventListener('click', function () {
-        handleResetSensorCooldown(btn.getAttribute('data-fleet-reset'));
+        handleResetSensorCooldown(
+          btn.getAttribute('data-fleet-reset'),
+          btn.getAttribute('data-reset-type') || 'all'
+        );
       });
     });
 

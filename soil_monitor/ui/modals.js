@@ -96,6 +96,7 @@
       open: false,
       busy: false,
       sendTestOnAdd: true,
+      previewType: 'dry_soil',
       newPhoneInput: '',
       testOutput: null,
       draft: null,
@@ -243,16 +244,22 @@
         '" class="field-input font-mono" />' +
         '    </div>' +
         '    <div>' +
+        '      <label class="field-label">Battery Alert (%)</label>' +
+        '      <input id="sf-battery-alert" type="number" min="1" max="95" step="1" value="' +
+        escapeHtml(p.battery_alert_pct != null ? p.battery_alert_pct : 20) +
+        '" class="field-input font-mono" />' +
+        '    </div>' +
+        '    <div>' +
         '      <label class="field-label">Deep Sleep (min)</label>' +
         '      <input id="sf-sleep-min" type="number" step="1" value="' +
         escapeHtml(p.sleep_minutes != null ? p.sleep_minutes : 30) +
         '" class="field-input font-mono" />' +
         '    </div>' +
-        '    <div style="grid-column:1 / -1;">' +
-        '      <label class="field-label">Reported Firmware Version (auto-captured from node MQTT telemetry)</label>' +
+        '    <div>' +
+        '      <label class="field-label">Reported Firmware Version (auto)</label>' +
         '      <input id="sf-firmware-version" value="' +
         escapeHtml(p.firmware_version || '') +
-        '" placeholder="Unreported (reported automatically by updated firmware)" class="field-input font-mono" />' +
+        '" placeholder="Unreported (auto-captured)" class="field-input font-mono" />' +
         '    </div>' +
         '    <div style="grid-column:1 / -1;">' +
         '      <label class="field-label">Moisture Sensor Hardware</label>' +
@@ -299,6 +306,7 @@
           dry_v: parseFloat(document.getElementById('sf-dry-v').value),
           wet_v: parseFloat(document.getElementById('sf-wet-v').value),
           dry_alert_pct: parseFloat(document.getElementById('sf-dry-alert').value),
+          battery_alert_pct: parseFloat(document.getElementById('sf-battery-alert').value),
           sleep_minutes: parseInt(document.getElementById('sf-sleep-min').value, 10),
           sensor_mode: document.getElementById('sf-sensor-mode').value,
           active: document.getElementById('sf-active').checked,
@@ -833,6 +841,7 @@
         return document.getElementById(id);
       };
       if (el('sms-enabled')) d.enabled = el('sms-enabled').checked;
+      if (el('sms-battery-enabled')) d.battery_alert_enabled = el('sms-battery-enabled').checked;
       if (el('sms-new-phone')) smsState.newPhoneInput = el('sms-new-phone').value;
       if (el('sms-test-on-add')) smsState.sendTestOnAdd = el('sms-test-on-add').checked;
       if (el('sms-twilio-sid')) d.twilio_account_sid = el('sms-twilio-sid').value;
@@ -845,7 +854,17 @@
       if (el('sms-webhook-url')) d.webhook_url = el('sms-webhook-url').value;
       if (el('sms-webhook-token')) d.webhook_token = el('sms-webhook-token').value;
       if (el('sms-cooldown-hrs')) d.cooldown_hours = parseFloat(el('sms-cooldown-hrs').value) || 12;
-      if (el('sms-hysteresis')) d.hysteresis_pct = parseFloat(el('sms-hysteresis').value) || 5;
+      if (el('sms-hysteresis')) {
+        var hh = parseFloat(el('sms-hysteresis').value);
+        d.hysteresis_pct = Number.isFinite(hh) ? hh : 5;
+      }
+      if (el('sms-bat-cooldown-hrs')) {
+        d.battery_cooldown_hours = parseFloat(el('sms-bat-cooldown-hrs').value) || 12;
+      }
+      if (el('sms-bat-hysteresis')) {
+        var bh = parseFloat(el('sms-bat-hysteresis').value);
+        d.battery_hysteresis_pct = Number.isFinite(bh) ? bh : 5;
+      }
       if (el('sms-retention-days')) {
         d.alert_log_retention_days = Math.max(
           1,
@@ -889,20 +908,22 @@
       }
     }
 
-    async function sendTestSms(targetRecipients, draftOverride) {
+    async function sendTestSms(targetRecipients, draftOverride, alertType) {
       var saved = await saveSmsAlerts(draftOverride);
       if (!saved) return;
+      var typeToSend = alertType || smsState.previewType || 'dry_soil';
       smsState.busy = true;
       smsState.testOutput = null;
       renderSmsModal();
       try {
+        var reqBody = { alert_type: typeToSend };
+        if (targetRecipients && targetRecipients.length) {
+          reqBody.recipients = targetRecipients;
+        }
         var res = await fetch('api/sms-alerts/test', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body:
-            targetRecipients && targetRecipients.length
-              ? JSON.stringify({ recipients: targetRecipients })
-              : undefined,
+          body: JSON.stringify(reqBody),
         });
         var json = await res.json();
         if (!res.ok) {
@@ -910,7 +931,11 @@
             'ERROR: ' + (json.message || (json.errors || []).join('; ') || 'Send failed');
           return;
         }
-        smsState.testOutput = 'Sent test alert to ' + (json.sent || []).join(', ');
+        smsState.testOutput =
+          'Sent ' +
+          (typeToSend === 'low_battery' ? 'low-battery' : 'dry-soil') +
+          ' test alert to ' +
+          (json.sent || []).join(', ');
         deps.fetchAll();
       } catch (err) {
         smsState.testOutput = 'ERROR: ' + (err && err.message ? err.message : 'Send failed');
@@ -978,34 +1003,61 @@
       }
       return sensors
         .map(function (s) {
-          var cooldownLeft = s.sms_cooldown_remaining_s != null ? s.sms_cooldown_remaining_s : 0;
-          var needsReset = cooldownLeft > 0;
+          var dryLeft = s.sms_cooldown_remaining_s != null ? s.sms_cooldown_remaining_s : 0;
+          var batLeft = s.battery_sms_cooldown_remaining_s != null ? s.battery_sms_cooldown_remaining_s : 0;
+          var dryThresh = s.dry_alert_pct != null ? s.dry_alert_pct : 28;
+          var batThresh = s.battery_alert_pct != null ? s.battery_alert_pct : 20;
           var isResetting = resettingId === s.device_id;
-          var statusText = cooldownLeft > 0 ? formatCooldownRemaining(cooldownLeft) : 'Ready';
-          var statusClass = cooldownLeft > 0 ? 'text-amber-700 font-semibold' : 'text-emerald-700';
+          var dryStatusText = dryLeft > 0 ? formatCooldownRemaining(dryLeft) : 'Ready';
+          var dryStatusClass = dryLeft > 0 ? 'text-amber-700 font-semibold' : 'text-emerald-700';
+          var batStatusText = batLeft > 0 ? formatCooldownRemaining(batLeft) : 'Ready';
+          var batStatusClass = batLeft > 0 ? 'text-amber-700 font-semibold' : 'text-emerald-700';
           return (
-            '<div style="padding:8px 12px;display:flex;align-items:center;justify-content:space-between;gap:8px;background:#ffffff;">' +
-            '  <div>' +
+            '<div style="padding:8px 12px;display:flex;flex-direction:column;gap:5px;background:#ffffff;">' +
+            '  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
             '    <div style="font-weight:500;color:#0f172a;">' +
             escapeHtml(s.friendly_name) +
             ' <span class="font-mono" style="font-size:11px;color:#64748b;">(' +
             escapeHtml(s.device_id) +
             ')</span></div>' +
-            '    <div class="font-mono" style="font-size:11px;color:#64748b;">Last SMS: ' +
+            '    <span class="font-mono" style="font-size:10px;color:#64748b;">Dry &le; ' +
+            escapeHtml(dryThresh) +
+            '% · Bat &le; ' +
+            escapeHtml(batThresh) +
+            '%</span>' +
+            '  </div>' +
+            '  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
+            '    <div class="font-mono" style="font-size:11px;color:#64748b;">Dry: ' +
             (s.last_dry_sms_ts ? escapeHtml(formatClock(s.last_dry_sms_ts, tz)) : 'Never') +
             ' · <span class="' +
-            statusClass +
+            dryStatusClass +
             '">' +
-            escapeHtml(statusText) +
+            escapeHtml(dryStatusText) +
             '</span></div>' +
-            '  </div>' +
-            '  <button type="button" data-reset-cooldown="' +
+            '    <button type="button" data-reset-cooldown="' +
             escapeHtml(s.device_id) +
-            '"' +
-            (!needsReset || isResetting ? ' disabled' : '') +
-            ' class="btn-cooldown-reset" style="padding:4px 10px;font-size:11px;">' +
-            (isResetting ? 'Resetting...' : 'Reset Cooldown') +
+            '" data-reset-type="dry"' +
+            (dryLeft <= 0 || isResetting ? ' disabled' : '') +
+            ' class="btn-cooldown-reset" style="padding:3px 9px;font-size:11px;">' +
+            (isResetting ? '...' : 'Reset Dry') +
             '</button>' +
+            '  </div>' +
+            '  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
+            '    <div class="font-mono" style="font-size:11px;color:#64748b;">Bat: ' +
+            (s.last_battery_sms_ts ? escapeHtml(formatClock(s.last_battery_sms_ts, tz)) : 'Never') +
+            ' · <span class="' +
+            batStatusClass +
+            '">' +
+            escapeHtml(batStatusText) +
+            '</span></div>' +
+            '    <button type="button" data-reset-cooldown="' +
+            escapeHtml(s.device_id) +
+            '" data-reset-type="battery"' +
+            (batLeft <= 0 || isResetting ? ' disabled' : '') +
+            ' class="btn-cooldown-reset" style="padding:3px 9px;font-size:11px;">' +
+            (isResetting ? '...' : 'Reset Bat') +
+            '</button>' +
+            '  </div>' +
             '</div>'
           );
         })
@@ -1140,15 +1192,24 @@
           '</span>';
       }
 
-      var previewBody =
-        '[' +
-        siteName +
-        '] DRY SOIL ALERT\n' +
-        'Location: Raised Beds - Front Tomato Bed (moisture1)\n' +
-        'Date/Time: 2026-12-19 09:55:10 PST\n' +
-        'Moisture: 24.3% (Threshold <= 28.0%)\n' +
-        'Voltage: 2.110 V (Dry=2.45V / Wet=1.05V)\n' +
-        'State: DRY | Chip: XIAO ESP32-S3 | RSSI: -58 dBm';
+      var isBatteryPreview = smsState.previewType === 'low_battery';
+      var previewBody = isBatteryPreview
+        ? '[' +
+          siteName +
+          '] LOW BATTERY ALERT\n' +
+          'Location: Raised Beds - Front Tomato Bed (moisture1)\n' +
+          'Date/Time: 2026-12-19 09:55:10 PST\n' +
+          'Battery: 16.0% (Threshold <= 20.0%)\n' +
+          'Cell Voltage: 3.44 V\n' +
+          'Chip: XIAO ESP32-S3 | RSSI: -58 dBm'
+        : '[' +
+          siteName +
+          '] DRY SOIL ALERT\n' +
+          'Location: Raised Beds - Front Tomato Bed (moisture1)\n' +
+          'Date/Time: 2026-12-19 09:55:10 PST\n' +
+          'Moisture: 24.3% (Threshold <= 28.0%)\n' +
+          'Voltage: 2.110 V (Dry=2.45V / Wet=1.05V)\n' +
+          'State: DRY | Chip: XIAO ESP32-S3 | RSSI: -58 dBm';
 
       var lastAlertText =
         st && st.sms_alerts && st.sms_alerts.last_alert_ts
@@ -1169,22 +1230,33 @@
         '    <div>' +
         '      <h3 id="sms-modal-title" class="modal-title">' +
         ICON_MSG +
-        ' Dry-Soil Text Message Alerts ([sms_alerts])</h3>' +
-        '      <p class="modal-sub">Saves recipients cleanly into /data/parms.ini [sms_alerts] and takes effect immediately.</p>' +
+        ' Text Alerts — Dry Soil &amp; Low Battery ([sms_alerts])</h3>' +
+        '      <p class="modal-sub">Saves recipients and alert rules cleanly into /data/parms.ini [sms_alerts] and takes effect immediately.</p>' +
         '    </div>' +
         '    <button type="button" id="sms-modal-close" class="modal-close-btn">' +
         ICON_X +
         '</button>' +
         '  </div>' +
-        '  <label style="display:flex;align-items:center;justify-content:space-between;padding:12px;border-radius:6px;border:1px solid #e2e8f0;background:#f8fafc;font-size:12px;cursor:pointer;">' +
-        '    <div>' +
-        '      <div class="font-semibold text-slate-900">Enable Dry-Territory SMS Alerts</div>' +
-        '      <div class="text-slate-500">Sends a text whenever an active sensor drops to or below its Dry Alert %.</div>' +
-        '    </div>' +
-        '    <input id="sms-enabled" type="checkbox"' +
+        '  <div style="display:flex;flex-direction:column;gap:8px;">' +
+        '    <label style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:6px;border:1px solid #e2e8f0;background:#f8fafc;font-size:12px;cursor:pointer;">' +
+        '      <div>' +
+        '        <div class="font-semibold text-slate-900">Enable Text Message Alerts (Master)</div>' +
+        '        <div class="text-slate-500">Sends alerts when any active node drops to or below its Dry Alert (%) threshold.</div>' +
+        '      </div>' +
+        '      <input id="sms-enabled" type="checkbox"' +
         (d.enabled ? ' checked' : '') +
         ' style="width:16px;height:16px;" />' +
-        '  </label>' +
+        '    </label>' +
+        '    <label style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border-radius:6px;border:1px solid #e2e8f0;background:#f8fafc;font-size:12px;cursor:pointer;">' +
+        '      <div>' +
+        '        <div class="font-semibold text-slate-900">Enable Low-Battery Alerts</div>' +
+        '        <div class="text-slate-500">Sends an alert when battery % drops to or below Battery Alert (%) (also monitors nodes without moisture probes).</div>' +
+        '      </div>' +
+        '      <input id="sms-battery-enabled" type="checkbox"' +
+        (d.battery_alert_enabled !== false ? ' checked' : '') +
+        ' style="width:16px;height:16px;" />' +
+        '    </label>' +
+        '  </div>' +
         '  <div style="display:flex;flex-direction:column;gap:8px;font-size:12px;">' +
         '    <label class="font-semibold text-slate-800">Recipient Phone Numbers (' +
         d.recipients.length +
@@ -1227,14 +1299,22 @@
         '    </div>' +
         providerFieldsHtml +
         '    <div class="form-grid-3">' +
-        '      <div><label class="field-label">Repeat Cooldown (hours)</label><input id="sms-cooldown-hrs" type="number" step="0.5" value="' +
+        '      <div><label class="field-label">Dry Cooldown (hours)</label><input id="sms-cooldown-hrs" type="number" step="0.5" min="0.25" value="' +
         escapeHtml(d.cooldown_hours) +
         '" class="field-input font-mono" /></div>' +
-        '      <div><label class="field-label">Recovery Hysteresis (%)</label><input id="sms-hysteresis" type="number" step="1" value="' +
+        '      <div><label class="field-label">Dry Hysteresis (%)</label><input id="sms-hysteresis" type="number" step="1" min="0" value="' +
         escapeHtml(d.hysteresis_pct) +
         '" class="field-input font-mono" /></div>' +
         '      <div><label class="field-label">Alert Log Retention (days)</label><input id="sms-retention-days" type="number" min="1" max="3650" step="1" value="' +
         escapeHtml(d.alert_log_retention_days) +
+        '" class="field-input font-mono" /></div>' +
+        '    </div>' +
+        '    <div class="form-grid-2">' +
+        '      <div><label class="field-label">Battery Cooldown (hours)</label><input id="sms-bat-cooldown-hrs" type="number" step="0.5" min="0.25" value="' +
+        escapeHtml(d.battery_cooldown_hours != null ? d.battery_cooldown_hours : 12) +
+        '" class="field-input font-mono" /></div>' +
+        '      <div><label class="field-label">Battery Hysteresis (%)</label><input id="sms-bat-hysteresis" type="number" step="1" min="0" value="' +
+        escapeHtml(d.battery_hysteresis_pct != null ? d.battery_hysteresis_pct : 5) +
         '" class="field-input font-mono" /></div>' +
         '    </div>' +
         '    <div class="subcard-slate" style="display:flex;flex-direction:column;gap:8px;">' +
@@ -1267,12 +1347,12 @@
         '>UTC</option>' +
         '        </select></div>' +
         '      </div>' +
-        '      <div style="font-size:11px;color:#64748b;">Automatic dry-soil texts/emails only send inside this window (default 9:00 AM – 7:00 PM PST). Alerts triggered during quiet hours hold without burning cooldown and send once the window opens. Manual Test buttons always send anytime.</div>' +
+        '      <div style="font-size:11px;color:#64748b;">Automatic dry-soil &amp; low-battery texts/emails only send inside this window (default 9:00 AM – 7:00 PM PST). Alerts triggered during quiet hours hold without burning cooldown and send once the window opens. Manual Test buttons always send anytime.</div>' +
         '    </div>' +
         '  </div>' +
         '  <div style="display:flex;flex-direction:column;gap:8px;font-size:12px;">' +
         '    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">' +
-        '      <span class="font-semibold text-slate-800">Sensor Alert Cooldowns</span>' +
+        '      <span class="font-semibold text-slate-800">Sensor Alert Cooldowns (Dry &amp; Battery)</span>' +
         '      <span class="font-mono" style="font-size:11px;color:#64748b;">Last SMS Sent: <strong class="text-slate-700">' +
         escapeHtml(lastAlertText) +
         '</strong></span>' +
@@ -1282,17 +1362,30 @@
         '    </div>' +
         '  </div>' +
         '  <div style="display:flex;flex-direction:column;gap:6px;font-size:12px;">' +
-        '    <div class="font-semibold text-slate-800">Text Message Payload Preview</div>' +
+        '    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">' +
+        '      <span class="font-semibold text-slate-800">Text Message Payload Preview</span>' +
+        '      <div class="segmented-bar">' +
+        '        <button type="button" data-sms-preview="dry_soil" class="seg-btn' +
+        (!isBatteryPreview ? ' active' : '') +
+        '">Dry Soil Alert</button>' +
+        '        <button type="button" data-sms-preview="low_battery" class="seg-btn' +
+        (isBatteryPreview ? ' active' : '') +
+        '">Low Battery Alert</button>' +
+        '      </div>' +
+        '    </div>' +
         '    <pre class="dark-pre font-mono">' +
         escapeHtml(previewBody) +
         '</pre>' +
         '  </div>' +
         testOutputHtml +
         '  <div class="modal-footer">' +
-        '    <div style="display:flex;align-items:center;gap:8px;">' +
-        '      <button type="button" id="sms-test-all-btn"' +
+        '    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">' +
+        '      <button type="button" id="sms-test-dry-btn"' +
         (smsState.busy || d.recipients.length === 0 ? ' disabled' : '') +
-        ' class="btn-cyan-soft">Save &amp; Send Test to All</button>' +
+        ' class="btn-cyan-soft">Save &amp; Test Dry</button>' +
+        '      <button type="button" id="sms-test-bat-btn"' +
+        (smsState.busy || d.recipients.length === 0 ? ' disabled' : '') +
+        ' class="btn-cyan-soft">Save &amp; Test Battery</button>' +
         '      <button type="button" id="sms-view-logs-btn" class="btn-secondary">View Alert Log</button>' +
         '    </div>' +
         '    <div style="display:flex;align-items:center;gap:8px;">' +
@@ -1378,10 +1471,21 @@
         });
       });
 
+      smsBackdrop.querySelectorAll('button[data-sms-preview]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          syncSmsInputsToDraft();
+          smsState.previewType = btn.getAttribute('data-sms-preview') || 'dry_soil';
+          renderSmsModal();
+        });
+      });
+
       bindCooldownResetButtons(document.getElementById('sms-cooldown-list'));
 
-      document.getElementById('sms-test-all-btn').addEventListener('click', function () {
-        sendTestSms();
+      document.getElementById('sms-test-dry-btn').addEventListener('click', function () {
+        sendTestSms(null, null, 'dry_soil');
+      });
+      document.getElementById('sms-test-bat-btn').addEventListener('click', function () {
+        sendTestSms(null, null, 'low_battery');
       });
       document.getElementById('sms-view-logs-btn').addEventListener('click', function () {
         closeSmsModal();
@@ -1394,7 +1498,8 @@
       container.querySelectorAll('button[data-reset-cooldown]').forEach(function (btn) {
         btn.addEventListener('click', async function () {
           var devId = btn.getAttribute('data-reset-cooldown');
-          await deps.resetSensorCooldown(devId);
+          var resetType = btn.getAttribute('data-reset-type') || 'all';
+          await deps.resetSensorCooldown(devId, resetType);
           updateSmsCooldownsIfOpen();
         });
       });
@@ -1421,6 +1526,14 @@
           recipients: Array.isArray(json.recipients) ? json.recipients.slice() : [],
           cooldown_hours: Number(json.cooldown_hours != null ? json.cooldown_hours : 12),
           hysteresis_pct: Number(json.hysteresis_pct != null ? json.hysteresis_pct : 5),
+          battery_alert_enabled:
+            json.battery_alert_enabled !== undefined ? !!json.battery_alert_enabled : true,
+          battery_cooldown_hours: Number(
+            json.battery_cooldown_hours != null ? json.battery_cooldown_hours : 12
+          ),
+          battery_hysteresis_pct: Number(
+            json.battery_hysteresis_pct != null ? json.battery_hysteresis_pct : 5
+          ),
           send_window: json.send_window || '09:00-19:00',
           send_window_timezone: json.send_window_timezone || 'America/Los_Angeles',
           alert_log_retention_days: Number(
@@ -1538,7 +1651,7 @@
         bodyHtml =
           '<div class="table-empty">' +
           '  <p class="empty-title">No alert log entries match this filter</p>' +
-          '  <p class="empty-sub">Automatic dry-soil texts and manual test alerts are recorded here automatically.</p>' +
+          '  <p class="empty-sub">Automatic dry-soil, low-battery, and manual test alerts are recorded here automatically.</p>' +
           '</div>';
       } else {
         bodyHtml =
@@ -1548,7 +1661,7 @@
           '      <th>Date / Time</th>' +
           '      <th>Sensor</th>' +
           '      <th>Type</th>' +
-          '      <th class="text-right">Moisture</th>' +
+          '      <th class="text-right">Metric</th>' +
           '      <th>Provider &amp; Recipients</th>' +
           '      <th>Status</th>' +
           '      <th class="text-right">Message</th>' +
@@ -1558,6 +1671,35 @@
           visibleLogs
             .map(function (entry) {
               var isExpanded = logsState.expandedId === entry.id;
+              var isBat = entry.alert_type === 'low_battery';
+              var typeLabel = entry.is_test
+                ? isBat
+                  ? 'Test · Low Battery'
+                  : 'Test · Dry Soil'
+                : isBat
+                ? 'Low Battery'
+                : 'Dry Alert';
+              var metricHtml = isBat
+                ? '<div>Bat ' +
+                  (entry.battery_pct !== null && entry.battery_pct !== undefined
+                    ? entry.battery_pct.toFixed(1) + '%'
+                    : '--') +
+                  '</div>' +
+                  '<div class="bat-volt-sub">' +
+                  (entry.battery_v !== null && entry.battery_v !== undefined
+                    ? entry.battery_v.toFixed(2) + 'V'
+                    : '') +
+                  '</div>'
+                : '<div>' +
+                  (entry.moisture_pct !== null && entry.moisture_pct !== undefined
+                    ? entry.moisture_pct.toFixed(1) + '%'
+                    : '--') +
+                  '</div>' +
+                  '<div class="bat-volt-sub">' +
+                  (entry.voltage !== null && entry.voltage !== undefined
+                    ? entry.voltage.toFixed(3) + 'V'
+                    : '') +
+                  '</div>';
               var statusClass =
                 entry.status === 'ok'
                   ? 'text-emerald-700 font-semibold'
@@ -1582,19 +1724,10 @@
                 '</div>' +
                 '  </td>' +
                 '  <td class="text-slate-700 whitespace-nowrap">' +
-                (entry.is_test ? 'Manual Test' : 'Dry Alert') +
+                escapeHtml(typeLabel) +
                 '</td>' +
                 '  <td class="text-right font-mono tabular-nums text-slate-800 whitespace-nowrap">' +
-                '    <div>' +
-                (entry.moisture_pct !== null && entry.moisture_pct !== undefined
-                  ? entry.moisture_pct.toFixed(1) + '%'
-                  : '--') +
-                '</div>' +
-                '    <div class="bat-volt-sub">' +
-                (entry.voltage !== null && entry.voltage !== undefined
-                  ? entry.voltage.toFixed(3) + 'V'
-                  : '') +
-                '</div>' +
+                metricHtml +
                 '  </td>' +
                 '  <td>' +
                 '    <div class="font-mono text-slate-800">' +

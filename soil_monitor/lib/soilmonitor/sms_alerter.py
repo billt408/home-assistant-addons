@@ -91,8 +91,39 @@ def format_dry_alert_message(outcome: dict[str, Any], *, is_test: bool = False) 
     )
 
 
+def format_battery_alert_message(outcome: dict[str, Any], *, is_test: bool = False) -> str:
+    """Format a complete low-battery SMS containing location, timestamp, and battery readings."""
+    site = _cfg.SITE_NAME or "Sensor Monitor"
+    dev_id = str(outcome.get("device_id") or "moisture1")
+    name = str(outcome.get("friendly_name") or dev_id)
+    zone = str(outcome.get("zone") or "Garden")
+    chip = str(outcome.get("chip") or "XIAO ESP32-S3")
+    ts = int(outcome.get("ts") or time.time())
+    local_dt = datetime.fromtimestamp(ts, tz=_cfg.DISPLAY_TZ)
+    dt_str = local_dt.strftime("%Y-%m-%d %H:%M:%S %Z")
+
+    bat_pct = outcome.get("battery_pct")
+    pct_str = f"{float(bat_pct):.1f}%" if bat_pct is not None else "N/A"
+    alert_pct = outcome.get("battery_alert_pct")
+    alert_str = f"{float(alert_pct):.1f}%" if alert_pct is not None else "20.0%"
+    bat_v = outcome.get("battery_v")
+    volt_str = f"{float(bat_v):.2f} V" if bat_v is not None else "--"
+    rssi = outcome.get("rssi_dbm")
+    rssi_str = f"{int(rssi)} dBm" if rssi is not None else "--"
+
+    prefix = "[TEST ALERT] " if is_test else ""
+    return (
+        f"{prefix}[{site}] LOW BATTERY ALERT\n"
+        f"Location: {zone} - {name} ({dev_id})\n"
+        f"Date/Time: {dt_str}\n"
+        f"Battery: {pct_str} (Threshold <= {alert_str})\n"
+        f"Cell Voltage: {volt_str}\n"
+        f"Chip: {chip} | RSSI: {rssi_str}"
+    )
+
+
 class SmsAlerterWorker:
-    """Async consumer sending dry-territory text messages with cooldown & hysteresis."""
+    """Async consumer sending dry-soil and low-battery alerts with cooldown & hysteresis."""
 
     provider = "SMS_ALERTER"
 
@@ -126,6 +157,9 @@ class SmsAlerterWorker:
             "recipients": list(_cfg.SMS_RECIPIENTS),
             "cooldown_hours": _cfg.SMS_COOLDOWN_HOURS,
             "hysteresis_pct": _cfg.SMS_HYSTERESIS_PCT,
+            "battery_alert_enabled": bool(_cfg.SMS_BATTERY_ENABLED),
+            "battery_cooldown_hours": _cfg.SMS_BATTERY_COOLDOWN_HOURS,
+            "battery_hysteresis_pct": _cfg.SMS_BATTERY_HYSTERESIS_PCT,
             "send_window": _cfg.SMS_SEND_WINDOW,
             "send_window_timezone": _cfg.SMS_SEND_WINDOW_TZ_NAME,
             "alert_log_retention_days": int(_cfg.SMS_ALERT_LOG_RETENTION_DAYS),
@@ -196,9 +230,81 @@ class SmsAlerterWorker:
                 float(_cfg.SMS_COOLDOWN_HOURS),
             )
             try:
-                self._queue.put_nowait(dict(outcome))
+                queued = dict(outcome)
+                queued["alert_type"] = "dry_soil"
+                queued["dry_alert_pct"] = float(
+                    decision.get("dry_alert_pct") or outcome.get("dry_alert_pct") or 28.0
+                )
+                self._queue.put_nowait(queued)
             except asyncio.QueueFull:
                 logging.warning("SMS_ALERT_QUEUE_FULL dropping alert for %s", dev_id)
+
+    async def evaluate_battery_reading(
+        self,
+        outcome: dict[str, Any],
+        *,
+        now_ts: Optional[int] = None,
+    ) -> None:
+        """Check whether an ingested reading crossed into low-battery territory or recovered."""
+        if not outcome.get("registered") or not outcome.get("active", True):
+            return
+        dev_id = str(outcome.get("device_id") or "")
+        bat_pct = outcome.get("battery_pct")
+        if not dev_id or bat_pct is None:
+            return
+
+        hysteresis = max(0.0, float(_cfg.SMS_BATTERY_HYSTERESIS_PCT))
+        eval_ts = int(now_ts if now_ts is not None else time.time())
+        cooldown_s = max(900.0, float(_cfg.SMS_BATTERY_COOLDOWN_HOURS) * 3600.0)
+        in_window = self.is_within_send_window(eval_ts)
+
+        decision = await asyncio.to_thread(
+            self.coordinator.storage.evaluate_and_update_battery_sms_state,
+            dev_id,
+            battery_pct=float(bat_pct),
+            hysteresis_pct=hysteresis,
+            cooldown_s=cooldown_s,
+            eval_ts=eval_ts,
+            sms_enabled=bool(_cfg.SMS_ENABLED),
+            battery_alert_enabled=bool(_cfg.SMS_BATTERY_ENABLED),
+            has_recipients=bool(_cfg.SMS_RECIPIENTS),
+            in_send_window=in_window,
+        )
+
+        action = decision.get("action")
+        if action == "outside_window":
+            logging.debug(
+                "BATTERY_SMS_OUTSIDE_SEND_WINDOW device=%s window=%s tz=%s",
+                dev_id,
+                _cfg.SMS_SEND_WINDOW,
+                _cfg.SMS_SEND_WINDOW_TZ_NAME,
+            )
+            return
+
+        if action == "cooldown_active":
+            logging.debug(
+                "BATTERY_SMS_COOLDOWN_ACTIVE device=%s remaining_s=%s",
+                dev_id,
+                decision.get("remaining_s"),
+            )
+            return
+
+        if action == "send":
+            thresh = float(decision.get("battery_alert_pct") or outcome.get("battery_alert_pct") or 20.0)
+            logging.info(
+                "BATTERY_SMS_ALERT_QUEUED device=%s battery_pct=%.1f battery_alert_pct=%.1f cooldown_hours=%g",
+                dev_id,
+                float(bat_pct),
+                thresh,
+                float(_cfg.SMS_BATTERY_COOLDOWN_HOURS),
+            )
+            try:
+                queued = dict(outcome)
+                queued["alert_type"] = "low_battery"
+                queued["battery_alert_pct"] = thresh
+                self._queue.put_nowait(queued)
+            except asyncio.QueueFull:
+                logging.warning("BATTERY_SMS_ALERT_QUEUE_FULL dropping alert for %s", dev_id)
 
     async def _send_via_twilio(self, recipients: list[str], body: str) -> dict[str, Any]:
         sid = _cfg.SMS_TWILIO_ACCOUNT_SID.strip()
@@ -368,8 +474,11 @@ class SmsAlerterWorker:
         headers = {"Content-Type": "application/json"}
         if _cfg.SMS_WEBHOOK_TOKEN.strip():
             headers["Authorization"] = f"Bearer {_cfg.SMS_WEBHOOK_TOKEN.strip()}"
+        alert_type = str(outcome.get("alert_type") or "dry_soil")
+        event_name = "low_battery_alert" if alert_type == "low_battery" else "dry_soil_alert"
         payload = {
-            "event": "dry_soil_alert",
+            "event": event_name,
+            "alert_type": alert_type,
             "site_name": _cfg.SITE_NAME,
             "recipients": recipients,
             "message": body,
@@ -385,6 +494,9 @@ class SmsAlerterWorker:
                 "dry_alert_pct": outcome.get("dry_alert_pct"),
                 "voltage": outcome.get("voltage"),
                 "level": outcome.get("level"),
+                "battery_pct": outcome.get("battery_pct"),
+                "battery_alert_pct": outcome.get("battery_alert_pct"),
+                "battery_v": outcome.get("battery_v"),
                 "rssi_dbm": outcome.get("rssi_dbm"),
             },
         }
@@ -411,14 +523,23 @@ class SmsAlerterWorker:
         if not recipients:
             raise ValueError("No recipient phone numbers configured in [sms_alerts] recipients.")
 
-        body = format_dry_alert_message(outcome, is_test=is_test)
+        alert_type = "low_battery" if str(outcome.get("alert_type") or "").strip().lower() == "low_battery" else "dry_soil"
+        body = (
+            format_battery_alert_message(outcome, is_test=is_test)
+            if alert_type == "low_battery"
+            else format_dry_alert_message(outcome, is_test=is_test)
+        )
         provider = _cfg.SMS_PROVIDER
         now_ts = int(time.time())
+        log_moisture = None if alert_type == "low_battery" else outcome.get("moisture_pct")
+        log_dry_thresh = None if alert_type == "low_battery" else outcome.get("dry_alert_pct")
+        log_voltage = None if alert_type == "low_battery" else outcome.get("voltage")
         try:
             if provider == "twilio":
                 result = await self._send_via_twilio(recipients, body)
             elif provider == "email_sms":
-                subj = f"DRY SOIL: {outcome.get('zone', 'Garden')} - {outcome.get('friendly_name', outcome.get('device_id'))}"
+                prefix = "LOW BATTERY" if alert_type == "low_battery" else "DRY SOIL"
+                subj = f"{prefix}: {outcome.get('zone', 'Garden')} - {outcome.get('friendly_name', outcome.get('device_id'))}"
                 result = await asyncio.to_thread(self._send_via_email_sms_sync, recipients, subj, body)
             elif provider == "webhook":
                 result = await self._send_via_webhook(recipients, body, outcome)
@@ -437,9 +558,13 @@ class SmsAlerterWorker:
                     provider=provider,
                     status="error",
                     is_test=is_test,
-                    moisture_pct=outcome.get("moisture_pct"),
-                    dry_alert_pct=outcome.get("dry_alert_pct"),
-                    voltage=outcome.get("voltage"),
+                    alert_type=alert_type,
+                    moisture_pct=log_moisture,
+                    dry_alert_pct=log_dry_thresh,
+                    voltage=log_voltage,
+                    battery_pct=outcome.get("battery_pct"),
+                    battery_alert_pct=outcome.get("battery_alert_pct"),
+                    battery_v=outcome.get("battery_v"),
                     recipients=recipients,
                     sent=[],
                     errors=[err_text],
@@ -458,7 +583,7 @@ class SmsAlerterWorker:
         if sent_cnt > 0:
             self.alerts_sent_count += sent_cnt
             self.last_alert_ts = now_ts
-            self.last_alert_summary = f"Sent to {sent_cnt}/{len(recipients)} via {provider} ({outcome.get('device_id')})"
+            self.last_alert_summary = f"Sent {alert_type} to {sent_cnt}/{len(recipients)} via {provider} ({outcome.get('device_id')})"
         if err_list:
             self.last_error = "; ".join(err_list)[:240]
             self.coordinator.set_connected(self.provider, sent_cnt > 0, self.last_error)
@@ -475,9 +600,13 @@ class SmsAlerterWorker:
                 provider=provider,
                 status=status_str,
                 is_test=is_test,
-                moisture_pct=outcome.get("moisture_pct"),
-                dry_alert_pct=outcome.get("dry_alert_pct"),
-                voltage=outcome.get("voltage"),
+                alert_type=alert_type,
+                moisture_pct=log_moisture,
+                dry_alert_pct=log_dry_thresh,
+                voltage=log_voltage,
+                battery_pct=outcome.get("battery_pct"),
+                battery_alert_pct=outcome.get("battery_alert_pct"),
+                battery_v=outcome.get("battery_v"),
                 recipients=recipients,
                 sent=sent_list,
                 errors=err_list,
@@ -489,6 +618,7 @@ class SmsAlerterWorker:
 
         return {
             "status": status_str,
+            "alert_type": alert_type,
             "provider": provider,
             "sent": sent_list,
             "errors": err_list,
