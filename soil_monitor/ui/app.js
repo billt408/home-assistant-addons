@@ -1233,42 +1233,17 @@
         toggleTopActionMenu();
       });
     }
-    document.getElementById('nav-sms-btn').addEventListener('click', function () {
-      closeTopActionMenu();
-      modals.openSmsModal();
-    });
     document.getElementById('btn-text-alerts').addEventListener('click', function () {
       closeTopActionMenu();
       modals.openSmsModal();
-    });
-    document.getElementById('nav-logs-btn').addEventListener('click', function () {
-      closeTopActionMenu();
-      modals.openAlertLogsModal();
     });
     document.getElementById('btn-alert-log').addEventListener('click', function () {
       closeTopActionMenu();
       modals.openAlertLogsModal();
     });
-    document.getElementById('nav-flash-btn').addEventListener('click', function () {
-      closeTopActionMenu();
-      modals.openFlashModal();
-    });
     document.getElementById('btn-flash-firmware').addEventListener('click', function () {
       closeTopActionMenu();
       modals.openFlashModal();
-    });
-    document.getElementById('nav-parms-btn').addEventListener('click', function () {
-      closeTopActionMenu();
-      modals.openParmsModal();
-    });
-    document.getElementById('nav-docs-btn').addEventListener('click', function () {
-      closeTopActionMenu();
-      modals.openDocsModal();
-    });
-    document.getElementById('nav-refresh-btn').addEventListener('click', fetchAll);
-    document.getElementById('header-add-sensor-btn').addEventListener('click', function () {
-      closeTopActionMenu();
-      modals.openSensorModal();
     });
     var actionAddBtn = document.getElementById('btn-action-add-sensor');
     if (actionAddBtn) {
