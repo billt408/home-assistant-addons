@@ -694,8 +694,12 @@ mqtt:
             topic: "{prefix}/${{device_name}}/signal"
             payload: |-
               root["device_id"] = "${{device_name}}";
+              root["node_name"] = App.get_name().c_str();
               root["chip"] = "XIAO ESP32-S3";
               root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
+              if (id(wifi_ip_addr).has_state()) {{
+                root["ip_address"] = id(wifi_ip_addr).state;
+              }}
               root["source"] = "on_demand";
 
 sensor:
@@ -744,6 +748,7 @@ sensor:
             topic: "{prefix}/${{device_name}}/moisture"
             payload: |-
               root["device_id"] = "${{device_name}}";
+              root["node_name"] = App.get_name().c_str();
               root["chip"] = "XIAO ESP32-S3";
               root["voltage"] = roundf(x * 1000.0f) / 1000.0f;
               root["sensor_present"] = id(diag_sensor_present);
@@ -752,6 +757,9 @@ sensor:
               root["source"] = "esphome";
               if (!isnan(id(wifi_rssi_dbm).state)) {{
                 root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
+              }}
+              if (id(wifi_ip_addr).has_state()) {{
+                root["ip_address"] = id(wifi_ip_addr).state;
               }}
 
 globals:
@@ -773,6 +781,10 @@ globals:
     initial_value: '"settling_check"'
 
 text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "${{device_name}} IP Address"
+      id: wifi_ip_addr
   - platform: template
     name: "Moisture State"
     id: moisture_state_text
@@ -833,8 +845,12 @@ mqtt:
             topic: "{prefix}/${{device_name}}/signal"
             payload: |-
               root["device_id"] = "${{device_name}}";
+              root["node_name"] = App.get_name().c_str();
               root["chip"] = "XIAO ESP32-C3";
               root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
+              if (id(wifi_ip_addr).has_state()) {{
+                root["ip_address"] = id(wifi_ip_addr).state;
+              }}
               root["source"] = "on_demand";
 
 globals:
@@ -856,6 +872,10 @@ globals:
     initial_value: '"settling_check"'
 
 text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "${{device_name}} IP Address"
+      id: wifi_ip_addr
   - platform: template
     name: "Moisture State"
     id: moisture_state_text
@@ -905,6 +925,7 @@ sensor:
             topic: "{prefix}/${{device_name}}/moisture"
             payload: |-
               root["device_id"] = "${{device_name}}";
+              root["node_name"] = App.get_name().c_str();
               root["chip"] = "XIAO ESP32-C3";
               root["voltage"] = roundf(x * 1000.0f) / 1000.0f;
               root["sensor_present"] = id(diag_sensor_present);
@@ -913,6 +934,9 @@ sensor:
               root["source"] = "esphome";
               if (!isnan(id(wifi_rssi_dbm).state)) {{
                 root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
+              }}
+              if (id(wifi_ip_addr).has_state()) {{
+                root["ip_address"] = id(wifi_ip_addr).state;
               }}
 """
 
@@ -985,8 +1009,12 @@ mqtt:
             topic: "{prefix}/${{device_name}}/signal"
             payload: |-
               root["device_id"] = "${{device_name}}";
+              root["node_name"] = App.get_name().c_str();
               root["chip"] = "XIAO ESP32-S3";
               root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
+              if (id(wifi_ip_addr).has_state()) {{
+                root["ip_address"] = id(wifi_ip_addr).state;
+              }}
               root["source"] = "on_demand";
 
 globals:
@@ -1008,6 +1036,10 @@ globals:
     initial_value: '"settling_check"'
 
 text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "${{device_name}} IP Address"
+      id: wifi_ip_addr
   - platform: template
     name: "Moisture State"
     id: moisture_state_text
@@ -1057,6 +1089,7 @@ sensor:
             topic: "{prefix}/${{device_name}}/moisture"
             payload: |-
               root["device_id"] = "${{device_name}}";
+              root["node_name"] = App.get_name().c_str();
               root["chip"] = "XIAO ESP32-S3";
               root["voltage"] = roundf(x * 1000.0f) / 1000.0f;
               root["sensor_present"] = id(diag_sensor_present);
@@ -1065,6 +1098,9 @@ sensor:
               root["source"] = "esphome";
               if (!isnan(id(wifi_rssi_dbm).state)) {{
                 root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
+              }}
+              if (id(wifi_ip_addr).has_state()) {{
+                root["ip_address"] = id(wifi_ip_addr).state;
               }}
 """
 

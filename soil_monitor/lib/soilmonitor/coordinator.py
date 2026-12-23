@@ -9,8 +9,10 @@ Mirrors multiStreamRSI's MinuteCoordinator design:
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
+import socket
 import time
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
@@ -45,6 +47,7 @@ class SoilCoordinator:
         self.mqtt_worker: Any = None
         self._rssi_waiters: dict[str, list[asyncio.Future[dict[str, Any]]]] = {}
         self._ingest_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=2048)
+        self._last_net_probe_ts: float = 0.0
 
     def attach_sms_worker(self, sms_worker: Any) -> None:
         self.sms_worker = sms_worker
@@ -190,6 +193,71 @@ class SoilCoordinator:
                 self.set_connected("ANALYTICS_POOL", False, str(exc))
             await asyncio.sleep(_cfg.ROLLUP_INTERVAL_SECONDS)
 
+    @staticmethod
+    def _lookup_lan_ipv4(host: str) -> Optional[str]:
+        try:
+            infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+            for _fam, _type, _proto, _canon, sockaddr in infos:
+                ip_str = str(sockaddr[0])
+                ip_obj = ipaddress.ip_address(ip_str)
+                if not (ip_obj.is_loopback or ip_obj.is_unspecified or ip_obj.is_multicast):
+                    return ip_str
+        except Exception:
+            return None
+        return None
+
+    async def _probe_missing_network_info(self) -> None:
+        """Best-effort non-blocking mDNS (.local) fallback when older firmware lacks ip_address in MQTT JSON."""
+        sensors = await asyncio.to_thread(self.storage.list_sensors, False)
+        unreg = await asyncio.to_thread(self.storage.list_unregistered)
+        targets: list[tuple[str, Optional[str], Optional[str], bool]] = [
+            (s["device_id"], s.get("ip_address"), s.get("node_name"), False)
+            for s in sensors
+        ] + [
+            (u["device_id"], u.get("ip_address"), u.get("node_name"), True)
+            for u in unreg
+        ]
+        for dev_id, cur_ip, cur_nn, is_unreg in targets:
+            if cur_ip and cur_nn:
+                continue
+            raw_base = (cur_nn or dev_id or "").strip()
+            candidates: list[str] = []
+            for base in (raw_base, dev_id, dev_id.replace("_", "-")):
+                clean = base.strip().rstrip(".")
+                if not clean:
+                    continue
+                if clean.endswith(".local"):
+                    if clean not in candidates:
+                        candidates.append(clean)
+                else:
+                    local_name = f"{clean}.local"
+                    if local_name not in candidates:
+                        candidates.append(local_name)
+                    if clean not in candidates:
+                        candidates.append(clean)
+            resolved_ip: Optional[str] = None
+            resolved_host: Optional[str] = None
+            for cand in candidates:
+                try:
+                    ip = await asyncio.wait_for(
+                        asyncio.to_thread(self._lookup_lan_ipv4, cand),
+                        timeout=0.6,
+                    )
+                except Exception:
+                    ip = None
+                if ip:
+                    resolved_ip = ip
+                    resolved_host = cand.removesuffix(".local")
+                    break
+            if resolved_ip:
+                await asyncio.to_thread(
+                    self.storage.update_sensor_network_info,
+                    dev_id,
+                    ip_address=resolved_ip,
+                    node_name=resolved_host or dev_id,
+                    unregistered=is_unreg,
+                )
+
     async def run_stale_watchdog(self) -> None:
         """Tracks sensors that missed sleep_minutes * multiplier + grace without LWT churn."""
         if not _cfg.WATCHDOG_ENABLED:
@@ -210,6 +278,10 @@ class SoilCoordinator:
                     if last_ts is None or (now_ts - int(last_ts)) > max_age_s:
                         stale.add(s["device_id"])
                 self.stale_devices = stale
+                now_mono = time.monotonic()
+                if now_mono - self._last_net_probe_ts >= 60.0:
+                    self._last_net_probe_ts = now_mono
+                    await self._probe_missing_network_info()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -263,6 +335,8 @@ class SoilCoordinator:
             row["sms_cooldown_ts"] = cooldown_ts if cooldown_ts > 0 else None
             row["sms_armed"] = sms_armed
             row["sms_cooldown_remaining_s"] = cooldown_left_s
+            row["ip_address"] = str(s.get("ip_address") or "").strip() or None
+            row["node_name"] = str(s.get("node_name") or "").strip() or None
             row["analytics"] = self.analytics_by_sensor.get(dev_id, {})
             enriched_sensors.append(row)
 

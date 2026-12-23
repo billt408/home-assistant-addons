@@ -552,6 +552,14 @@
             u.last_rssi_dbm !== null && u.last_rssi_dbm !== undefined
               ? escapeHtml(u.last_rssi_dbm + ' dBm (' + formatClock(u.last_seen_ts, tz, true) + ')')
               : '--';
+          var netParts = [];
+          if (u.ip_address) netParts.push(u.ip_address);
+          if (u.node_name && u.node_name !== u.device_id) netParts.push(u.node_name);
+          var netHtml = netParts.length
+            ? '<span aria-hidden="true">·</span><span class="font-mono text-slate-700">' +
+              escapeHtml(netParts.join(' · ')) +
+              '</span>'
+            : '';
           return (
             '<div class="unreg-row">' +
             '  <div class="unreg-meta">' +
@@ -562,6 +570,7 @@
             '    <span class="text-slate-600">' +
             escapeHtml(u.chip || 'ESP32') +
             '</span>' +
+            netHtml +
             '    <span aria-hidden="true">·</span>' +
             '    <span class="font-mono tabular-nums">' +
             (u.last_voltage !== null && u.last_voltage !== undefined
@@ -598,6 +607,8 @@
           device_id: devId,
           friendly_name: devId,
           chip: (found && found.chip) || 'XIAO ESP32-S3',
+          ip_address: (found && found.ip_address) || '',
+          node_name: (found && found.node_name) || '',
         });
       });
     });
@@ -704,7 +715,19 @@
       if (appState.zoneFilter !== 'ALL' && s.zone !== appState.zoneFilter) return false;
       if (
         q &&
-        (s.device_id + ' ' + s.friendly_name + ' ' + s.zone + ' ' + s.chip)
+        (
+          s.device_id +
+          ' ' +
+          s.friendly_name +
+          ' ' +
+          s.zone +
+          ' ' +
+          s.chip +
+          ' ' +
+          (s.ip_address || '') +
+          ' ' +
+          (s.node_name || '')
+        )
           .toLowerCase()
           .indexOf(q) === -1
       ) {
@@ -778,6 +801,15 @@
           ? '<span class="state-badge-nosensor"' + stateCellTitle + '>' + escapeHtml(stateLabel) + '</span>'
           : escapeHtml(stateLabel);
 
+        var netIpHtml = s.ip_address
+          ? escapeHtml(s.ip_address)
+          : '<span class="text-slate-400">--</span>';
+        var netHostStr = s.node_name
+          ? s.node_name
+          : s.ip_address
+          ? s.device_id
+          : 'Not reported';
+
         return (
           '<tr class="' +
           (!s.active ? 'is-inactive' : '') +
@@ -788,6 +820,14 @@
           '</div>' +
           '    <div class="node-sub font-mono">' +
           escapeHtml(s.device_id + ' · ' + s.zone + ' · ' + s.chip) +
+          '</div>' +
+          '  </td>' +
+          '  <td class="whitespace-nowrap">' +
+          '    <div class="font-mono tabular-nums text-slate-800" style="font-size:12px;">' +
+          netIpHtml +
+          '</div>' +
+          '    <div class="node-sub font-mono">' +
+          escapeHtml(netHostStr) +
           '</div>' +
           '  </td>' +
           '  <td class="text-right font-mono tabular-nums font-semibold text-slate-900">' +
@@ -892,6 +932,7 @@
       '    <thead>' +
       '      <tr>' +
       '        <th>Node / Zone</th>' +
+      '        <th>IP / Node Name</th>' +
       '        <th class="text-right">Moisture</th>' +
       '        <th class="text-right">Voltage</th>' +
       '        <th class="text-right">Battery</th>' +

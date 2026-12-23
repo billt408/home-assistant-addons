@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import time
@@ -34,6 +35,30 @@ class MqttIngestorWorker:
         except (TypeError, ValueError):
             return None
         return val if val == val else None
+
+    @staticmethod
+    def _clean_ip(raw: object) -> Optional[str]:
+        if raw is None or isinstance(raw, bool):
+            return None
+        s = str(raw).strip()
+        if not s or s.lower() in ("0.0.0.0", "unknown", "none", "null", "nan", "unavailable"):
+            return None
+        try:
+            ip = ipaddress.ip_address(s)
+            if ip.is_unspecified or ip.is_multicast:
+                return None
+            return str(ip)[:64]
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _clean_node_name(raw: object) -> Optional[str]:
+        if raw is None or isinstance(raw, bool):
+            return None
+        s = str(raw).strip()
+        if not s or s.lower() in ("unknown", "none", "null", "nan", "unavailable"):
+            return None
+        return s[:120]
 
     @classmethod
     def parse_moisture_payload(cls, topic: str, raw_text: str) -> Optional[dict]:
@@ -123,14 +148,28 @@ class MqttIngestorWorker:
         if bat_v is not None:
             bat_v = round(bat_v, 4)
 
+        ip_address = None
+        for ip_key in ("ip_address", "ip", "local_ip", "ipv4", "wifi_ip"):
+            ip_address = cls._clean_ip(data.get(ip_key))
+            if ip_address:
+                break
+
+        node_name = None
+        for nn_key in ("node_name", "hostname", "host_name", "host", "device_name", "esphome_name"):
+            node_name = cls._clean_node_name(data.get(nn_key))
+            if node_name:
+                break
+
         if topic_kind == "signal":
-            if rssi_dbm is None:
+            if rssi_dbm is None and ip_address is None and node_name is None:
                 return None
             return {
                 "kind": "signal",
                 "device_id": device_id,
                 "chip": str(data.get("chip") or "XIAO ESP32-S3").strip(),
                 "rssi_dbm": rssi_dbm,
+                "ip_address": ip_address,
+                "node_name": node_name,
                 "source": str(data.get("source") or "mqtt_signal").strip(),
                 "ts": ts,
                 "topic": topic,
@@ -138,7 +177,7 @@ class MqttIngestorWorker:
             }
 
         if topic_kind == "battery":
-            if bat_pct is None and bat_v is None:
+            if bat_pct is None and bat_v is None and ip_address is None and node_name is None:
                 return None
             return {
                 "kind": "battery",
@@ -146,6 +185,8 @@ class MqttIngestorWorker:
                 "chip": str(data.get("chip") or "XIAO ESP32-S3").strip(),
                 "battery_pct": bat_pct,
                 "battery_v": bat_v,
+                "ip_address": ip_address,
+                "node_name": node_name,
                 "source": str(data.get("source") or "mqtt_battery").strip(),
                 "rssi_dbm": rssi_dbm,
                 "ts": ts,
@@ -179,6 +220,8 @@ class MqttIngestorWorker:
             "level": str(data.get("level") or "unknown").strip().lower(),
             "sensor_present": sensor_present,
             "diag_reason": str(data.get("diag_reason") or "").strip()[:160],
+            "ip_address": ip_address,
+            "node_name": node_name,
             "source": str(data.get("source") or "mqtt").strip(),
             "rssi_dbm": rssi_dbm,
             "battery_pct": bat_pct,

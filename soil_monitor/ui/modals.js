@@ -211,6 +211,20 @@
         '      </select>' +
         '    </div>' +
         '    <div>' +
+        '      <label class="field-label">Device Node Name (optional)</label>' +
+        '      <input id="sf-node-name" value="' +
+        escapeHtml(p.node_name || '') +
+        '" placeholder="' +
+        escapeHtml(p.device_id || 'moisture2') +
+        '" class="field-input font-mono" />' +
+        '    </div>' +
+        '    <div>' +
+        '      <label class="field-label">IP Address (optional, auto-captured)</label>' +
+        '      <input id="sf-ip-address" value="' +
+        escapeHtml(p.ip_address || '') +
+        '" placeholder="192.168.1.142" class="field-input font-mono" />' +
+        '    </div>' +
+        '    <div>' +
         '      <label class="field-label">Dry Calibration (V)</label>' +
         '      <input id="sf-dry-v" type="number" step="0.01" value="' +
         escapeHtml(p.dry_v != null ? p.dry_v : 2.45) +
@@ -274,6 +288,8 @@
           friendly_name: document.getElementById('sf-friendly-name').value.trim(),
           zone: document.getElementById('sf-zone').value.trim() || 'Garden',
           chip: document.getElementById('sf-chip').value,
+          node_name: document.getElementById('sf-node-name').value.trim(),
+          ip_address: document.getElementById('sf-ip-address').value.trim(),
           dry_v: parseFloat(document.getElementById('sf-dry-v').value),
           wet_v: parseFloat(document.getElementById('sf-wet-v').value),
           dry_alert_pct: parseFloat(document.getElementById('sf-dry-alert').value),

@@ -555,6 +555,8 @@ class SoilWebServer:
         voltage = float((payload or {}).get("voltage") or round(random.uniform(1.15, 2.25), 3))
         bat_pct = float((payload or {}).get("battery_pct") or round(random.uniform(74.0, 96.0), 1))
         bat_v = float((payload or {}).get("battery_v") or round(3.30 + (bat_pct / 100.0) * 0.90, 3))
+        sim_ip = str((payload or {}).get("ip_address") or f"192.168.1.{140 + (sum(ord(c) for c in dev_id) % 40)}").strip()
+        sim_nn = str((payload or {}).get("node_name") or dev_id).strip()
         msg = {
             "kind": "moisture",
             "device_id": dev_id,
@@ -565,9 +567,20 @@ class SoilWebServer:
             "level": "moist",
             "source": f"{dev_id.replace('-', '_')}_soil_moisture_raw",
             "rssi_dbm": int((payload or {}).get("rssi_dbm") or random.randint(-76, -48)),
+            "ip_address": sim_ip,
+            "node_name": sim_nn,
             "ts": int(time.time()),
             "topic": f"{_cfg.MQTT_TOPIC_PREFIX}/{dev_id}/moisture",
-            "raw_payload": json.dumps({"device_id": dev_id, "voltage": voltage, "battery_pct": bat_pct, "battery_v": bat_v}),
+            "raw_payload": json.dumps(
+                {
+                    "device_id": dev_id,
+                    "node_name": sim_nn,
+                    "ip_address": sim_ip,
+                    "voltage": voltage,
+                    "battery_pct": bat_pct,
+                    "battery_v": bat_v,
+                }
+            ),
         }
         await self.coordinator.enqueue_mqtt_reading(msg)
         return web.json_response({"status": "ok", "queued": msg})
