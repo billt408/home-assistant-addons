@@ -779,28 +779,22 @@
     if (key === appState.lastZonesKey) return;
     appState.lastZonesKey = key;
 
-    var grp = document.getElementById('zone-filter-group');
-    grp.innerHTML = zones
+    var sel = document.getElementById('zone-filter-select');
+    if (!sel) return;
+    sel.innerHTML = zones
       .map(function (z) {
         return (
-          '<button type="button" data-zone="' +
+          '<option value="' +
           escapeHtml(z) +
-          '" class="seg-btn' +
-          (appState.zoneFilter === z ? ' active' : '') +
-          '">' +
+          '"' +
+          (appState.zoneFilter === z ? ' selected' : '') +
+          '>' +
           escapeHtml(z) +
-          '</button>'
+          '</option>'
         );
       })
       .join('');
-    grp.querySelectorAll('button[data-zone]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        appState.zoneFilter = btn.getAttribute('data-zone');
-        appState.lastZonesKey = '';
-        renderZoneButtons();
-        renderFleetTable();
-      });
-    });
+    sel.value = appState.zoneFilter;
   }
 
   function renderFleetTable() {
@@ -1237,19 +1231,16 @@
     document.getElementById('btn-apply-restart').addEventListener('click', handleRestartEngine);
     document.getElementById('btn-test-reading').addEventListener('click', handleSimulateTick);
 
-    var mHoursGrp = document.getElementById('m-hours-group');
-    mHoursGrp.querySelectorAll('button[data-hours]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        mHoursGrp.querySelectorAll('button[data-hours]').forEach(function (b) {
-          b.classList.remove('active');
-        });
-        btn.classList.add('active');
+    var mHoursSel = document.getElementById('m-hours-select');
+    if (mHoursSel) {
+      mHoursSel.value = String(appState.hours);
+      mHoursSel.addEventListener('change', function (e) {
         appState.moistureZoom = null;
-        appState.hours = Number(btn.getAttribute('data-hours'));
+        appState.hours = Number(e.target.value) || 24;
         renderMoistureChart();
         fetchAll();
       });
-    });
+    }
 
     var mMetricGrp = document.getElementById('m-metric-group');
     mMetricGrp.querySelectorAll('button[data-metric]').forEach(function (btn) {
@@ -1263,19 +1254,16 @@
       });
     });
 
-    var bHoursGrp = document.getElementById('b-hours-group');
-    bHoursGrp.querySelectorAll('button[data-hours]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        bHoursGrp.querySelectorAll('button[data-hours]').forEach(function (b) {
-          b.classList.remove('active');
-        });
-        btn.classList.add('active');
+    var bHoursSel = document.getElementById('b-hours-select');
+    if (bHoursSel) {
+      bHoursSel.value = String(appState.batteryHours);
+      bHoursSel.addEventListener('change', function (e) {
         appState.batteryZoom = null;
-        appState.batteryHours = Number(btn.getAttribute('data-hours'));
+        appState.batteryHours = Number(e.target.value) || 24;
         renderBatteryChart();
         fetchAll();
       });
-    });
+    }
 
     var bMetricGrp = document.getElementById('b-metric-group');
     bMetricGrp.querySelectorAll('button[data-metric]').forEach(function (btn) {
@@ -1289,19 +1277,23 @@
       });
     });
 
-    var wHoursGrp = document.getElementById('w-hours-group');
-    if (wHoursGrp) {
-      wHoursGrp.querySelectorAll('button[data-hours]').forEach(function (btn) {
-        btn.addEventListener('click', function () {
-          wHoursGrp.querySelectorAll('button[data-hours]').forEach(function (b) {
-            b.classList.remove('active');
-          });
-          btn.classList.add('active');
-          appState.wifiZoom = null;
-          appState.wifiHours = Number(btn.getAttribute('data-hours'));
-          renderWifiChart();
-          fetchAll();
-        });
+    var wHoursSel = document.getElementById('w-hours-select');
+    if (wHoursSel) {
+      wHoursSel.value = String(appState.wifiHours);
+      wHoursSel.addEventListener('change', function (e) {
+        appState.wifiZoom = null;
+        appState.wifiHours = Number(e.target.value) || 24;
+        renderWifiChart();
+        fetchAll();
+      });
+    }
+
+    var zoneSel = document.getElementById('zone-filter-select');
+    if (zoneSel) {
+      zoneSel.addEventListener('change', function (e) {
+        appState.zoneFilter = e.target.value || 'ALL';
+        appState.lastZonesKey = '';
+        renderFleetTable();
       });
     }
 
