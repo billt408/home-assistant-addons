@@ -122,6 +122,7 @@
 
     var flashState = {
       open: false,
+      step: 1,
       busy: false,
       cleanBusy: false,
       confirmCleanScope: '',
@@ -2035,9 +2036,10 @@
       var job = flashState.activeJob;
       var statusEl = document.getElementById('flash-job-status-line');
       var preEl = document.getElementById('flash-log-pre');
-      var cancelBtn = document.getElementById('flash-cancel-btn');
+      var cancelBtn = document.getElementById('flash-cancel-job-btn');
       var buildBtn = document.getElementById('flash-build-flash-btn');
-      var compileBtn = document.getElementById('flash-compile-only-btn');
+      var compileLocalBtn = document.getElementById('flash-compile-local-btn');
+      var compileRemoteBtn = document.getElementById('flash-compile-remote-btn');
       var uploadBtn = document.getElementById('flash-upload-only-btn');
       var running = !!(job && job.status === 'running');
 
@@ -2048,13 +2050,15 @@
         var lines = job && Array.isArray(job.logs) ? job.logs : [];
         preEl.textContent = lines.length
           ? lines.join('\n')
-          : 'Ready. Load or paste your Device YAML and verify secrets.yaml, then click Compile Only or Build & Flash.';
+          : 'Ready. Review your target settings above, then choose Local Compile Only, Remote Compile Only, Upload Only, or Build & Flash.';
         preEl.scrollTop = preEl.scrollHeight;
       }
       if (cancelBtn) cancelBtn.disabled = !running;
-      if (buildBtn) buildBtn.disabled = running || flashState.busy || flashState.saveBusy || flashState.mergeBusy || flashState.cleanBusy || !flashState.esphomeAvailable;
-      if (compileBtn) compileBtn.disabled = running || flashState.busy || flashState.saveBusy || flashState.mergeBusy || flashState.cleanBusy || !flashState.esphomeAvailable;
-      if (uploadBtn) uploadBtn.disabled = running || flashState.busy || flashState.saveBusy || flashState.mergeBusy || flashState.cleanBusy || !flashState.esphomeAvailable;
+      var actionDisabled = running || flashState.busy || flashState.saveBusy || flashState.mergeBusy || flashState.cleanBusy || !flashState.esphomeAvailable;
+      if (buildBtn) buildBtn.disabled = actionDisabled;
+      if (compileLocalBtn) compileLocalBtn.disabled = actionDisabled;
+      if (compileRemoteBtn) compileRemoteBtn.disabled = actionDisabled;
+      if (uploadBtn) uploadBtn.disabled = actionDisabled;
       var saveYamlBtn = document.getElementById('flash-save-yaml-btn');
       if (saveYamlBtn) saveYamlBtn.disabled = running || flashState.busy || flashState.saveBusy || flashState.mergeBusy;
       var mergeBtn = document.getElementById('flash-merge-template-btn');
@@ -2775,7 +2779,8 @@
       }
     }
 
-    async function executeFlashJobDirect(mode, target) {
+    async function executeFlashJobDirect(mode, target, overrideBuildHost) {
+      var effectiveBuildHost = overrideBuildHost || flashState.buildHost || 'local';
       flashState.busy = true;
       flashState.errorMsg = '';
       renderFlashModal();
@@ -2790,9 +2795,9 @@
             secrets_yaml: flashState.secretsYaml,
             target_device: target,
             auto_fill_secrets: flashState.autoFillSecrets,
-            build_host: flashState.buildHost,
+            build_host: effectiveBuildHost,
             remote_config:
-              flashState.buildHost === 'remote' && mode !== 'upload_only'
+              effectiveBuildHost === 'remote' && mode !== 'upload_only'
                 ? buildRemoteHostPayload()
                 : undefined,
           }),
@@ -2859,10 +2864,21 @@
       }
     }
 
-    async function startFlashJob(mode) {
+    async function startFlashJob(mode, overrideBuildHost) {
       syncFlashInputsToState();
       flashState.errorMsg = '';
       flashState.pendingOtaContext = null;
+      var effectiveBuildHost = overrideBuildHost || flashState.buildHost || 'local';
+      if (effectiveBuildHost === 'remote' && mode !== 'upload_only') {
+        var rcCheck = flashState.remoteConfig || {};
+        if (!String(rcCheck.host || '').trim() || !String(rcCheck.username || '').trim()) {
+          flashState.step = 2;
+          flashState.buildHost = 'remote';
+          flashState.errorMsg = 'Enter your Remote SSH Host and Username in Step 2 before running a remote compile.';
+          renderFlashModal();
+          return;
+        }
+      }
       var target = '';
       if (mode !== 'compile_only') {
         target =
@@ -2914,7 +2930,7 @@
                   sensor.device_id +
                     ' is sleeping — queued Keep Awake (deep_sleep=OFF) and pre-compiling firmware first.'
                 );
-                await executeFlashJobDirect('compile_only', '');
+                await executeFlashJobDirect('compile_only', '', effectiveBuildHost);
                 return;
               }
 
@@ -2971,7 +2987,7 @@
         }
       }
 
-      await executeFlashJobDirect(mode, target);
+      await executeFlashJobDirect(mode, target, effectiveBuildHost);
     }
 
     async function cancelActiveFlashJob() {
@@ -3072,7 +3088,7 @@
         );
       }
       var st = deps.getState ? deps.getState() : null;
-      var baseVer = (st && st.app_version ? String(st.app_version) : '0.1.107') + '-r1';
+      var baseVer = (st && st.app_version ? String(st.app_version) : '0.1.108') + '-r1';
       if (/^substitutions:[ \t]*$/m.test(text)) {
         return text.replace(/^substitutions:[ \t]*$/m, 'substitutions:\n  firmware_version: "' + baseVer + '"');
       }
@@ -3554,10 +3570,114 @@
       }
     }
 
+    function extractOtaCredSummary(yamlText, secretsText) {
+      var m = String(yamlText || '').match(
+        /^ota:\s*(?:\r?\n[ \t]+[^\r\n]*)*?\r?\n[ \t]+password:\s*([^\r\n#]+)/m
+      );
+      var rawRef = m && m[1] ? m[1].trim() : '';
+      var secretMatch = rawRef.match(/^!secret\s+([A-Za-z0-9_.-]+)/);
+      if (secretMatch && secretMatch[1]) {
+        var keyName = secretMatch[1];
+        var secMatch = String(secretsText || '').match(
+          new RegExp('^[ \\t]*' + keyName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '[ \\t]*:[ \\t]*([^\\r\\n#]+)', 'm')
+        );
+        var valRaw = secMatch && secMatch[1] ? secMatch[1].trim() : '';
+        return {
+          mode: 'secret',
+          key: keyName,
+          configured: !!valRaw,
+          masked: valRaw.indexOf('<REDACTED>') !== -1,
+        };
+      }
+      return {
+        mode: rawRef ? 'inline' : 'none',
+        key: rawRef ? '(inline in YAML)' : 'Not configured in YAML',
+        configured: !!rawRef,
+        masked: false,
+      };
+    }
+
+    function buildFlashContextBarHtml() {
+      var nodeName = extractYamlNodeName(flashState.deviceYaml) || filenameStem(flashState.filename) || 'moisture4';
+      var fname = String(flashState.filename || '').trim() || nodeName + '.yaml';
+      var sensor = resolveFlashTargetSensor();
+      var chipText = (sensor && sensor.chip) || flashState.targetChip || '';
+      var devSummary = nodeName + (fname !== nodeName + '.yaml' ? ' (' + fname + ')' : '') + (chipText ? ' · ' + chipText : '');
+
+      var rc = flashState.remoteConfig || {};
+      var buildSummary =
+        flashState.buildHost === 'remote'
+          ? 'Remote SSH (' + (rc.username ? rc.username + '@' : '') + (rc.host || 'not configured') + ':' + (rc.port || 22) + ')'
+          : 'Pi 4B (Local' + (flashState.esphomeVersion ? ' · v' + flashState.esphomeVersion : '') + ')';
+
+      var targetSummary =
+        flashState.targetMode === 'ota'
+          ? 'Wi-Fi OTA (' + (String(flashState.otaTarget || '').trim() || nodeName + '.local') + ')'
+          : 'USB Serial (' + (String(flashState.selectedUsbPort || '').trim() || 'no port selected') + ')';
+
+      return (
+        '<div class="flash-context-bar">' +
+        '  <div class="flash-context-cell">' +
+        '    <span class="flash-context-label">Device</span>' +
+        '    <span class="flash-context-val" title="' + escapeHtml(devSummary) + '">' + escapeHtml(devSummary) + '</span>' +
+        '  </div>' +
+        '  <div class="flash-context-cell">' +
+        '    <span class="flash-context-label">Build Host</span>' +
+        '    <span class="flash-context-val" title="' + escapeHtml(buildSummary) + '">' + escapeHtml(buildSummary) + '</span>' +
+        '  </div>' +
+        '  <div class="flash-context-cell">' +
+        '    <span class="flash-context-label">Target Method</span>' +
+        '    <span class="flash-context-val" title="' + escapeHtml(targetSummary) + '">' + escapeHtml(targetSummary) + '</span>' +
+        '  </div>' +
+        '</div>'
+      );
+    }
+
+    function buildFlashStepperHtml(step) {
+      var steps = [
+        { num: 1, title: '1. Device, YAML & Secrets', sub: 'Select node, merge template & edit secrets' },
+        { num: 2, title: '2. Local or Remote Host', sub: 'Choose Pi 4B or SSH credentials & test' },
+        { num: 3, title: '3. Flash (USB / OTA)', sub: 'Target creds, compile options & flash' },
+      ];
+      return (
+        '<div class="flash-stepper">' +
+        steps
+          .map(function (st) {
+            var cls = st.num === step ? ' active' : st.num < step ? ' done' : '';
+            return (
+              '<button type="button" data-flash-step="' +
+              st.num +
+              '" class="flash-step-tab' +
+              cls +
+              '">' +
+              '  <span class="flash-step-num">' +
+              (st.num < step ? '&#10003;' : st.num) +
+              '</span>' +
+              '  <span style="min-width:0;">' +
+              '    <div class="flash-step-title">' + escapeHtml(st.title) + '</div>' +
+              '    <div class="flash-step-sub">' + escapeHtml(st.sub) + '</div>' +
+              '  </span>' +
+              '</button>'
+            );
+          })
+          .join('') +
+        '</div>'
+      );
+    }
+
+    function updateFlashContextBarOnly() {
+      var wrap = document.getElementById('flash-context-bar-wrap');
+      if (wrap) {
+        wrap.innerHTML = buildFlashContextBarHtml();
+      }
+    }
+
     function renderFlashModal() {
       if (!flashState.open) return;
       var job = flashState.activeJob;
       var running = !!(job && job.status === 'running');
+      var step = Math.max(1, Math.min(3, Number(flashState.step || 1)));
+      flashState.step = step;
 
       var templateOptions = [];
       flashState.savedDevices.forEach(function (d) {
@@ -3602,13 +3722,11 @@
             .join('')
         : '<option value="">No USB serial ports detected (/dev/ttyACM* / /dev/ttyUSB*)</option>';
 
-      var envBannerHtml = '<div id="flash-env-banner-wrap">' + buildFlashEnvBannerHtml() + '</div>';
-
       var wifiWarnHtml =
         flashState.missingWifi && flashState.missingWifi.length > 0
           ? '<div class="alert-box-amber">Set your real <strong>' +
             escapeHtml(flashState.missingWifi.join(', ')) +
-            '</strong> in secrets.yaml on the right before flashing so new devices join your Wi-Fi immediately.</div>'
+            '</strong> in secrets.yaml before flashing so new devices join your Wi-Fi immediately.</div>'
           : '';
 
       var errHtml = flashState.errorMsg
@@ -3623,21 +3741,219 @@
         binHtml +
         '</div>';
 
-      var otaSleepBarHtml =
-        flashState.targetMode === 'ota'
-          ? '<div style="width:100%;display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding-top:4px;border-top:1px dashed #cbd5e1;font-size:11px;color:#334155;">' +
-            '  <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">' +
-            '    <input type="checkbox" id="flash-auto-sleep-chk"' + (flashState.autoHandleSleep ? ' checked' : '') + ' />' +
-            '    <span>Auto-handle sleeping device (pre-compile, queue <strong>Keep Awake</strong>, wait for wake &amp; flash)</span>' +
-            '  </label>' +
-            (flashState.autoHandleSleep
-              ? '  <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">' +
-                '    <input type="checkbox" id="flash-restore-sleep-chk"' + (flashState.restoreSleepAfterOta ? ' checked' : '') + ' />' +
-                '    <span>Restore Deep Sleep (ON) automatically after OTA finishes</span>' +
-                '  </label>'
-              : '') +
-            '</div>'
-          : '';
+      var stepContentHtml = '';
+
+      if (step === 1) {
+        stepContentHtml =
+          wifiWarnHtml +
+          '<div class="flash-grid-2">' +
+          '  <div class="flash-editor-col">' +
+          '    <div class="flash-editor-hdr">' +
+          '      <span class="font-semibold text-slate-800" style="font-size:12px;">1. Device Name &amp; YAML</span>' +
+          '      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+          '        <select id="flash-template-select" class="field-select" style="width:auto;max-width:230px;padding:4px 8px;font-size:11px;">' +
+          templateOptions.join('') +
+          '        </select>' +
+          '        <label class="flash-file-label">Upload .yaml' +
+          '          <input id="flash-device-file" type="file" accept=".yaml,.yml,text/yaml" style="display:none;" />' +
+          '        </label>' +
+          '      </div>' +
+          '    </div>' +
+          '    <div style="display:flex;align-items:center;gap:8px;">' +
+          '      <label style="font-size:11px;color:#475569;white-space:nowrap;">Device Filename:</label>' +
+          '      <input id="flash-filename-input" value="' +
+          escapeHtml(flashState.filename) +
+          '" placeholder="moisture4.yaml" class="field-input font-mono" style="flex:1;" />' +
+          '      <button type="button" id="flash-save-yaml-btn"' +
+          (running || flashState.busy || flashState.saveBusy || flashState.mergeBusy ? ' disabled' : '') +
+          ' class="btn-secondary" style="padding:4px 10px;font-size:11px;white-space:nowrap;">' +
+          (flashState.saveBusy ? 'Saving...' : 'Save YAML') +
+          '</button>' +
+          '    </div>' +
+          '    <div id="flash-merge-banner-wrap">' +
+          buildFlashMergeBannerHtml() +
+          '</div>' +
+          '    <div id="flash-node-mismatch-wrap">' +
+          buildFlashNodeMismatchHtml(flashState.filename, flashState.deviceYaml) +
+          '</div>' +
+          '    <textarea id="flash-device-yaml" rows="13" spellcheck="false" class="dark-textarea"></textarea>' +
+          '  </div>' +
+          '  <div class="flash-editor-col">' +
+          '    <div class="flash-editor-hdr">' +
+          '      <span class="font-semibold text-slate-800" style="font-size:12px;">2. secrets.yaml <span class="font-mono" style="font-weight:400;color:#64748b;">(' +
+          flashState.secretsRedactedCount +
+          ' &lt;REDACTED&gt;)</span></span>' +
+          '      <div style="display:flex;align-items:center;gap:6px;">' +
+          '        <label class="flash-file-label">Upload secrets.yaml' +
+          '          <input id="flash-secrets-file" type="file" accept=".yaml,.yml,text/yaml" style="display:none;" />' +
+          '        </label>' +
+          '        <button type="button" id="flash-save-secrets-btn"' +
+          (flashState.busy || flashState.saveBusy ? ' disabled' : '') +
+          ' class="btn-secondary" style="padding:4px 10px;font-size:11px;">Save Secrets</button>' +
+          '      </div>' +
+          '    </div>' +
+          '    <label style="display:inline-flex;align-items:center;gap:8px;font-size:11px;color:#475569;cursor:pointer;min-height:29px;">' +
+          '      <input id="flash-auto-secrets" type="checkbox"' +
+          (flashState.autoFillSecrets ? ' checked' : '') +
+          ' />' +
+          '      <span>Auto-generate missing *_api_key / *_ota_password &amp; seed MQTT/webserver</span>' +
+          '    </label>' +
+          '    <textarea id="flash-secrets-yaml" rows="13" spellcheck="false" class="dark-textarea"></textarea>' +
+          '  </div>' +
+          '</div>';
+      } else if (step === 2) {
+        stepContentHtml =
+          '<div class="subcard-slate" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;font-size:12px;">' +
+          '  <div>' +
+          '    <div class="font-semibold text-slate-900">Select Build Host</div>' +
+          '    <div style="font-size:11px;color:#475569;">Compile locally on Pi 4B (single-core safe) or offload multi-core compilation to an SSH/SFTP build machine.</div>' +
+          '  </div>' +
+          '  <div class="segmented-bar">' +
+          '    <button type="button" data-flash-build-host="local" class="seg-btn' +
+          (flashState.buildHost === 'local' ? ' active' : '') +
+          '">Pi 4B (Local)</button>' +
+          '    <button type="button" data-flash-build-host="remote" class="seg-btn' +
+          (flashState.buildHost === 'remote' ? ' active' : '') +
+          '">Remote Host (SSH)</button>' +
+          '  </div>' +
+          '</div>' +
+          '<div id="flash-env-banner-wrap">' +
+          buildFlashEnvBannerHtml() +
+          '</div>' +
+          (flashState.buildHost === 'remote'
+            ? '<div id="flash-remote-card-wrap">' + buildRemoteConfigCardHtml(running) + '</div>'
+            : '<div class="subcard-slate" style="font-size:12px;color:#334155;">' +
+              '  <strong>Pi 4B Local Build Active.</strong> Firmware compiles directly on this Home Assistant host using <span class="font-mono">MAKEFLAGS=-j1</span> to prevent out-of-memory errors. Switch to <strong>Remote Host (SSH)</strong> above to configure credentials for a faster PC or Linux build host.' +
+              '</div>');
+      } else {
+        var otaCreds = extractOtaCredSummary(flashState.deviceYaml, flashState.secretsYaml);
+        var otaCredDesc =
+          otaCreds.mode === 'secret'
+            ? 'Key <strong class="font-mono">' +
+              escapeHtml(otaCreds.key) +
+              '</strong> · ' +
+              (otaCreds.configured
+                ? '<span class="text-emerald-700 font-semibold">Configured in secrets.yaml' +
+                  (otaCreds.masked ? ' (&lt;REDACTED&gt;)' : '') +
+                  '</span>'
+                : '<span class="text-amber-700 font-semibold">Not yet in secrets.yaml (' +
+                  (flashState.autoFillSecrets ? 'will auto-seed' : 'add in Step 1') +
+                  ')</span>')
+            : '<span class="font-mono">' + escapeHtml(otaCreds.key) + '</span>';
+
+        var otaSleepBarHtml =
+          flashState.targetMode === 'ota'
+            ? '<div style="width:100%;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding-top:8px;border-top:1px dashed #cbd5e1;font-size:11px;color:#334155;">' +
+              '  <div>OTA Credentials: ' +
+              otaCredDesc +
+              '  </div>' +
+              '  <button type="button" id="flash-goto-secrets-btn" class="btn-secondary" style="padding:2px 8px;font-size:11px;">Edit YAML &amp; Secrets (Step 1)</button>' +
+              '</div>' +
+              '<div style="width:100%;display:flex;flex-wrap:wrap;align-items:center;gap:14px;font-size:11px;color:#334155;">' +
+              '  <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">' +
+              '    <input type="checkbox" id="flash-auto-sleep-chk"' + (flashState.autoHandleSleep ? ' checked' : '') + ' />' +
+              '    <span>Auto-handle sleeping device (pre-compile, queue <strong>Keep Awake</strong>, wait for wake &amp; flash)</span>' +
+              '  </label>' +
+              (flashState.autoHandleSleep
+                ? '  <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">' +
+                  '    <input type="checkbox" id="flash-restore-sleep-chk"' + (flashState.restoreSleepAfterOta ? ' checked' : '') + ' />' +
+                  '    <span>Restore Deep Sleep (ON) automatically after OTA finishes</span>' +
+                  '  </label>'
+                : '') +
+              '</div>'
+            : '<div style="width:100%;padding-top:6px;border-top:1px dashed #cbd5e1;font-size:11px;color:#475569;">' +
+              'Plug the ESP32 into a Pi 4B USB port (for initial flash or recovery, hold BOOT &rarr; tap RESET &rarr; release BOOT before clicking Rescan USB).' +
+              '</div>';
+
+        var actionDisabled =
+          running ||
+          flashState.busy ||
+          flashState.saveBusy ||
+          flashState.mergeBusy ||
+          flashState.cleanBusy ||
+          !flashState.esphomeAvailable;
+
+        stepContentHtml =
+          '<div class="subcard-slate" style="display:flex;flex-direction:column;gap:10px;font-size:12px;">' +
+          '  <div style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px;">' +
+          '    <div>' +
+          '      <span class="field-label">Build Host</span>' +
+          '      <div class="segmented-bar">' +
+          '        <button type="button" data-flash-build-host="local" class="seg-btn' +
+          (flashState.buildHost === 'local' ? ' active' : '') +
+          '">Pi 4B (Local)</button>' +
+          '        <button type="button" data-flash-build-host="remote" class="seg-btn' +
+          (flashState.buildHost === 'remote' ? ' active' : '') +
+          '">Remote Host (SSH)</button>' +
+          '      </div>' +
+          '    </div>' +
+          '    <div>' +
+          '      <span class="field-label">Target Method</span>' +
+          '      <div class="segmented-bar">' +
+          '        <button type="button" data-flash-target-mode="usb" class="seg-btn' +
+          (flashState.targetMode === 'usb' ? ' active' : '') +
+          '">USB Serial (Pi 4B)</button>' +
+          '        <button type="button" data-flash-target-mode="ota" class="seg-btn' +
+          (flashState.targetMode === 'ota' ? ' active' : '') +
+          '">Wi-Fi OTA</button>' +
+          '      </div>' +
+          '    </div>' +
+          (flashState.targetMode === 'usb'
+            ? '    <div style="flex:1;min-width:220px;">' +
+              '      <label class="field-label">USB Serial Port (XIAO ESP32-S3 / C3)</label>' +
+              '      <div style="display:flex;gap:8px;">' +
+              '        <select id="flash-usb-select" class="field-select font-mono" style="flex:1;">' +
+              usbOptions +
+              '        </select>' +
+              '        <button type="button" id="flash-rescan-usb-btn" class="btn-secondary">' +
+              ICON_REFRESH +
+              ' Rescan USB</button>' +
+              '      </div>' +
+              '    </div>'
+            : '    <div style="flex:1;min-width:220px;">' +
+              '      <label class="field-label">OTA Hostname or IP Address</label>' +
+              '      <input id="flash-ota-input" value="' +
+              escapeHtml(flashState.otaTarget) +
+              '" placeholder="moisture4.local or 192.168.1.85" class="field-input font-mono" />' +
+              '    </div>') +
+          '    <button type="button" id="flash-goto-host-btn" class="btn-secondary" style="padding:5px 10px;font-size:11px;">Remote Creds (Step 2)</button>' +
+          '  </div>' +
+          binBadgeHtml +
+          otaSleepBarHtml +
+          '</div>' +
+          '<div class="flash-actions-bar">' +
+          '  <div class="flash-actions-group">' +
+          '    <button type="button" id="flash-compile-local-btn"' +
+          (actionDisabled ? ' disabled' : '') +
+          ' class="btn-secondary">Local Compile Only</button>' +
+          '    <button type="button" id="flash-compile-remote-btn"' +
+          (actionDisabled ? ' disabled' : '') +
+          ' class="btn-secondary">Remote Compile Only</button>' +
+          '    <button type="button" id="flash-upload-only-btn"' +
+          (actionDisabled ? ' disabled' : '') +
+          ' class="btn-secondary">Upload Only</button>' +
+          '    <button type="button" id="flash-cancel-job-btn"' +
+          (!running ? ' disabled' : '') +
+          ' class="btn-rose-soft">Cancel Job</button>' +
+          '  </div>' +
+          '  <div class="flash-actions-group">' +
+          '    <button type="button" id="flash-build-flash-btn"' +
+          (actionDisabled ? ' disabled' : '') +
+          ' class="btn-cyan">' +
+          (flashState.buildHost === 'remote' ? 'Flash (Remote Build &amp; Upload)' : 'Flash (Local Build &amp; Upload)') +
+          '</button>' +
+          '  </div>' +
+          '</div>' +
+          '<div style="display:flex;flex-direction:column;gap:6px;">' +
+          '  <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-size:12px;">' +
+          '    <span class="font-semibold text-slate-800">Build &amp; Flash Output</span>' +
+          '    <div id="flash-job-status-line">' +
+          renderFlashJobStatusInner(job) +
+          '</div>' +
+          '  </div>' +
+          '  <pre id="flash-log-pre" class="flash-log-pre"></pre>' +
+          '</div>';
+      }
 
       flashBackdrop.innerHTML =
         '<div class="modal-panel modal-6xl">' +
@@ -3646,172 +3962,133 @@
         '      <h3 id="flash-modal-title" class="modal-title">' +
         ICON_ZAP +
         ' ESPHome Firmware Builder &amp; USB / OTA Flasher</h3>' +
-        '      <p class="modal-sub">Retrieve saved YAML, merge with the latest packaged template, compile on Pi 4B or Remote SSH, and flash over USB or sleeping-aware Wi-Fi OTA.</p>' +
+        '      <p class="modal-sub">Prepare node YAML &amp; secrets, choose Pi 4B or Remote SSH host, and compile/flash via USB or sleeping-aware Wi-Fi OTA.</p>' +
         '    </div>' +
         '    <button type="button" id="flash-modal-close" class="modal-close-btn">' +
         ICON_X +
         '</button>' +
         '  </div>' +
-        envBannerHtml +
-        wifiWarnHtml +
+        '  <div id="flash-context-bar-wrap">' +
+        buildFlashContextBarHtml() +
+        '</div>' +
+        buildFlashStepperHtml(step) +
         errHtml +
-        '  <div class="subcard-slate" style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px;font-size:12px;">' +
-        '    <div>' +
-        '      <span class="field-label">Build Host</span>' +
-        '      <div class="segmented-bar">' +
-        '        <button type="button" data-flash-build-host="local" class="seg-btn' +
-        (flashState.buildHost === 'local' ? ' active' : '') +
-        '">Pi 4B (Local)</button>' +
-        '        <button type="button" data-flash-build-host="remote" class="seg-btn' +
-        (flashState.buildHost === 'remote' ? ' active' : '') +
-        '">Remote Host (SSH)</button>' +
-        '      </div>' +
-        '    </div>' +
-        '    <div>' +
-        '      <span class="field-label">Target Method</span>' +
-        '      <div class="segmented-bar">' +
-        '        <button type="button" data-flash-target-mode="usb" class="seg-btn' +
-        (flashState.targetMode === 'usb' ? ' active' : '') +
-        '">USB Serial (Pi 4B)</button>' +
-        '        <button type="button" data-flash-target-mode="ota" class="seg-btn' +
-        (flashState.targetMode === 'ota' ? ' active' : '') +
-        '">Wi-Fi OTA</button>' +
-        '      </div>' +
-        '    </div>' +
-        (flashState.targetMode === 'usb'
-          ? '    <div style="flex:1;min-width:220px;">' +
-            '      <label class="field-label">USB Serial Port (XIAO ESP32-S3 / C3)</label>' +
-            '      <div style="display:flex;gap:8px;">' +
-            '        <select id="flash-usb-select" class="field-select font-mono" style="flex:1;">' +
-            usbOptions +
-            '        </select>' +
-            '        <button type="button" id="flash-rescan-usb-btn" class="btn-secondary">' +
-            ICON_REFRESH +
-            ' Rescan USB</button>' +
-            '      </div>' +
-            '    </div>'
-          : '    <div style="flex:1;min-width:220px;">' +
-            '      <label class="field-label">OTA Hostname or IP Address</label>' +
-            '      <input id="flash-ota-input" value="' +
-            escapeHtml(flashState.otaTarget) +
-            '" placeholder="moisture4.local or 192.168.1.85" class="field-input font-mono" />' +
-            '    </div>') +
-        binBadgeHtml +
-        otaSleepBarHtml +
-        '  </div>' +
-        '  <div id="flash-remote-card-wrap">' +
-        buildRemoteConfigCardHtml(running) +
-        '</div>' +
-        '  <div class="flash-grid-2">' +
-        '    <div class="flash-editor-col">' +
-        '      <div class="flash-editor-hdr">' +
-        '        <span class="font-semibold text-slate-800" style="font-size:12px;">1. Device YAML (e.g. device1.yaml)</span>' +
-        '        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
-        '          <select id="flash-template-select" class="field-select" style="width:auto;max-width:230px;padding:4px 8px;font-size:11px;">' +
-        templateOptions.join('') +
-        '          </select>' +
-        '          <label class="flash-file-label">Upload .yaml' +
-        '            <input id="flash-device-file" type="file" accept=".yaml,.yml,text/yaml" style="display:none;" />' +
-        '          </label>' +
-        '        </div>' +
-        '      </div>' +
-        '      <div style="display:flex;align-items:center;gap:8px;">' +
-        '        <label style="font-size:11px;color:#475569;white-space:nowrap;">Save as:</label>' +
-        '        <input id="flash-filename-input" value="' +
-        escapeHtml(flashState.filename) +
-        '" placeholder="moisture4.yaml" class="field-input font-mono" style="flex:1;" />' +
-        '        <button type="button" id="flash-save-yaml-btn"' +
-        (running || flashState.busy || flashState.saveBusy || flashState.mergeBusy ? ' disabled' : '') +
-        ' class="btn-secondary" style="padding:4px 10px;font-size:11px;white-space:nowrap;">' +
-        (flashState.saveBusy ? 'Saving...' : 'Save YAML') +
-        '</button>' +
-        '      </div>' +
-        '      <div id="flash-merge-banner-wrap">' +
-        buildFlashMergeBannerHtml() +
-        '</div>' +
-        '      <div id="flash-node-mismatch-wrap">' +
-        buildFlashNodeMismatchHtml(flashState.filename, flashState.deviceYaml) +
-        '</div>' +
-        '      <textarea id="flash-device-yaml" rows="13" spellcheck="false" class="dark-textarea"></textarea>' +
-        '    </div>' +
-        '    <div class="flash-editor-col">' +
-        '      <div class="flash-editor-hdr">' +
-        '        <span class="font-semibold text-slate-800" style="font-size:12px;">2. secrets.yaml <span class="font-mono" style="font-weight:400;color:#64748b;">(' +
-        flashState.secretsRedactedCount +
-        ' &lt;REDACTED&gt;)</span></span>' +
-        '        <div style="display:flex;align-items:center;gap:6px;">' +
-        '          <label class="flash-file-label">Upload secrets.yaml' +
-        '            <input id="flash-secrets-file" type="file" accept=".yaml,.yml,text/yaml" style="display:none;" />' +
-        '          </label>' +
-        '          <button type="button" id="flash-save-secrets-btn"' +
-        (flashState.busy || flashState.saveBusy ? ' disabled' : '') +
-        ' class="btn-secondary" style="padding:4px 10px;font-size:11px;">Save Secrets</button>' +
-        '        </div>' +
-        '      </div>' +
-        '      <label style="display:inline-flex;align-items:center;gap:8px;font-size:11px;color:#475569;cursor:pointer;min-height:29px;">' +
-        '        <input id="flash-auto-secrets" type="checkbox"' +
-        (flashState.autoFillSecrets ? ' checked' : '') +
-        ' />' +
-        '        <span>Auto-generate missing *_api_key / *_ota_password &amp; seed MQTT/webserver</span>' +
-        '      </label>' +
-        '      <textarea id="flash-secrets-yaml" rows="13" spellcheck="false" class="dark-textarea"></textarea>' +
-        '    </div>' +
-        '  </div>' +
-        '  <div style="display:flex;flex-direction:column;gap:6px;">' +
-        '    <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;font-size:12px;">' +
-        '      <span class="font-semibold text-slate-800">Build &amp; Flash Output</span>' +
-        '      <div id="flash-job-status-line">' +
-        renderFlashJobStatusInner(job) +
-        '</div>' +
-        '    </div>' +
-        '    <pre id="flash-log-pre" class="flash-log-pre"></pre>' +
-        '  </div>' +
-        '  <div class="modal-footer">' +
-        '    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">' +
-        '      <button type="button" id="flash-compile-only-btn"' +
-        (running || flashState.busy || flashState.saveBusy || flashState.mergeBusy || !flashState.esphomeAvailable ? ' disabled' : '') +
-        ' class="btn-secondary">' +
-        (flashState.buildHost === 'remote' ? 'Remote Compile Only' : 'Compile Only') +
-        '</button>' +
-        '      <button type="button" id="flash-upload-only-btn"' +
-        (running || flashState.busy || flashState.saveBusy || flashState.mergeBusy || !flashState.esphomeAvailable ? ' disabled' : '') +
-        ' class="btn-secondary">Upload Only</button>' +
-        '      <button type="button" id="flash-cancel-btn"' +
-        (!running ? ' disabled' : '') +
-        ' class="btn-rose-soft">Cancel Job</button>' +
-        '    </div>' +
+        stepContentHtml +
+        '  <div class="flash-wizard-footer">' +
+        '    <span class="font-mono" style="font-size:11px;color:#64748b;">Step ' +
+        step +
+        ' of 3</span>' +
         '    <div style="display:flex;align-items:center;gap:8px;">' +
-        '      <button type="button" id="flash-close-btn" class="btn-secondary">Close</button>' +
-        '      <button type="button" id="flash-build-flash-btn"' +
-        (running || flashState.busy || flashState.saveBusy || flashState.mergeBusy || !flashState.esphomeAvailable ? ' disabled' : '') +
-        ' class="btn-cyan">' +
-        (flashState.buildHost === 'remote' ? 'Remote Build &amp; Flash Device' : 'Build &amp; Flash Device') +
-        '</button>' +
+        '      <button type="button" id="flash-prev-btn"' +
+        (step <= 1 ? ' disabled' : '') +
+        ' class="btn-secondary">Prev</button>' +
+        '      <button type="button" id="flash-next-btn"' +
+        (step >= 3 ? ' disabled' : '') +
+        ' class="btn-cyan">Next</button>' +
+        '      <button type="button" id="flash-close-btn" class="btn-secondary">Cancel</button>' +
         '    </div>' +
         '  </div>' +
         '</div>';
 
-      document.getElementById('flash-device-yaml').value = flashState.deviceYaml;
-      document.getElementById('flash-secrets-yaml').value = flashState.secretsYaml;
-      var sshKeyArea = document.getElementById('flash-remote-ssh-key');
-      if (sshKeyArea) sshKeyArea.value = flashState.remoteConfig.ssh_private_key || '';
+      if (step === 1) {
+        document.getElementById('flash-device-yaml').value = flashState.deviceYaml;
+        document.getElementById('flash-secrets-yaml').value = flashState.secretsYaml;
+      } else if (step === 2) {
+        var sshKeyArea = document.getElementById('flash-remote-ssh-key');
+        if (sshKeyArea) sshKeyArea.value = flashState.remoteConfig.ssh_private_key || '';
+      }
       flashBackdrop.classList.remove('hidden');
-      updateFlashJobConsoleOnly();
-      updateFlashMismatchBannerOnly();
+      if (step === 3) {
+        updateFlashJobConsoleOnly();
+      } else if (step === 1) {
+        updateFlashMismatchBannerOnly();
+      }
       bindFlashEvents();
     }
 
     function bindFlashEvents() {
       document.getElementById('flash-modal-close').addEventListener('click', closeFlashModal);
       document.getElementById('flash-close-btn').addEventListener('click', closeFlashModal);
+
+      flashBackdrop.querySelectorAll('button[data-flash-step]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          syncFlashInputsToState();
+          var targetStep = parseInt(btn.getAttribute('data-flash-step') || '1', 10);
+          if (targetStep >= 1 && targetStep <= 3) {
+            flashState.step = targetStep;
+            flashState.errorMsg = '';
+            renderFlashModal();
+            if (flashState.step === 2 && flashState.buildHost === 'remote' && !flashState.remoteProbe) {
+              probeRemoteHostSilently();
+            }
+          }
+        });
+      });
+
+      var prevBtn = document.getElementById('flash-prev-btn');
+      if (prevBtn) {
+        prevBtn.addEventListener('click', function () {
+          syncFlashInputsToState();
+          if (flashState.step > 1) {
+            flashState.step -= 1;
+            flashState.errorMsg = '';
+            renderFlashModal();
+          }
+        });
+      }
+
+      var nextBtn = document.getElementById('flash-next-btn');
+      if (nextBtn) {
+        nextBtn.addEventListener('click', function () {
+          syncFlashInputsToState();
+          if (flashState.step === 1 && !String(flashState.filename || '').trim()) {
+            flashState.errorMsg = 'Enter a Device Filename (e.g. device1.yaml) before continuing.';
+            renderFlashModal();
+            return;
+          }
+          if (flashState.step < 3) {
+            flashState.step += 1;
+            flashState.errorMsg = '';
+            renderFlashModal();
+            if (flashState.step === 2 && flashState.buildHost === 'remote' && !flashState.remoteProbe) {
+              probeRemoteHostSilently();
+            }
+          }
+        });
+      }
+
       var fnInput = document.getElementById('flash-filename-input');
       var ymInput = document.getElementById('flash-device-yaml');
-      if (fnInput) fnInput.addEventListener('input', updateFlashMismatchBannerOnly);
+      if (fnInput) {
+        fnInput.addEventListener('input', function () {
+          flashState.filename = fnInput.value;
+          updateFlashMismatchBannerOnly();
+          updateFlashContextBarOnly();
+        });
+      }
       if (ymInput) {
         ymInput.addEventListener('input', function () {
+          flashState.deviceYaml = ymInput.value;
           flashState.mergeReport = null;
           flashState.showMergeDiff = false;
           updateFlashMismatchBannerOnly();
+          updateFlashContextBarOnly();
+        });
+      }
+
+      var otaInput = document.getElementById('flash-ota-input');
+      if (otaInput) {
+        otaInput.addEventListener('input', function () {
+          flashState.otaTarget = otaInput.value;
+          updateFlashContextBarOnly();
+        });
+      }
+
+      var usbSelect = document.getElementById('flash-usb-select');
+      if (usbSelect) {
+        usbSelect.addEventListener('change', function () {
+          flashState.selectedUsbPort = usbSelect.value;
+          updateFlashContextBarOnly();
         });
       }
 
@@ -3843,6 +4120,7 @@
       });
 
       bindRemoteCardEvents();
+      bindFlashCacheButtons();
 
       flashBackdrop.querySelectorAll('button[data-flash-target-mode]').forEach(function (btn) {
         btn.addEventListener('click', function () {
@@ -3855,6 +4133,24 @@
       var rescanBtn = document.getElementById('flash-rescan-usb-btn');
       if (rescanBtn) {
         rescanBtn.addEventListener('click', rescanUsbPorts);
+      }
+
+      var gotoSecretsBtn = document.getElementById('flash-goto-secrets-btn');
+      if (gotoSecretsBtn) {
+        gotoSecretsBtn.addEventListener('click', function () {
+          syncFlashInputsToState();
+          flashState.step = 1;
+          renderFlashModal();
+        });
+      }
+
+      var gotoHostBtn = document.getElementById('flash-goto-host-btn');
+      if (gotoHostBtn) {
+        gotoHostBtn.addEventListener('click', function () {
+          syncFlashInputsToState();
+          flashState.step = 2;
+          renderFlashModal();
+        });
       }
 
       var tplSelect = document.getElementById('flash-template-select');
@@ -3927,27 +4223,39 @@
         saveYamlBtn.addEventListener('click', saveDeviceYamlFromFlashModal);
       }
 
-      document
-        .getElementById('flash-save-secrets-btn')
-        .addEventListener('click', saveSecretsFromFlashModal);
-      document
-        .getElementById('flash-compile-only-btn')
-        .addEventListener('click', function () {
-          startFlashJob('compile_only');
+      var saveSecretsBtn = document.getElementById('flash-save-secrets-btn');
+      if (saveSecretsBtn) {
+        saveSecretsBtn.addEventListener('click', saveSecretsFromFlashModal);
+      }
+
+      var compileLocalBtn = document.getElementById('flash-compile-local-btn');
+      if (compileLocalBtn) {
+        compileLocalBtn.addEventListener('click', function () {
+          startFlashJob('compile_only', 'local');
         });
-      document
-        .getElementById('flash-upload-only-btn')
-        .addEventListener('click', function () {
+      }
+      var compileRemoteBtn = document.getElementById('flash-compile-remote-btn');
+      if (compileRemoteBtn) {
+        compileRemoteBtn.addEventListener('click', function () {
+          startFlashJob('compile_only', 'remote');
+        });
+      }
+      var uploadOnlyBtn = document.getElementById('flash-upload-only-btn');
+      if (uploadOnlyBtn) {
+        uploadOnlyBtn.addEventListener('click', function () {
           startFlashJob('upload_only');
         });
-      document
-        .getElementById('flash-build-flash-btn')
-        .addEventListener('click', function () {
+      }
+      var buildFlashBtn = document.getElementById('flash-build-flash-btn');
+      if (buildFlashBtn) {
+        buildFlashBtn.addEventListener('click', function () {
           startFlashJob('compile_and_flash');
         });
-      document
-        .getElementById('flash-cancel-btn')
-        .addEventListener('click', cancelActiveFlashJob);
+      }
+      var cancelJobBtn = document.getElementById('flash-cancel-job-btn');
+      if (cancelJobBtn) {
+        cancelJobBtn.addEventListener('click', cancelActiveFlashJob);
+      }
     }
 
     async function openFlashModal(opts) {
@@ -3958,6 +4266,7 @@
       flashState.mergeReport = null;
       flashState.showMergeDiff = false;
       flashState.pendingOtaContext = null;
+      flashState.step = 1;
       if (!opts || !opts.sensor) {
         flashState.targetSensorId = '';
         flashState.targetChip = '';
@@ -3969,6 +4278,9 @@
         applyFlashStateSnapshot(json, false);
         if (opts && opts.sensor) {
           applyFlashSensorTarget(opts);
+        }
+        if (flashState.activeJob && flashState.activeJob.status === 'running') {
+          flashState.step = 3;
         }
         flashState.open = true;
         renderFlashModal();
