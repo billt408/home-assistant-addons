@@ -277,6 +277,8 @@ class MqttIngestorWorker:
         moisture_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/moisture"
         battery_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/battery"
         signal_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/signal"
+        debug_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/debug"
+        status_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/status"
         backoff = 2.0
         while True:
             try:
@@ -294,23 +296,46 @@ class MqttIngestorWorker:
                     self._active_client = client
                     try:
                         await client.subscribe(
-                            [(moisture_filter, 0), (battery_filter, 0), (signal_filter, 0)]
+                            [
+                                (moisture_filter, 0),
+                                (battery_filter, 0),
+                                (signal_filter, 0),
+                                (debug_filter, 0),
+                                (status_filter, 0),
+                            ]
                         )
                         self.coordinator.set_connected(self.provider, True)
                         backoff = 2.0
                         logging.info(
-                            "MQTT_SUBSCRIBED host=%s port=%d topics=%s,%s,%s",
+                            "MQTT_SUBSCRIBED host=%s port=%d topics=%s,%s,%s,%s",
                             _cfg.MQTT_HOST,
                             _cfg.MQTT_PORT,
                             moisture_filter,
                             battery_filter,
                             signal_filter,
+                            debug_filter,
                         )
 
                         async for message in client.messages:
                             try:
+                                topic_str = str(message.topic)
+                                parts = [p for p in topic_str.split("/") if p]
+                                topic_dev = parts[1] if len(parts) >= 2 else ""
+                                topic_kind = parts[-1].lower() if parts else ""
                                 payload_str = message.payload.decode("utf-8", errors="replace")
-                                parsed = self.parse_moisture_payload(str(message.topic), payload_str)
+                                if topic_kind == "debug":
+                                    if topic_dev:
+                                        self.coordinator.record_device_debug_log(topic_dev, payload_str)
+                                    continue
+                                if topic_kind == "status":
+                                    if topic_dev:
+                                        self.coordinator.notify_device_activity(
+                                            topic_dev,
+                                            kind="status",
+                                            meta={"status": payload_str[:120]},
+                                        )
+                                    continue
+                                parsed = self.parse_moisture_payload(topic_str, payload_str)
                                 if parsed is not None:
                                     await self.coordinator.enqueue_mqtt_reading(parsed)
                             except Exception as exc:

@@ -707,6 +707,70 @@ def list_usb_ports() -> list[dict[str, Any]]:
     return ports
 
 
+def get_webserver_credentials() -> tuple[str, str]:
+    """Read raw ESPHome web_server credentials on server only (never return to browser)."""
+    path = ensure_secrets_file()
+    with _SECRETS_LOCK:
+        raw_text = path.read_text(encoding="utf-8-sig") if path.exists() else ""
+    keys = _parse_secret_keys_present(raw_text)
+    username = str(keys.get("webserver_username") or "admin").strip() or "admin"
+    password = str(keys.get("webserver_password") or "")
+    return username, password
+
+
+def get_device_yaml_for_node(device_id: str, chip: str = "") -> dict[str, Any]:
+    """Locate saved YAML for device_id in /data/esphome or synthesize from built-in preset (!secret intact)."""
+    clean_id = str(device_id or "").strip() or "moisture1"
+    saved = list_saved_device_yamls()
+    norm_target = clean_id.lower()
+    norm_alt = norm_target.replace("_", "-")
+
+    for item in saved:
+        fname = str(item.get("filename") or "")
+        stem = Path(fname).stem.lower()
+        content = str(item.get("content") or "")
+        node = extract_yaml_node_name(content, fname).lower()
+        if node in (norm_target, norm_alt) or stem in (norm_target, norm_alt):
+            return {
+                "filename": fname,
+                "matched_saved": True,
+                "source_label": f"Saved ({fname})",
+                "content": content,
+            }
+
+    presets = {p["id"]: p for p in get_builtin_presets()}
+    chip_low = str(chip or "").lower()
+    if norm_target in ("device1", "device-1"):
+        preset = presets["device1_s3"]
+        content = preset["content"]
+    elif "c3" in chip_low or "c3" in norm_target:
+        preset = presets["moisture_c3"]
+        sec_key = re.sub(r"[^a-zA-Z0-9_]", "_", clean_id)
+        content = (
+            preset["content"]
+            .replace("device_name: c3-moisture4", f"device_name: {clean_id.replace('_', '-')}")
+            .replace("!secret c3_moisture4_api_key", f"!secret {sec_key}_api_key")
+            .replace("!secret c3_moisture4_ota_password", f"!secret {sec_key}_ota_password")
+        )
+    else:
+        preset = presets["moisture_s3"]
+        sec_key = re.sub(r"[^a-zA-Z0-9_]", "_", clean_id)
+        content = (
+            preset["content"]
+            .replace("device_name: moisture4", f"device_name: {clean_id.replace('_', '-')}")
+            .replace("!secret moisture4_api_key", f"!secret {sec_key}_api_key")
+            .replace("!secret moisture4_ota_password", f"!secret {sec_key}_ota_password")
+        )
+
+    safe_fname = f"{clean_id.replace(' ', '_')}.yaml"
+    return {
+        "filename": safe_fname,
+        "matched_saved": False,
+        "source_label": f"Template ({preset['filename']})",
+        "content": content,
+    }
+
+
 def get_builtin_presets() -> list[dict[str, str]]:
     prefix = _cfg.MQTT_TOPIC_PREFIX or "tumi"
     tz_name = _cfg.DISPLAY_TZ_NAME or "America/Los_Angeles"
@@ -716,9 +780,66 @@ substitutions:
   device_name: moisture4
   firmware_version: "{default_fw}"
   sleep_minutes: "30"
+  run_duration: 5min
   dry_voltage: "2.45"
   wet_voltage: "1.05"
   battery_divider_installed: "false"  # Set "true" if 2x100kOhm LiPo divider wired to GPIO2 (A1)
+
+globals:
+  - id: moisture_published
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: sleep_allowed
+    type: bool
+    restore_value: no
+    initial_value: "true"
+  - id: diag_sensor_present
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: diag_stable_cnt
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: diag_prev_v
+    type: float
+    restore_value: no
+    initial_value: '-1.0'
+  - id: diag_reason
+    type: std::string
+    restore_value: no
+    initial_value: '"settling_check"'
+
+script:
+  - id: sleep_checker
+    mode: restart
+    then:
+      - if:
+          condition:
+            and:
+              - mqtt.connected:
+              - lambda: 'return id(moisture_published);'
+          then:
+            - if:
+                condition:
+                  lambda: 'return id(sleep_allowed);'
+                then:
+                  - lambda: |-
+                      ESP_LOGI("${{device_name}}", "Sleep allowed, entering deep sleep for ${{sleep_minutes}}min");
+                  - deep_sleep.enter:
+                      id: deep_sleep_control
+                else:
+                  - lambda: |-
+                      ESP_LOGI("${{device_name}}", "Sleep prevented (Keep Awake active), staying awake for maintenance/OTA");
+          else:
+            - delay: 1s
+            - script.execute: sleep_checker
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: {tz_name}
 
 esphome:
   name: "${{device_name}}"
@@ -728,6 +849,7 @@ esphome:
     priority: -100
     then:
       - delay: 500ms
+      - script.execute: sleep_checker
 
 esp32:
   board: seeed_xiao_esp32s3
@@ -764,15 +886,83 @@ web_server:
     username: !secret webserver_username
     password: !secret webserver_password
 
+deep_sleep:
+  id: deep_sleep_control
+  run_duration: ${{run_duration}}
+  sleep_duration: ${{sleep_minutes}}min
+
+button:
+  - platform: restart
+    name: "${{device_name}} Restart"
+    id: node_restart_btn
+    icon: mdi:restart
+
+  - platform: template
+    name: "${{device_name}} Refresh WiFi Signal"
+    id: refresh_wifi_signal_btn
+    icon: mdi:wifi-sync
+    on_press:
+      - component.update: wifi_rssi_dbm
+      - delay: 50ms
+      - if:
+          condition:
+            mqtt.connected:
+          then:
+            - mqtt.publish_json:
+                topic: "{prefix}/${{device_name}}/signal"
+                payload: |-
+                  root["device_id"] = "${{device_name}}";
+                  root["node_name"] = App.get_name().c_str();
+                  root["firmware_version"] = "${{firmware_version}}";
+                  root["chip"] = "XIAO ESP32-S3";
+                  root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
+                  if (id(wifi_ip_addr).has_state()) {{
+                    root["ip_address"] = id(wifi_ip_addr).state;
+                  }}
+                  root["source"] = "button";
+
 mqtt:
   broker: !secret mqtt_broker
   port: !secret mqtt_port
   username: !secret mqtt_username
   password: !secret mqtt_password
+  log_topic: "{prefix}/${{device_name}}/debug"
   on_message:
+    - topic: "{prefix}/${{device_name}}/deep_sleep"
+      payload: "OFF"
+      then:
+        - deep_sleep.prevent: deep_sleep_control
+        - lambda: |-
+            id(sleep_allowed) = false;
+            ESP_LOGI("${{device_name}}", "MQTT: deep sleep prevented (Keep Awake active)");
+    - topic: "{prefix}/${{device_name}}/deep_sleep"
+      payload: "ON"
+      then:
+        - deep_sleep.allow: deep_sleep_control
+        - lambda: |-
+            id(sleep_allowed) = true;
+            ESP_LOGI("${{device_name}}", "MQTT: deep sleep allowed");
+    - topic: "{prefix}/${{device_name}}/sleep_now"
+      payload: "ON"
+      then:
+        - lambda: |-
+            ESP_LOGI("${{device_name}}", "MQTT: sleep_now received, entering deep sleep");
+        - delay: 1500ms
+        - deep_sleep.enter: deep_sleep_control
+    - topic: "{prefix}/${{device_name}}/read_now"
+      then:
+        - component.update: wifi_rssi_dbm
+        - component.update: soil_voltage_v
+    - topic: "{prefix}/${{device_name}}/restart"
+      then:
+        - lambda: |-
+            ESP_LOGI("${{device_name}}", "MQTT: restart command received");
+        - delay: 250ms
+        - button.press: node_restart_btn
     - topic: "{prefix}/${{device_name}}/rssi_request"
       then:
         - component.update: wifi_rssi_dbm
+        - delay: 50ms
         - mqtt.publish_json:
             topic: "{prefix}/${{device_name}}/signal"
             payload: |-
@@ -828,6 +1018,8 @@ sensor:
                 id(moisture_state_text).publish_state("No moisture sensor");
               }}
             }}
+        - wait_until:
+            mqtt.connected:
         - mqtt.publish_json:
             topic: "{prefix}/${{device_name}}/moisture"
             payload: |-
@@ -846,24 +1038,9 @@ sensor:
               if (id(wifi_ip_addr).has_state()) {{
                 root["ip_address"] = id(wifi_ip_addr).state;
               }}
-
-globals:
-  - id: diag_sensor_present
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-  - id: diag_stable_cnt
-    type: int
-    restore_value: no
-    initial_value: '0'
-  - id: diag_prev_v
-    type: float
-    restore_value: no
-    initial_value: '-1.0'
-  - id: diag_reason
-    type: std::string
-    restore_value: no
-    initial_value: '"settling_check"'
+        - lambda: |-
+            id(moisture_published) = true;
+        - script.execute: sleep_checker
 
 text_sensor:
   - platform: wifi_info
@@ -881,11 +1058,73 @@ substitutions:
   device_name: c3-moisture4
   firmware_version: "{default_fw}"
   sleep_minutes: "30"
+  run_duration: 5min
+
+globals:
+  - id: moisture_published
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: sleep_allowed
+    type: bool
+    restore_value: no
+    initial_value: "true"
+  - id: diag_sensor_present
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: diag_stable_cnt
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: diag_prev_v
+    type: float
+    restore_value: no
+    initial_value: '-1.0'
+  - id: diag_reason
+    type: std::string
+    restore_value: no
+    initial_value: '"settling_check"'
+
+script:
+  - id: sleep_checker
+    mode: restart
+    then:
+      - if:
+          condition:
+            and:
+              - mqtt.connected:
+              - lambda: 'return id(moisture_published);'
+          then:
+            - if:
+                condition:
+                  lambda: 'return id(sleep_allowed);'
+                then:
+                  - lambda: |-
+                      ESP_LOGI("${{device_name}}", "Sleep allowed, entering deep sleep for ${{sleep_minutes}}min");
+                  - deep_sleep.enter:
+                      id: deep_sleep_control
+                else:
+                  - lambda: |-
+                      ESP_LOGI("${{device_name}}", "Sleep prevented (Keep Awake active), staying awake for maintenance/OTA");
+          else:
+            - delay: 1s
+            - script.execute: sleep_checker
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: {tz_name}
 
 esphome:
   name: "${{device_name}}"
   friendly_name: "${{device_name}}"
   compile_process_limit: 1
+  on_boot:
+    priority: -100
+    then:
+      - delay: 500ms
+      - script.execute: sleep_checker
 
 esp32:
   board: seeed_xiao_esp32c3
@@ -918,15 +1157,83 @@ web_server:
     username: !secret webserver_username
     password: !secret webserver_password
 
+deep_sleep:
+  id: deep_sleep_control
+  run_duration: ${{run_duration}}
+  sleep_duration: ${{sleep_minutes}}min
+
+button:
+  - platform: restart
+    name: "${{device_name}} Restart"
+    id: node_restart_btn
+    icon: mdi:restart
+
+  - platform: template
+    name: "${{device_name}} Refresh WiFi Signal"
+    id: refresh_wifi_signal_btn
+    icon: mdi:wifi-sync
+    on_press:
+      - component.update: wifi_rssi_dbm
+      - delay: 50ms
+      - if:
+          condition:
+            mqtt.connected:
+          then:
+            - mqtt.publish_json:
+                topic: "{prefix}/${{device_name}}/signal"
+                payload: |-
+                  root["device_id"] = "${{device_name}}";
+                  root["node_name"] = App.get_name().c_str();
+                  root["firmware_version"] = "${{firmware_version}}";
+                  root["chip"] = "XIAO ESP32-C3";
+                  root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
+                  if (id(wifi_ip_addr).has_state()) {{
+                    root["ip_address"] = id(wifi_ip_addr).state;
+                  }}
+                  root["source"] = "button";
+
 mqtt:
   broker: !secret mqtt_broker
   port: !secret mqtt_port
   username: !secret mqtt_username
   password: !secret mqtt_password
+  log_topic: "{prefix}/${{device_name}}/debug"
   on_message:
+    - topic: "{prefix}/${{device_name}}/deep_sleep"
+      payload: "OFF"
+      then:
+        - deep_sleep.prevent: deep_sleep_control
+        - lambda: |-
+            id(sleep_allowed) = false;
+            ESP_LOGI("${{device_name}}", "MQTT: deep sleep prevented (Keep Awake active)");
+    - topic: "{prefix}/${{device_name}}/deep_sleep"
+      payload: "ON"
+      then:
+        - deep_sleep.allow: deep_sleep_control
+        - lambda: |-
+            id(sleep_allowed) = true;
+            ESP_LOGI("${{device_name}}", "MQTT: deep sleep allowed");
+    - topic: "{prefix}/${{device_name}}/sleep_now"
+      payload: "ON"
+      then:
+        - lambda: |-
+            ESP_LOGI("${{device_name}}", "MQTT: sleep_now received, entering deep sleep");
+        - delay: 1500ms
+        - deep_sleep.enter: deep_sleep_control
+    - topic: "{prefix}/${{device_name}}/read_now"
+      then:
+        - component.update: wifi_rssi_dbm
+        - component.update: soil_voltage_v
+    - topic: "{prefix}/${{device_name}}/restart"
+      then:
+        - lambda: |-
+            ESP_LOGI("${{device_name}}", "MQTT: restart command received");
+        - delay: 250ms
+        - button.press: node_restart_btn
     - topic: "{prefix}/${{device_name}}/rssi_request"
       then:
         - component.update: wifi_rssi_dbm
+        - delay: 50ms
         - mqtt.publish_json:
             topic: "{prefix}/${{device_name}}/signal"
             payload: |-
@@ -939,24 +1246,6 @@ mqtt:
                 root["ip_address"] = id(wifi_ip_addr).state;
               }}
               root["source"] = "on_demand";
-
-globals:
-  - id: diag_sensor_present
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-  - id: diag_stable_cnt
-    type: int
-    restore_value: no
-    initial_value: '0'
-  - id: diag_prev_v
-    type: float
-    restore_value: no
-    initial_value: '-1.0'
-  - id: diag_reason
-    type: std::string
-    restore_value: no
-    initial_value: '"settling_check"'
 
 text_sensor:
   - platform: wifi_info
@@ -1008,6 +1297,8 @@ sensor:
                 id(moisture_state_text).publish_state("No moisture sensor");
               }}
             }}
+        - wait_until:
+            mqtt.connected:
         - mqtt.publish_json:
             topic: "{prefix}/${{device_name}}/moisture"
             payload: |-
@@ -1026,6 +1317,9 @@ sensor:
               if (id(wifi_ip_addr).has_state()) {{
                 root["ip_address"] = id(wifi_ip_addr).state;
               }}
+        - lambda: |-
+            id(moisture_published) = true;
+        - script.execute: sleep_checker
 """
 
     device1_yaml = f"""# device1 — XIAO ESP32-S3 + Grove Base + AHT20 + Capacitive Soil + PIR
@@ -1085,15 +1379,57 @@ web_server:
     username: !secret webserver_username
     password: !secret webserver_password
 
+button:
+  - platform: restart
+    name: "${{device_name}} Restart"
+    id: node_restart_btn
+    icon: mdi:restart
+
+  - platform: template
+    name: "${{device_name}} Refresh WiFi Signal"
+    id: refresh_wifi_signal_btn
+    icon: mdi:wifi-sync
+    on_press:
+      - component.update: wifi_rssi_dbm
+      - delay: 50ms
+      - if:
+          condition:
+            mqtt.connected:
+          then:
+            - mqtt.publish_json:
+                topic: "{prefix}/${{device_name}}/signal"
+                payload: |-
+                  root["device_id"] = "${{device_name}}";
+                  root["node_name"] = App.get_name().c_str();
+                  root["firmware_version"] = "${{firmware_version}}";
+                  root["chip"] = "XIAO ESP32-S3";
+                  root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
+                  if (id(wifi_ip_addr).has_state()) {{
+                    root["ip_address"] = id(wifi_ip_addr).state;
+                  }}
+                  root["source"] = "button";
+
 mqtt:
   broker: !secret mqtt_broker
   port: !secret mqtt_port
   username: !secret mqtt_username
   password: !secret mqtt_password
+  log_topic: "{prefix}/${{device_name}}/debug"
   on_message:
+    - topic: "{prefix}/${{device_name}}/read_now"
+      then:
+        - component.update: wifi_rssi_dbm
+        - component.update: soil_voltage_v
+    - topic: "{prefix}/${{device_name}}/restart"
+      then:
+        - lambda: |-
+            ESP_LOGI("${{device_name}}", "MQTT: restart command received");
+        - delay: 250ms
+        - button.press: node_restart_btn
     - topic: "{prefix}/${{device_name}}/rssi_request"
       then:
         - component.update: wifi_rssi_dbm
+        - delay: 50ms
         - mqtt.publish_json:
             topic: "{prefix}/${{device_name}}/signal"
             payload: |-

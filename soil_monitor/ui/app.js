@@ -39,6 +39,84 @@
     '<path d="m6 9 6 6 6-6"></path>' +
     '</svg>';
 
+  var ICON_GLOBE_SM =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<circle cx="12" cy="12" r="10"></circle>' +
+    '<path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"></path>' +
+    '<path d="M2 12h20"></path>' +
+    '</svg>';
+
+  var ICON_TERM_SM =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<rect width="18" height="18" x="3" y="3" rx="2"></rect>' +
+    '<path d="m8 9 3 3-3 3"></path>' +
+    '<path d="M13 15h3"></path>' +
+    '</svg>';
+
+  var ICON_PULSE_SM =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2"></path>' +
+    '</svg>';
+
+  var ICON_WIFI_SM =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M12 20h.01"></path>' +
+    '<path d="M5 12.859a10 10 0 0 1 14 0"></path>' +
+    '<path d="M8.5 16.429a5 5 0 0 1 7 0"></path>' +
+    '</svg>';
+
+  var ICON_RESTART_SM =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"></path>' +
+    '<path d="M3 3v5h5"></path>' +
+    '</svg>';
+
+  var ICON_SUN_SM =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<circle cx="12" cy="12" r="4"></circle>' +
+    '<path d="M12 2v2"></path><path d="M12 20v2"></path>' +
+    '<path d="m4.93 4.93 1.41 1.41"></path><path d="m17.66 17.66 1.41 1.41"></path>' +
+    '<path d="M2 12h2"></path><path d="M20 12h2"></path>' +
+    '</svg>';
+
+  var ICON_MOON_SM =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>' +
+    '</svg>';
+
+  var ICON_SLIDERS_SM =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<line x1="4" x2="20" y1="9" y2="9"></line>' +
+    '<line x1="4" x2="20" y1="15" y2="15"></line>' +
+    '<line x1="10" x2="8" y1="3" y2="21"></line>' +
+    '<line x1="16" x2="14" y1="3" y2="21"></line>' +
+    '</svg>';
+
+  var ICON_PAUSE_SM =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<rect x="6" y="4" width="4" height="16" rx="1"></rect>' +
+    '<rect x="14" y="4" width="4" height="16" rx="1"></rect>' +
+    '</svg>';
+
+  var ICON_PLAY_SM =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<polygon points="6 3 20 12 6 21 6 3"></polygon>' +
+    '</svg>';
+
+  var ICON_BELL_OFF_SM =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"></path>' +
+    '<path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"></path>' +
+    '<path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"></path>' +
+    '<path d="m2 2 20 20"></path>' +
+    '</svg>';
+
+  var ICON_FILE_SM =
+    '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"></path>' +
+    '<polyline points="14 2 14 8 20 8"></polyline>' +
+    '</svg>';
+
   var appState = {
     data: null,
     history: {},
@@ -422,9 +500,176 @@
     }
   }
 
-  async function handleCheckSensorRssi(deviceId) {
+  function getSensorRowById(deviceId) {
+    var list = (appState.data && appState.data.sensors) || [];
+    return list.find(function (r) {
+      return r.device_id === deviceId;
+    }) || { device_id: deviceId, friendly_name: deviceId, sleep_minutes: 30 };
+  }
+
+  async function executeWithWakeWait(sensor, actionLabel, asyncAttemptFn, onSuccessFn) {
+    try {
+      var res = await asyncAttemptFn();
+      if (res && (res.status === 'sleeping' || res.status === 'timeout')) {
+        modals.openWakeWaitModal({
+          sensor: sensor,
+          actionLabel: actionLabel,
+          sleepMinutes: res.sleep_minutes || sensor.sleep_minutes,
+          lastContactTs: res.last_contact_ts || sensor.last_ts || sensor.last_rssi_ts,
+          estWakeTs: res.estimated_next_wake_ts,
+          sinceTs: Math.floor(Date.now() / 1000) - 2,
+          onResume: function () {
+            executeWithWakeWait(sensor, actionLabel, asyncAttemptFn, onSuccessFn);
+          },
+        });
+        return;
+      }
+      if (res && res.status === 'error') {
+        throw new Error(res.message || actionLabel + ' failed');
+      }
+      if (typeof onSuccessFn === 'function') {
+        onSuccessFn(res);
+      }
+    } catch (err) {
+      notify('err', (err && err.message) ? err.message : (actionLabel + ' failed'));
+    }
+  }
+
+  async function handleOpenDeviceUrl(row) {
+    notify('ok', 'Checking ' + row.device_id + ' web console...');
+    await executeWithWakeWait(
+      row,
+      'Open Device Web UI',
+      async function () {
+        var r = await fetch('api/sensors/' + encodeURIComponent(row.device_id) + '/probe');
+        var j = await r.json();
+        if (!r.ok) throw new Error(j.message || 'Probe failed');
+        if (!j.online) {
+          return {
+            status: 'sleeping',
+            sleep_minutes: j.sleep_minutes,
+            last_contact_ts: j.last_contact_ts,
+            estimated_next_wake_ts: j.estimated_next_wake_ts,
+          };
+        }
+        return { status: 'ok', probe: j };
+      },
+      function () {
+        modals.openDeviceWebModal(row);
+      }
+    );
+  }
+
+  async function handleRestartDevice(row) {
+    await executeWithWakeWait(
+      row,
+      'Restart ESP32',
+      async function () {
+        var r = await fetch('api/sensors/' + encodeURIComponent(row.device_id) + '/restart', {
+          method: 'POST',
+        });
+        var j = await r.json();
+        if (!r.ok && j.status !== 'sleeping') {
+          throw new Error(j.message || 'Restart command failed');
+        }
+        return j;
+      },
+      function (j) {
+        notify('ok', (j && j.message) || ('Restart triggered on ' + row.device_id));
+        fetchAll();
+      }
+    );
+  }
+
+  async function handleForceReading(row, onCapturedCb) {
+    notify('ok', 'Requesting live sample from ' + row.device_id + '...');
+    await executeWithWakeWait(
+      row,
+      'Force Reading',
+      async function () {
+        var r = await fetch('api/sensors/' + encodeURIComponent(row.device_id) + '/read-now', {
+          method: 'POST',
+        });
+        var j = await r.json();
+        if (!r.ok && j.status !== 'sleeping') {
+          throw new Error(j.message || 'Force reading failed');
+        }
+        return j;
+      },
+      function (j) {
+        var rd = (j && j.reading) || {};
+        var vStr = rd.voltage != null ? Number(rd.voltage).toFixed(3) + 'V' : '--';
+        var pStr = rd.moisture_pct != null ? Number(rd.moisture_pct).toFixed(1) + '%' : '--';
+        notify('ok', row.device_id + ' live sample: ' + vStr + ' (' + pStr + ')');
+        fetchAll();
+        if (typeof onCapturedCb === 'function') onCapturedCb(rd);
+      }
+    );
+  }
+
+  async function handleToggleKeepAwake(row) {
+    var nextHold = !row.keep_awake;
+    try {
+      var res = await fetch('api/sensors/' + encodeURIComponent(row.device_id) + '/keep-awake', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keep_awake: nextHold }),
+      });
+      var json = await res.json();
+      if (!res.ok) throw new Error(json.message || 'Failed to update keep-awake mode');
+      notify(
+        'ok',
+        nextHold
+          ? 'Keep Awake enabled (retained deep_sleep=OFF) for ' + row.device_id
+          : 'Keep Awake cleared (retained deep_sleep=ON) for ' + row.device_id
+      );
+      fetchAll();
+    } catch (err) {
+      notify('err', err && err.message ? err.message : 'Keep Awake update failed');
+    }
+  }
+
+  async function handleSleepNow(row) {
+    try {
+      var res = await fetch('api/sensors/' + encodeURIComponent(row.device_id) + '/sleep-now', {
+        method: 'POST',
+      });
+      var json = await res.json();
+      if (!res.ok) throw new Error(json.message || 'Sleep Now failed');
+      notify('ok', json.message || ('Sent sleep_now to ' + row.device_id));
+      fetchAll();
+    } catch (err) {
+      notify('err', err && err.message ? err.message : 'Sleep Now failed');
+    }
+  }
+
+  async function handleToggleActive(row) {
+    var nextActive = !row.active;
+    try {
+      var res = await fetch('api/sensors/' + encodeURIComponent(row.device_id) + '/active', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ active: nextActive }),
+      });
+      var json = await res.json();
+      if (!res.ok) throw new Error(json.message || 'Failed to toggle monitoring');
+      notify(
+        'ok',
+        nextActive
+          ? 'Resumed monitoring for ' + row.device_id
+          : 'Paused monitoring (watchdog & SMS silenced) for ' + row.device_id
+      );
+      fetchAll();
+    } catch (err) {
+      notify('err', err && err.message ? err.message : 'Toggle monitoring failed');
+    }
+  }
+
+  async function handleCheckSensorRssi(deviceId, allowWakeWait) {
+    if (allowWakeWait === undefined) allowWakeWait = true;
     appState.checkingRssiId = deviceId;
     renderFleetTable();
+    var timedOutMeta = null;
     try {
       var res = await fetch('api/sensors/' + encodeURIComponent(deviceId) + '/rssi-check', {
         method: 'POST',
@@ -446,6 +691,8 @@
         }
         notify('ok', deviceId + ' Wi-Fi signal: ' + json.rssi_dbm + ' dBm');
         fetchAll();
+      } else if (allowWakeWait) {
+        timedOutMeta = json;
       } else {
         notify('err', json.message || 'No immediate reply from ' + deviceId + ' (node may be sleeping)');
       }
@@ -454,6 +701,21 @@
     } finally {
       appState.checkingRssiId = null;
       renderFleetTable();
+    }
+
+    if (timedOutMeta) {
+      var rowObj = getSensorRowById(deviceId);
+      modals.openWakeWaitModal({
+        sensor: rowObj,
+        actionLabel: 'Check Signal (Wi-Fi RSSI)',
+        sleepMinutes: timedOutMeta.sleep_minutes || rowObj.sleep_minutes,
+        lastContactTs: timedOutMeta.last_contact_ts || rowObj.last_ts || rowObj.last_rssi_ts,
+        estWakeTs: timedOutMeta.estimated_next_wake_ts,
+        sinceTs: Math.floor(Date.now() / 1000) - 2,
+        onResume: function () {
+          handleCheckSensorRssi(deviceId, true);
+        },
+      });
     }
   }
 
@@ -958,6 +1220,12 @@
           '  <td>' +
           '    <div class="font-medium text-slate-900">' +
           escapeHtml(s.friendly_name) +
+          (s.keep_awake
+            ? '<span class="badge-keep-awake" title="Retained deep_sleep=OFF maintenance hold active">Awake Hold</span>'
+            : '') +
+          (!s.active
+            ? '<span class="badge-paused" title="Monitoring paused — watchdog &amp; SMS alerts silenced">Paused</span>'
+            : '') +
           '</div>' +
           '    <div class="node-sub font-mono">' +
           escapeHtml(s.device_id + ' · ' + s.zone + ' · ' + s.chip) +
@@ -1208,6 +1476,55 @@
     anchorBtn.setAttribute('aria-expanded', 'true');
 
     portal.innerHTML =
+      '<div class="actions-menu-group-label">Live Device</div>' +
+      '<button type="button" data-portal-action="open-url" class="actions-menu-item" role="menuitem">' +
+      ICON_GLOBE_SM +
+      '<span>Open URL (Web UI)</span></button>' +
+      '<button type="button" data-portal-action="system-log" class="actions-menu-item" role="menuitem">' +
+      ICON_TERM_SM +
+      '<span>System Log (ESP32)</span></button>' +
+      '<button type="button" data-portal-action="read-now" class="actions-menu-item" role="menuitem">' +
+      ICON_PULSE_SM +
+      '<span>Force Reading</span></button>' +
+      '<button type="button" data-portal-action="check-rssi" class="actions-menu-item" role="menuitem">' +
+      ICON_WIFI_SM +
+      '<span>Check Signal</span></button>' +
+      '<button type="button" data-portal-action="restart" class="actions-menu-item is-warn" role="menuitem">' +
+      ICON_RESTART_SM +
+      '<span>Restart ESP32</span></button>' +
+      '<div class="actions-menu-sep"></div>' +
+      '<div class="actions-menu-group-label">Power &amp; Sleep</div>' +
+      '<button type="button" data-portal-action="keep-awake" class="actions-menu-item' +
+      (row.keep_awake ? ' is-active-hold' : '') +
+      '" role="menuitem">' +
+      ICON_SUN_SM +
+      '<span>' +
+      (row.keep_awake ? 'Keep Awake: ON (Disable)' : 'Keep Awake (Hold)') +
+      '</span></button>' +
+      '<button type="button" data-portal-action="sleep-now" class="actions-menu-item" role="menuitem">' +
+      ICON_MOON_SM +
+      '<span>Sleep Now</span></button>' +
+      '<div class="actions-menu-sep"></div>' +
+      '<div class="actions-menu-group-label">Monitor &amp; Config</div>' +
+      '<button type="button" data-portal-action="app-log" class="actions-menu-item" role="menuitem">' +
+      ICON_TERM_SM +
+      '<span>App Log (Node)</span></button>' +
+      '<button type="button" data-portal-action="calibrate" class="actions-menu-item" role="menuitem">' +
+      ICON_SLIDERS_SM +
+      '<span>Capture Calibration Point</span></button>' +
+      '<button type="button" data-portal-action="toggle-active" class="actions-menu-item" role="menuitem">' +
+      (row.active ? ICON_PAUSE_SM : ICON_PLAY_SM) +
+      '<span>' +
+      (row.active ? 'Pause Monitoring' : 'Resume Monitoring') +
+      '</span></button>' +
+      '<button type="button" data-portal-action="reset-cooldown" class="actions-menu-item" role="menuitem">' +
+      ICON_BELL_OFF_SM +
+      '<span>Reset Alert Cooldowns</span></button>' +
+      '<button type="button" data-portal-action="view-yaml" class="actions-menu-item" role="menuitem">' +
+      ICON_FILE_SM +
+      '<span>View / Download YAML</span></button>' +
+      '<div class="actions-menu-sep"></div>' +
+      '<div class="actions-menu-group-label">Lifecycle</div>' +
       '<button type="button" data-portal-action="flash" class="actions-menu-item is-flash" role="menuitem">' +
       ICON_ZAP_SM +
       '<span>Flash Firmware</span></button>' +
@@ -1227,12 +1544,64 @@
     var left = Math.max(8, Math.min(global.innerWidth - menuRect.width - 8, btnRect.right - menuRect.width));
     var top = btnRect.bottom + 4;
     if (top + menuRect.height > global.innerHeight - 8) {
-      top = Math.max(8, btnRect.top - menuRect.height - 4);
+      top = Math.max(8, global.innerHeight - menuRect.height - 8);
     }
     portal.style.left = Math.round(left) + 'px';
     portal.style.top = Math.round(top) + 'px';
     portal.style.visibility = 'visible';
 
+    portal.querySelector('[data-portal-action="open-url"]').addEventListener('click', function () {
+      closeActionsMenu();
+      handleOpenDeviceUrl(row);
+    });
+    portal.querySelector('[data-portal-action="system-log"]').addEventListener('click', function () {
+      closeActionsMenu();
+      modals.openSystemLogsModal(row);
+    });
+    portal.querySelector('[data-portal-action="read-now"]').addEventListener('click', function () {
+      closeActionsMenu();
+      handleForceReading(row);
+    });
+    portal.querySelector('[data-portal-action="check-rssi"]').addEventListener('click', function () {
+      closeActionsMenu();
+      handleCheckSensorRssi(row.device_id, true);
+    });
+    portal.querySelector('[data-portal-action="restart"]').addEventListener('click', function () {
+      closeActionsMenu();
+      handleRestartDevice(row);
+    });
+    portal.querySelector('[data-portal-action="keep-awake"]').addEventListener('click', function () {
+      closeActionsMenu();
+      handleToggleKeepAwake(row);
+    });
+    portal.querySelector('[data-portal-action="sleep-now"]').addEventListener('click', function () {
+      closeActionsMenu();
+      handleSleepNow(row);
+    });
+    portal.querySelector('[data-portal-action="app-log"]').addEventListener('click', function () {
+      closeActionsMenu();
+      modals.openAppLogsModal(row.device_id);
+    });
+    portal.querySelector('[data-portal-action="calibrate"]').addEventListener('click', function () {
+      closeActionsMenu();
+      modals.openCalibrateModal(row, function (sensorObj, onVoltCb) {
+        handleForceReading(sensorObj, onVoltCb);
+      });
+    });
+    portal.querySelector('[data-portal-action="toggle-active"]').addEventListener('click', function () {
+      closeActionsMenu();
+      handleToggleActive(row);
+    });
+    portal.querySelector('[data-portal-action="reset-cooldown"]').addEventListener('click', function () {
+      closeActionsMenu();
+      handleResetSensorCooldown(row.device_id, 'all');
+    });
+    portal.querySelector('[data-portal-action="view-yaml"]').addEventListener('click', function () {
+      closeActionsMenu();
+      modals.openYamlViewerModal(row, function (opts) {
+        modals.openFlashModal(opts);
+      });
+    });
     portal.querySelector('[data-portal-action="flash"]').addEventListener('click', function () {
       closeActionsMenu();
       modals.openFlashModal({ sensor: row });
@@ -1298,6 +1667,13 @@
       closeTopActionMenu();
       modals.openAlertLogsModal();
     });
+    var appLogBtn = document.getElementById('btn-app-log');
+    if (appLogBtn) {
+      appLogBtn.addEventListener('click', function () {
+        closeTopActionMenu();
+        modals.openAppLogsModal('ALL');
+      });
+    }
     document.getElementById('btn-flash-firmware').addEventListener('click', function () {
       closeTopActionMenu();
       modals.openFlashModal();

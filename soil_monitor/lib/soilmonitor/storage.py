@@ -262,6 +262,7 @@ class SoilStorage:
                     battery_alert_pct REAL NOT NULL DEFAULT 20.0,
                     sleep_minutes INTEGER NOT NULL DEFAULT 30,
                     active INTEGER NOT NULL DEFAULT 1,
+                    keep_awake INTEGER NOT NULL DEFAULT 0,
                     sensor_mode TEXT NOT NULL DEFAULT 'auto',
                     notes TEXT NOT NULL DEFAULT '',
                     last_dry_sms_ts INTEGER NOT NULL DEFAULT 0,
@@ -314,6 +315,8 @@ class SoilStorage:
                 cur.execute("ALTER TABLE sensors ADD COLUMN battery_sms_cooldown_ts INTEGER NOT NULL DEFAULT 0;")
             if "battery_sms_armed" not in cols:
                 cur.execute("ALTER TABLE sensors ADD COLUMN battery_sms_armed INTEGER NOT NULL DEFAULT 1;")
+            if "keep_awake" not in cols:
+                cur.execute("ALTER TABLE sensors ADD COLUMN keep_awake INTEGER NOT NULL DEFAULT 0;")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS readings (
@@ -536,7 +539,7 @@ class SoilStorage:
 
         with self._lock:
             existing = self._conn.execute(
-                "SELECT created_ts, ip_address, node_name, firmware_version FROM sensors WHERE device_id = ?",
+                "SELECT created_ts, keep_awake, ip_address, node_name, firmware_version FROM sensors WHERE device_id = ?",
                 (device_id,),
             ).fetchone()
             unreg = self._conn.execute(
@@ -544,6 +547,11 @@ class SoilStorage:
                 (device_id,),
             ).fetchone()
             created_ts = int(existing["created_ts"]) if existing else now_ts
+            keep_awake = (
+                (1 if bool(payload.get("keep_awake")) else 0)
+                if "keep_awake" in payload
+                else (int(existing["keep_awake"]) if existing and "keep_awake" in existing.keys() else 0)
+            )
             if "ip_address" in payload:
                 raw_ip = str(payload.get("ip_address") or "").strip()[:64]
                 eff_ip: Optional[str] = raw_ip or None
@@ -572,9 +580,9 @@ class SoilStorage:
                 """
                 INSERT INTO sensors (
                     device_id, friendly_name, zone, chip, dry_v, wet_v,
-                    dry_alert_pct, battery_alert_pct, sleep_minutes, active, sensor_mode, notes,
+                    dry_alert_pct, battery_alert_pct, sleep_minutes, active, keep_awake, sensor_mode, notes,
                     ip_address, node_name, firmware_version, created_ts, updated_ts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(device_id) DO UPDATE SET
                     friendly_name = excluded.friendly_name,
                     zone = excluded.zone,
@@ -585,6 +593,7 @@ class SoilStorage:
                     battery_alert_pct = excluded.battery_alert_pct,
                     sleep_minutes = excluded.sleep_minutes,
                     active = excluded.active,
+                    keep_awake = excluded.keep_awake,
                     sensor_mode = excluded.sensor_mode,
                     notes = excluded.notes,
                     ip_address = excluded.ip_address,
@@ -594,7 +603,7 @@ class SoilStorage:
                 """,
                 (
                     device_id, friendly_name, zone, chip, dry_v, wet_v,
-                    dry_alert_pct, battery_alert_pct, sleep_minutes, active, sensor_mode, notes,
+                    dry_alert_pct, battery_alert_pct, sleep_minutes, active, keep_awake, sensor_mode, notes,
                     eff_ip, eff_nn, eff_fw, created_ts, now_ts,
                 ),
             )
@@ -603,6 +612,99 @@ class SoilStorage:
             )
             self._conn.commit()
         return self.get_sensor(device_id) or {}
+
+    def set_sensor_keep_awake(self, device_id: str, keep_awake: bool) -> Optional[dict[str, Any]]:
+        clean = str(device_id or "").strip()
+        if not clean:
+            return None
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE sensors SET keep_awake = ?, updated_ts = ? WHERE device_id = ?;",
+                (1 if keep_awake else 0, int(time.time()), clean),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+        return self.get_sensor(clean)
+
+    def set_sensor_active(self, device_id: str, active: bool) -> Optional[dict[str, Any]]:
+        clean = str(device_id or "").strip()
+        if not clean:
+            return None
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE sensors SET active = ?, updated_ts = ? WHERE device_id = ?;",
+                (1 if active else 0, int(time.time()), clean),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+        return self.get_sensor(clean)
+
+    def calibrate_sensor_point(
+        self,
+        device_id: str,
+        target: str,
+        voltage: Optional[float] = None,
+    ) -> dict[str, Any]:
+        clean = str(device_id or "").strip()
+        clean_target = str(target or "").strip().lower()
+        if clean_target not in ("dry", "wet"):
+            raise ValueError("target must be 'dry' or 'wet'")
+        with self._lock:
+            sensor = self._conn.execute(
+                "SELECT * FROM sensors WHERE device_id = ?;", (clean,)
+            ).fetchone()
+            if sensor is None:
+                raise KeyError("Sensor not found.")
+            captured_v: Optional[float] = None
+            if voltage is not None:
+                captured_v = round(float(voltage), 3)
+            else:
+                r = self._conn.execute(
+                    """
+                    SELECT voltage FROM readings
+                    WHERE device_id = ? AND voltage IS NOT NULL
+                    ORDER BY ts DESC, id DESC LIMIT 1;
+                    """,
+                    (clean,),
+                ).fetchone()
+                if r is not None and r["voltage"] is not None:
+                    captured_v = round(float(r["voltage"]), 3)
+            if captured_v is None or math.isnan(captured_v):
+                raise ValueError("No moisture voltage reading available to capture.")
+            if captured_v < 0.05 or captured_v > 4.5:
+                raise ValueError(f"Voltage {captured_v:.3f}V is outside valid calibration range (0.05V - 4.50V).")
+
+            dry_v = float(sensor["dry_v"])
+            wet_v = float(sensor["wet_v"])
+            if clean_target == "dry":
+                if captured_v <= wet_v + 0.05:
+                    raise ValueError(
+                        f"Dry V ({captured_v:.3f}V) must be at least 0.05V higher than Wet V ({wet_v:.3f}V)."
+                    )
+                dry_v = captured_v
+            else:
+                if dry_v <= captured_v + 0.05:
+                    raise ValueError(
+                        f"Wet V ({captured_v:.3f}V) must be at least 0.05V lower than Dry V ({dry_v:.3f}V)."
+                    )
+                wet_v = captured_v
+
+            self._conn.execute(
+                "UPDATE sensors SET dry_v = ?, wet_v = ?, updated_ts = ? WHERE device_id = ?;",
+                (round(dry_v, 3), round(wet_v, 3), int(time.time()), clean),
+            )
+            self._conn.commit()
+        updated = self.get_sensor(clean) or {}
+        return {
+            "device_id": clean,
+            "target": clean_target,
+            "captured_voltage": captured_v,
+            "dry_v": round(dry_v, 3),
+            "wet_v": round(wet_v, 3),
+            "sensor": updated,
+        }
 
     def delete_sensor(self, device_id: str, purge_history: bool = False) -> bool:
         clean = str(device_id or "").strip()

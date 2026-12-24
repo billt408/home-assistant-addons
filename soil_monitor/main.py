@@ -83,6 +83,10 @@ async def run_engine(port_override: int | None = None, ini_override: str | None 
     if port_override is not None:
         _cfg.DASHBOARD_PORT = int(port_override)
 
+    storage = SoilStorage(_cfg.DB_PATH)
+    executor = ProcessPoolExecutor(max_workers=_cfg.ANALYTICS_MAX_WORKERS) if _cfg.ANALYTICS_ENABLED else None
+    coordinator = SoilCoordinator(storage, RUN_ID, executor=executor)
+    coordinator.app_log_handler.install_on_root()
     logging.info(
         "STARTUP version=%s run_id=%s parms=%s mqtt=%s:%d prefix=%s web_port=%d workers=%d",
         _cfg.APP_VERSION,
@@ -94,10 +98,6 @@ async def run_engine(port_override: int | None = None, ini_override: str | None 
         _cfg.DASHBOARD_PORT,
         _cfg.ANALYTICS_MAX_WORKERS,
     )
-
-    storage = SoilStorage(_cfg.DB_PATH)
-    executor = ProcessPoolExecutor(max_workers=_cfg.ANALYTICS_MAX_WORKERS) if _cfg.ANALYTICS_ENABLED else None
-    coordinator = SoilCoordinator(storage, RUN_ID, executor=executor)
 
     sms_worker = SmsAlerterWorker(coordinator)
     coordinator.attach_sms_worker(sms_worker)

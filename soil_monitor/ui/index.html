@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Sensor Monitor — Home Assistant</title>
-    <link rel="stylesheet" href="./styles.css?v=0.1.100" />
+    <link rel="stylesheet" href="./styles.css?v=0.1.101" />
   </head>
   <body class="app-body">
     <div class="app-shell">
@@ -95,6 +95,14 @@
                     <path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"></path>
                   </svg>
                   <span id="btn-alert-log-label">Alert Log</span>
+                </button>
+                <button type="button" id="btn-app-log" class="actions-menu-item" role="menuitem">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect width="18" height="18" x="3" y="3" rx="2"></rect>
+                    <path d="m8 9 3 3-3 3"></path>
+                    <path d="M13 15h3"></path>
+                  </svg>
+                  <span>App Log</span>
                 </button>
                 <div class="actions-menu-sep"></div>
                 <button type="button" id="btn-action-parms" class="actions-menu-item" role="menuitem">
@@ -429,12 +437,18 @@
       <div id="docs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="docs-modal-title"></div>
       <div id="sms-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sms-modal-title"></div>
       <div id="alert-logs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="alert-logs-modal-title"></div>
+      <div id="app-logs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="app-logs-modal-title"></div>
+      <div id="system-logs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="system-logs-modal-title"></div>
+      <div id="wake-wait-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="wake-wait-modal-title"></div>
+      <div id="yaml-viewer-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="yaml-viewer-modal-title"></div>
+      <div id="calibrate-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="calibrate-modal-title"></div>
+      <div id="device-web-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="device-web-modal-title"></div>
       <div id="flash-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="flash-modal-title"></div>
       <div id="fleet-actions-portal" class="actions-menu hidden" role="menu" aria-label="Sensor actions"></div>
     </div>
 
-    <script src="./charts.js?v=0.1.100"></script>
-    <script src="./modals.js?v=0.1.100"></script>
-    <script src="./app.js?v=0.1.100"></script>
+    <script src="./charts.js?v=0.1.101"></script>
+    <script src="./modals.js?v=0.1.101"></script>
+    <script src="./app.js?v=0.1.101"></script>
   </body>
 </html>

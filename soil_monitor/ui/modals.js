@@ -89,6 +89,12 @@
     var docsBackdrop = document.getElementById('docs-modal-backdrop');
     var smsBackdrop = document.getElementById('sms-modal-backdrop');
     var logsBackdrop = document.getElementById('alert-logs-modal-backdrop');
+    var appLogsBackdrop = document.getElementById('app-logs-modal-backdrop');
+    var sysLogsBackdrop = document.getElementById('system-logs-modal-backdrop');
+    var wakeWaitBackdrop = document.getElementById('wake-wait-modal-backdrop');
+    var yamlViewerBackdrop = document.getElementById('yaml-viewer-modal-backdrop');
+    var calibrateBackdrop = document.getElementById('calibrate-modal-backdrop');
+    var deviceWebBackdrop = document.getElementById('device-web-modal-backdrop');
     var flashBackdrop = document.getElementById('flash-modal-backdrop');
 
     var sensorNotesCarry = '';
@@ -3385,12 +3391,731 @@
       }
     }
 
+    // ------------------------------------------------------------------
+    // 7. Cancelable Wake-Wait Spinner Dialog (auto-resumes on wake)
+    // ------------------------------------------------------------------
+    var wakeWaitTimer = null;
+    var wakePollTimer = null;
+    var wakeActiveToken = 0;
+
+    function formatDurationMmSs(seconds) {
+      var s = Math.max(0, Math.floor(seconds));
+      var mins = Math.floor(s / 60);
+      var rem = s % 60;
+      return (mins < 10 ? '0' : '') + mins + ':' + (rem < 10 ? '0' : '') + rem;
+    }
+
+    function formatRelativeSpan(seconds) {
+      var abs = Math.max(0, Math.round(Math.abs(seconds)));
+      if (abs < 60) return abs + 's';
+      var m = Math.floor(abs / 60);
+      var s = abs % 60;
+      if (m < 60) return m + 'm ' + s + 's';
+      var h = Math.floor(m / 60);
+      return h + 'h ' + (m % 60) + 'm';
+    }
+
+    function closeWakeWaitModal() {
+      wakeActiveToken += 1;
+      if (wakeWaitTimer) {
+        global.clearInterval(wakeWaitTimer);
+        wakeWaitTimer = null;
+      }
+      if (wakePollTimer) {
+        global.clearInterval(wakePollTimer);
+        wakePollTimer = null;
+      }
+      if (wakeWaitBackdrop) {
+        wakeWaitBackdrop.classList.add('hidden');
+        wakeWaitBackdrop.innerHTML = '';
+      }
+    }
+
+    function openWakeWaitModal(opts) {
+      closeWakeWaitModal();
+      if (!wakeWaitBackdrop || !opts || !opts.sensor) return;
+      var myToken = ++wakeActiveToken;
+      var s = opts.sensor;
+      var devId = s.device_id;
+      var actionLabel = opts.actionLabel || 'Action';
+      var sleepMinutes = Number(opts.sleepMinutes || s.sleep_minutes || 30);
+      var lastContactTs = opts.lastContactTs || s.last_ts || s.last_rssi_ts || null;
+      var estWakeTs = opts.estWakeTs || (lastContactTs ? lastContactTs + sleepMinutes * 60 : null);
+      var sinceTs = Number(opts.sinceTs || Math.floor(Date.now() / 1000) - 2);
+      var startedAtMs = Date.now();
+      var st = deps.getState();
+      var tz = st ? st.timezone : undefined;
+      var keepAwakeQueued = !!s.keep_awake;
+
+      function updateDynamicClocks() {
+        var elapsedEl = document.getElementById('wake-wait-elapsed');
+        var lastAgeEl = document.getElementById('wake-wait-last-age');
+        var estCountdownEl = document.getElementById('wake-wait-est-countdown');
+        var nowSec = Math.floor(Date.now() / 1000);
+        if (elapsedEl) {
+          elapsedEl.textContent = formatDurationMmSs((Date.now() - startedAtMs) / 1000);
+        }
+        if (lastAgeEl) {
+          lastAgeEl.textContent = lastContactTs ? formatRelativeSpan(nowSec - lastContactTs) + ' ago' : 'Never seen';
+        }
+        if (estCountdownEl) {
+          if (!estWakeTs) {
+            estCountdownEl.textContent = 'Waiting for first check-in';
+          } else {
+            var diff = estWakeTs - nowSec;
+            if (diff > 0) {
+              estCountdownEl.textContent = 'in ~' + formatRelativeSpan(diff);
+              estCountdownEl.className = 'text-xs font-mono text-cyan-700';
+            } else {
+              estCountdownEl.textContent = 'Due now (+' + formatRelativeSpan(-diff) + ' past window)';
+              estCountdownEl.className = 'text-xs font-mono text-amber-700 font-semibold';
+            }
+          }
+        }
+      }
+
+      var lastContactStr = lastContactTs ? formatClock(lastContactTs, tz, true) : 'Never';
+      var estWakeStr = estWakeTs ? formatClock(estWakeTs, tz, true) : 'Unknown (no baseline)';
+
+      wakeWaitBackdrop.innerHTML =
+        '<div class="modal-panel modal-lg">' +
+        '  <div class="modal-header">' +
+        '    <div>' +
+        '      <h3 id="wake-wait-modal-title" class="modal-title">' +
+        '        Waiting for ' + escapeHtml(s.friendly_name || devId) +
+        '      </h3>' +
+        '      <p class="modal-sub font-mono">' + escapeHtml(devId) + ' · Pending: ' + escapeHtml(actionLabel) + '</p>' +
+        '    </div>' +
+        '    <button type="button" id="wake-wait-close" class="modal-close-btn">' + ICON_X + '</button>' +
+        '  </div>' +
+        '  <div class="wake-wait-hero">' +
+        '    <div class="wake-spinner-ring" aria-hidden="true"></div>' +
+        '    <div style="flex:1;min-width:0;">' +
+        '      <div class="text-sm font-semibold text-slate-900">Node is not responding (possibly in deep sleep)</div>' +
+        '      <div class="text-xs text-slate-600" style="margin-top:2px;">Listening for MQTT check-in or ESPHome HTTP port 80. <strong>' + escapeHtml(actionLabel) + '</strong> will resume automatically when it wakes.</div>' +
+        '    </div>' +
+        '    <div style="text-align:right;flex-shrink:0;">' +
+        '      <div class="text-xs text-slate-500">Spinning</div>' +
+        '      <div id="wake-wait-elapsed" class="font-mono font-bold text-slate-900" style="font-size:18px;">00:00</div>' +
+        '    </div>' +
+        '  </div>' +
+        '  <div class="wake-wait-stats-grid">' +
+        '    <div class="wake-stat-card">' +
+        '      <div class="wake-stat-label">Configured Sleep Window</div>' +
+        '      <div class="wake-stat-val">' + escapeHtml(sleepMinutes) + ' min</div>' +
+        '      <div class="text-xs text-slate-500">Per node sleep cadence</div>' +
+        '    </div>' +
+        '    <div class="wake-stat-card">' +
+        '      <div class="wake-stat-label">Last Contact</div>' +
+        '      <div class="wake-stat-val" style="font-size:12px;">' + escapeHtml(lastContactStr) + '</div>' +
+        '      <div id="wake-wait-last-age" class="text-xs font-mono text-slate-500">--</div>' +
+        '    </div>' +
+        '    <div class="wake-stat-card" style="grid-column:1 / -1;">' +
+        '      <div class="wake-stat-label">Estimated Next Wake</div>' +
+        '      <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;">' +
+        '        <span class="wake-stat-val">' + escapeHtml(estWakeStr) + '</span>' +
+        '        <span id="wake-wait-est-countdown" class="text-xs font-mono text-cyan-700">--</span>' +
+        '      </div>' +
+        '    </div>' +
+        '  </div>' +
+        '  <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:#334155;padding:8px 10px;border:1px solid #e2e8f0;border-radius:6px;background:#f8fafc;cursor:pointer;">' +
+        '    <input type="checkbox" id="wake-wait-keep-awake"' + (keepAwakeQueued ? ' checked' : '') + ' />' +
+        '    <span>Queue <strong>Keep Awake</strong> (retained <span class="font-mono">deep_sleep=OFF</span>) so the node stays online after waking</span>' +
+        '  </label>' +
+        '  <div class="modal-footer-end">' +
+        '    <button type="button" id="wake-wait-cancel-btn" class="btn-secondary">Cancel Wait</button>' +
+        '  </div>' +
+        '</div>';
+
+      wakeWaitBackdrop.classList.remove('hidden');
+      updateDynamicClocks();
+
+      function handleCancel() {
+        closeWakeWaitModal();
+        if (typeof opts.onCancel === 'function') opts.onCancel();
+      }
+
+      document.getElementById('wake-wait-close').addEventListener('click', handleCancel);
+      document.getElementById('wake-wait-cancel-btn').addEventListener('click', handleCancel);
+
+      var kaChk = document.getElementById('wake-wait-keep-awake');
+      if (kaChk) {
+        kaChk.addEventListener('change', async function () {
+          try {
+            await fetch('api/sensors/' + encodeURIComponent(devId) + '/keep-awake', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ keep_awake: !!kaChk.checked }),
+            });
+            deps.notify('ok', (kaChk.checked ? 'Queued Keep Awake (OFF)' : 'Cleared Keep Awake (ON)') + ' for ' + devId);
+            deps.fetchAll();
+          } catch (_e) {}
+        });
+      }
+
+      wakeWaitTimer = global.setInterval(function () {
+        if (myToken !== wakeActiveToken) return;
+        updateDynamicClocks();
+      }, 1000);
+
+      async function pollOnce() {
+        if (myToken !== wakeActiveToken) return;
+        try {
+          var res = await fetch(
+            'api/sensors/' + encodeURIComponent(devId) + '/probe?since_ts=' + encodeURIComponent(sinceTs)
+          );
+          if (!res.ok) return;
+          var json = await res.json();
+          if (myToken !== wakeActiveToken) return;
+          if (json.last_contact_ts) lastContactTs = json.last_contact_ts;
+          if (json.estimated_next_wake_ts) estWakeTs = json.estimated_next_wake_ts;
+          if (json.online) {
+            closeWakeWaitModal();
+            deps.notify('ok', devId + ' responded (' + (json.via || 'online') + ') — resuming ' + actionLabel);
+            if (typeof opts.onResume === 'function') opts.onResume(json);
+          }
+        } catch (_e) {}
+      }
+
+      wakePollTimer = global.setInterval(pollOnce, 2000);
+    }
+
+    // ------------------------------------------------------------------
+    // 8. App Log Modal (Sensor Monitor Python Backend Log)
+    // ------------------------------------------------------------------
+    var appLogsState = {
+      open: false,
+      level: 'ALL',
+      deviceId: 'ALL',
+      q: '',
+      autoRefresh: true,
+      timer: null,
+      logs: [],
+    };
+
+    function closeAppLogsModal() {
+      appLogsState.open = false;
+      if (appLogsState.timer) {
+        global.clearInterval(appLogsState.timer);
+        appLogsState.timer = null;
+      }
+      if (appLogsBackdrop) {
+        appLogsBackdrop.classList.add('hidden');
+        appLogsBackdrop.innerHTML = '';
+      }
+    }
+
+    function renderAppLogsLines() {
+      var box = document.getElementById('app-logs-console');
+      if (!box) return;
+      var st = deps.getState();
+      var tz = st ? st.timezone : undefined;
+      var list = appLogsState.logs || [];
+      if (!list.length) {
+        box.innerHTML = '<div style="color:#64748b;padding:24px;text-align:center;">No Sensor Monitor log entries match these filters.</div>';
+        return;
+      }
+      box.innerHTML = list
+        .map(function (entry) {
+          var lvl = String(entry.level || 'INFO').toUpperCase();
+          return (
+            '<div class="log-line">' +
+            '  <span class="log-ts">' + escapeHtml(formatClock(entry.ts, tz, true)) + '</span>' +
+            '  <span class="log-tag log-lvl-' + escapeHtml(lvl) + '">' + escapeHtml(lvl) + '</span>' +
+            '  <span style="flex:1;">' + escapeHtml(entry.message) + '</span>' +
+            '</div>'
+          );
+        })
+        .join('');
+      box.scrollTop = box.scrollHeight;
+    }
+
+    async function refreshAppLogsData() {
+      if (!appLogsState.open) return;
+      try {
+        var params = new URLSearchParams({ limit: '400' });
+        if (appLogsState.level && appLogsState.level !== 'ALL') params.set('level', appLogsState.level);
+        if (appLogsState.deviceId && appLogsState.deviceId !== 'ALL') params.set('device_id', appLogsState.deviceId);
+        if (appLogsState.q.trim()) params.set('q', appLogsState.q.trim());
+        var res = await fetch('api/logs?' + params.toString());
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        var json = await res.json();
+        appLogsState.logs = json.logs || [];
+        var cntEl = document.getElementById('app-logs-count');
+        if (cntEl) cntEl.textContent = appLogsState.logs.length + ' lines shown';
+        renderAppLogsLines();
+      } catch (err) {
+        deps.notify('err', 'Failed to fetch App Log: ' + (err && err.message ? err.message : 'error'));
+      }
+    }
+
+    function openAppLogsModal(initialDeviceId) {
+      if (!appLogsBackdrop) return;
+      appLogsState.deviceId = initialDeviceId || 'ALL';
+      appLogsState.open = true;
+      var st = deps.getState();
+      var sensors = (st && st.sensors) || [];
+      var devOptions = ['<option value="ALL">All Devices / System</option>'].concat(
+        sensors.map(function (s) {
+          return (
+            '<option value="' + escapeHtml(s.device_id) + '"' +
+            (appLogsState.deviceId === s.device_id ? ' selected' : '') +
+            '>' + escapeHtml((s.friendly_name || s.device_id) + ' (' + s.device_id + ')') + '</option>'
+          );
+        })
+      );
+
+      appLogsBackdrop.innerHTML =
+        '<div class="modal-panel modal-5xl">' +
+        '  <div class="modal-header">' +
+        '    <div>' +
+        '      <h3 id="app-logs-modal-title" class="modal-title">' + ICON_SCROLL + ' Sensor Monitor App Log</h3>' +
+        '      <p class="modal-sub">Live in-memory Python add-on runtime log (MQTT, Watchdog, SMS Alerter, HTTP Actions).</p>' +
+        '    </div>' +
+        '    <button type="button" id="app-logs-close" class="modal-close-btn">' + ICON_X + '</button>' +
+        '  </div>' +
+        '  <div class="log-toolbar">' +
+        '    <select id="app-logs-level" class="field-select" style="width:auto;">' +
+        '      <option value="ALL">All Levels</option>' +
+        '      <option value="INFO">INFO+</option>' +
+        '      <option value="WARNING">WARNING+</option>' +
+        '      <option value="ERROR">ERROR Only</option>' +
+        '    </select>' +
+        '    <select id="app-logs-device" class="field-select" style="width:auto;">' +
+        devOptions.join('') +
+        '    </select>' +
+        '    <input type="search" id="app-logs-search" class="field-input" style="flex:1;min-width:160px;" placeholder="Filter log text..." value="' + escapeHtml(appLogsState.q) + '" />' +
+        '    <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:#334155;cursor:pointer;">' +
+        '      <input type="checkbox" id="app-logs-auto"' + (appLogsState.autoRefresh ? ' checked' : '') + ' /> Auto-refresh' +
+        '    </label>' +
+        '    <button type="button" id="app-logs-refresh-btn" class="btn-secondary">' + ICON_REFRESH + ' Refresh</button>' +
+        '    <a id="app-logs-download-link" href="api/logs?download=1" class="btn-secondary" download="sensor-monitor-app-log.txt">Download .txt</a>' +
+        '  </div>' +
+        '  <div id="app-logs-console" class="log-console">Loading App Log...</div>' +
+        '  <div class="modal-footer">' +
+        '    <span id="app-logs-count" class="text-xs font-mono text-slate-500">0 lines</span>' +
+        '    <button type="button" id="app-logs-close-btn" class="btn-secondary">Close</button>' +
+        '  </div>' +
+        '</div>';
+
+      appLogsBackdrop.classList.remove('hidden');
+
+      function updateDownloadHref() {
+        var link = document.getElementById('app-logs-download-link');
+        if (!link) return;
+        var p = new URLSearchParams({ download: '1', limit: '1000' });
+        if (appLogsState.level !== 'ALL') p.set('level', appLogsState.level);
+        if (appLogsState.deviceId !== 'ALL') p.set('device_id', appLogsState.deviceId);
+        if (appLogsState.q.trim()) p.set('q', appLogsState.q.trim());
+        link.href = 'api/logs?' + p.toString();
+      }
+
+      document.getElementById('app-logs-level').value = appLogsState.level;
+      document.getElementById('app-logs-close').addEventListener('click', closeAppLogsModal);
+      document.getElementById('app-logs-close-btn').addEventListener('click', closeAppLogsModal);
+      document.getElementById('app-logs-refresh-btn').addEventListener('click', refreshAppLogsData);
+      document.getElementById('app-logs-level').addEventListener('change', function (e) {
+        appLogsState.level = e.target.value || 'ALL';
+        updateDownloadHref();
+        refreshAppLogsData();
+      });
+      document.getElementById('app-logs-device').addEventListener('change', function (e) {
+        appLogsState.deviceId = e.target.value || 'ALL';
+        updateDownloadHref();
+        refreshAppLogsData();
+      });
+      document.getElementById('app-logs-search').addEventListener('input', function (e) {
+        appLogsState.q = e.target.value || '';
+        updateDownloadHref();
+        refreshAppLogsData();
+      });
+      var autoChk = document.getElementById('app-logs-auto');
+      autoChk.addEventListener('change', function () {
+        appLogsState.autoRefresh = !!autoChk.checked;
+        if (appLogsState.timer) {
+          global.clearInterval(appLogsState.timer);
+          appLogsState.timer = null;
+        }
+        if (appLogsState.autoRefresh) {
+          appLogsState.timer = global.setInterval(refreshAppLogsData, 3000);
+        }
+      });
+      if (appLogsState.timer) global.clearInterval(appLogsState.timer);
+      if (appLogsState.autoRefresh) {
+        appLogsState.timer = global.setInterval(refreshAppLogsData, 3000);
+      }
+      updateDownloadHref();
+      refreshAppLogsData();
+    }
+
+    // ------------------------------------------------------------------
+    // 9. ESP32 System Log Modal (Live SSE + Cached MQTT Debug Logs)
+    // ------------------------------------------------------------------
+    var sysLogsEs = null;
+    var sysLogsItems = [];
+
+    function closeSystemLogsModal() {
+      if (sysLogsEs) {
+        try {
+          sysLogsEs.close();
+        } catch (_e) {}
+        sysLogsEs = null;
+      }
+      if (sysLogsBackdrop) {
+        sysLogsBackdrop.classList.add('hidden');
+        sysLogsBackdrop.innerHTML = '';
+      }
+    }
+
+    function renderSystemLogConsole(tz) {
+      var box = document.getElementById('sys-logs-console');
+      if (!box) return;
+      if (!sysLogsItems.length) {
+        box.innerHTML =
+          '<div style="color:#64748b;padding:24px;text-align:center;">No cached or live ESP32 log lines yet.<br/>Flash updated firmware with <span class="font-mono">mqtt.log_topic</span> or click <strong>Wait for Live Wake</strong> when sleeping.</div>';
+        return;
+      }
+      box.innerHTML = sysLogsItems
+        .slice(-300)
+        .map(function (item) {
+          var src = String(item.source || 'mqtt_debug');
+          var badge = src === 'esphome_live' ? 'LIVE' : 'MQTT';
+          return (
+            '<div class="log-line">' +
+            '  <span class="log-ts">' + escapeHtml(formatClock(item.ts, tz, true)) + '</span>' +
+            '  <span class="log-tag log-src-' + escapeHtml(src) + '">' + badge + '</span>' +
+            '  <span style="flex:1;">' + escapeHtml(item.line) + '</span>' +
+            '</div>'
+          );
+        })
+        .join('');
+      box.scrollTop = box.scrollHeight;
+    }
+
+    async function openSystemLogsModal(sensor) {
+      closeSystemLogsModal();
+      if (!sysLogsBackdrop || !sensor) return;
+      var devId = sensor.device_id;
+      var st = deps.getState();
+      var tz = st ? st.timezone : undefined;
+
+      sysLogsBackdrop.innerHTML =
+        '<div class="modal-panel modal-5xl">' +
+        '  <div class="modal-header">' +
+        '    <div>' +
+        '      <h3 id="system-logs-modal-title" class="modal-title">' + ICON_SCROLL + ' ESP32 System Log — ' + escapeHtml(sensor.friendly_name || devId) + '</h3>' +
+        '      <p id="sys-logs-sub" class="modal-sub font-mono">' + escapeHtml(devId) + ' · Checking live ESPHome stream &amp; cached MQTT debug buffer...</p>' +
+        '    </div>' +
+        '    <button type="button" id="sys-logs-close" class="modal-close-btn">' + ICON_X + '</button>' +
+        '  </div>' +
+        '  <div id="sys-logs-status-bar" class="alert-box-amber hidden"></div>' +
+        '  <div class="log-toolbar">' +
+        '    <button type="button" id="sys-logs-refresh-btn" class="btn-secondary">' + ICON_REFRESH + ' Refresh / Reconnect</button>' +
+        '    <button type="button" id="sys-logs-wait-btn" class="btn-primary hidden">Wait for Live Wake</button>' +
+        '    <a href="api/sensors/' + encodeURIComponent(devId) + '/system-logs?download=1" class="btn-secondary" download="' + escapeHtml(devId) + '-system-log.txt">Download .txt</a>' +
+        '  </div>' +
+        '  <div id="sys-logs-console" class="log-console">Connecting to device logs...</div>' +
+        '  <div class="modal-footer-end">' +
+        '    <button type="button" id="sys-logs-close-btn" class="btn-secondary">Close</button>' +
+        '  </div>' +
+        '</div>';
+
+      sysLogsBackdrop.classList.remove('hidden');
+      document.getElementById('sys-logs-close').addEventListener('click', closeSystemLogsModal);
+      document.getElementById('sys-logs-close-btn').addEventListener('click', closeSystemLogsModal);
+
+      async function loadLogsAndStream() {
+        if (sysLogsEs) {
+          try {
+            sysLogsEs.close();
+          } catch (_e) {}
+          sysLogsEs = null;
+        }
+        try {
+          var res = await fetch('api/sensors/' + encodeURIComponent(devId) + '/system-logs');
+          var json = await res.json();
+          if (!res.ok) throw new Error(json.message || 'Failed');
+          sysLogsItems = [].concat(json.cached_lines || []).concat(json.live_lines || []);
+          renderSystemLogConsole(tz);
+
+          var statusBar = document.getElementById('sys-logs-status-bar');
+          var waitBtn = document.getElementById('sys-logs-wait-btn');
+          var subEl = document.getElementById('sys-logs-sub');
+
+          if (json.online) {
+            if (statusBar) statusBar.classList.add('hidden');
+            if (waitBtn) waitBtn.classList.add('hidden');
+            if (subEl) subEl.textContent = devId + ' · LIVE connected (' + (json.ip_address || 'LAN') + ') + cached MQTT debug';
+            if (typeof global.EventSource === 'function') {
+              sysLogsEs = new global.EventSource('api/sensors/' + encodeURIComponent(devId) + '/system-logs/stream');
+              sysLogsEs.addEventListener('log', function (ev) {
+                try {
+                  var item = JSON.parse(ev.data);
+                  sysLogsItems.push(item);
+                  if (sysLogsItems.length > 400) sysLogsItems = sysLogsItems.slice(-300);
+                  renderSystemLogConsole(tz);
+                } catch (_e) {}
+              });
+              sysLogsEs.addEventListener('status', function (ev) {
+                try {
+                  var info = JSON.parse(ev.data);
+                  if (info && info.online === false && statusBar) {
+                    statusBar.textContent = 'Live stream ended (' + (info.message || 'node went to sleep') + '). Showing cached lines.';
+                    statusBar.classList.remove('hidden');
+                    if (waitBtn) waitBtn.classList.remove('hidden');
+                  }
+                } catch (_e) {}
+              });
+            }
+          } else {
+            if (subEl) subEl.textContent = devId + ' · Sleeping/Offline — Showing ' + (json.cached_lines || []).length + ' cached MQTT debug lines';
+            if (statusBar) {
+              statusBar.textContent = 'Node is currently sleeping or offline. Cached MQTT debug lines are shown below; click "Wait for Live Wake" to stream on next wake.';
+              statusBar.classList.remove('hidden');
+            }
+            if (waitBtn) {
+              waitBtn.classList.remove('hidden');
+              waitBtn.onclick = function () {
+                closeSystemLogsModal();
+                openWakeWaitModal({
+                  sensor: sensor,
+                  actionLabel: 'ESP32 System Log (Live Stream)',
+                  sleepMinutes: json.sleep_minutes,
+                  lastContactTs: json.last_contact_ts,
+                  estWakeTs: json.estimated_next_wake_ts,
+                  onResume: function () {
+                    openSystemLogsModal(sensor);
+                  },
+                });
+              };
+            }
+          }
+        } catch (err) {
+          deps.notify('err', 'System Log error: ' + (err && err.message ? err.message : 'unknown'));
+        }
+      }
+
+      document.getElementById('sys-logs-refresh-btn').addEventListener('click', loadLogsAndStream);
+      loadLogsAndStream();
+    }
+
+    // ------------------------------------------------------------------
+    // 10. Device Web Interface Modal (SSRF-safe HA Ingress Proxy)
+    // ------------------------------------------------------------------
+    function closeDeviceWebModal() {
+      if (deviceWebBackdrop) {
+        deviceWebBackdrop.classList.add('hidden');
+        deviceWebBackdrop.innerHTML = '';
+      }
+    }
+
+    function openDeviceWebModal(sensor) {
+      if (!deviceWebBackdrop || !sensor) return;
+      var devId = sensor.device_id;
+      var proxyUrl = 'api/sensors/' + encodeURIComponent(devId) + '/web/';
+      var lanUrl = sensor.ip_address ? 'http://' + sensor.ip_address + '/' : '';
+      deviceWebBackdrop.innerHTML =
+        '<div class="modal-panel modal-6xl">' +
+        '  <div class="modal-header">' +
+        '    <div>' +
+        '      <h3 id="device-web-modal-title" class="modal-title">' + ICON_ZAP + ' Node Web Console — ' + escapeHtml(sensor.friendly_name || devId) + '</h3>' +
+        '      <p class="modal-sub font-mono">' + escapeHtml(devId) + (sensor.ip_address ? ' · ' + escapeHtml(sensor.ip_address) : '') + ' · Authenticated via Add-on Proxy</p>' +
+        '    </div>' +
+        '    <button type="button" id="device-web-close" class="modal-close-btn">' + ICON_X + '</button>' +
+        '  </div>' +
+        '  <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">' +
+        '    <span class="text-xs text-slate-600">Credentials from <span class="font-mono">secrets.yaml</span> are injected server-side so Home Assistant Ingress stays seamless.</span>' +
+        '    <div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+        '      <a href="' + proxyUrl + '" target="_blank" rel="noopener noreferrer" class="btn-secondary">Open Proxied Tab</a>' +
+        (lanUrl ? '<a href="' + escapeHtml(lanUrl) + '" target="_blank" rel="noopener noreferrer" class="btn-secondary">Direct LAN (' + escapeHtml(sensor.ip_address) + ')</a>' : '') +
+        '    </div>' +
+        '  </div>' +
+        '  <iframe src="' + proxyUrl + '" class="device-web-iframe" title="' + escapeHtml(devId) + ' Web UI"></iframe>' +
+        '  <div class="modal-footer-end">' +
+        '    <button type="button" id="device-web-close-btn" class="btn-secondary">Close</button>' +
+        '  </div>' +
+        '</div>';
+      deviceWebBackdrop.classList.remove('hidden');
+      document.getElementById('device-web-close').addEventListener('click', closeDeviceWebModal);
+      document.getElementById('device-web-close-btn').addEventListener('click', closeDeviceWebModal);
+    }
+
+    // ------------------------------------------------------------------
+    // 11. Capture Calibration Point Modal
+    // ------------------------------------------------------------------
+    function closeCalibrateModal() {
+      if (calibrateBackdrop) {
+        calibrateBackdrop.classList.add('hidden');
+        calibrateBackdrop.innerHTML = '';
+      }
+    }
+
+    function openCalibrateModal(sensor, onSampleLiveFn) {
+      if (!calibrateBackdrop || !sensor) return;
+      var devId = sensor.device_id;
+      var latestV = sensor.last_voltage != null ? Number(sensor.last_voltage).toFixed(3) : '';
+      calibrateBackdrop.innerHTML =
+        '<div class="modal-panel modal-lg">' +
+        '  <div class="modal-header">' +
+        '    <div>' +
+        '      <h3 id="calibrate-modal-title" class="modal-title">' + ICON_ZAP + ' Capture Calibration Point — ' + escapeHtml(sensor.friendly_name || devId) + '</h3>' +
+        '      <p class="modal-sub font-mono">' + escapeHtml(devId) + ' · Current Dry V=' + Number(sensor.dry_v).toFixed(3) + 'V · Wet V=' + Number(sensor.wet_v).toFixed(3) + 'V</p>' +
+        '    </div>' +
+        '    <button type="button" id="calibrate-close" class="modal-close-btn">' + ICON_X + '</button>' +
+        '  </div>' +
+        '  <div class="subcard-slate">' +
+        '    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">' +
+        '      <div>' +
+        '        <div class="text-xs text-slate-500">Voltage to Capture (V)</div>' +
+        '        <input type="number" step="0.001" id="cal-voltage-input" class="field-input font-mono" style="width:140px;margin-top:4px;font-size:15px;font-weight:600;" value="' + escapeHtml(latestV) + '" placeholder="e.g. 2.410" />' +
+        '      </div>' +
+        '      <button type="button" id="cal-sample-btn" class="btn-secondary">' + ICON_REFRESH + ' Sample Live Voltage</button>' +
+        '    </div>' +
+        '    <div class="text-xs text-slate-500" style="margin-top:8px;">Place probe in air / dry soil and click <strong>Set as Dry V (0%)</strong>, or submerge in wet soil / water and click <strong>Set as Wet V (100%)</strong>.</div>' +
+        '  </div>' +
+        '  <div id="cal-error-box" class="alert-box-rose hidden"></div>' +
+        '  <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">' +
+        '    <button type="button" id="cal-set-dry-btn" class="btn-secondary" style="justify-content:center;border-color:#fda4af;color:#9f1239;background:#fff1f2;">Set as Dry V (0%)</button>' +
+        '    <button type="button" id="cal-set-wet-btn" class="btn-primary" style="justify-content:center;">Set as Wet V (100%)</button>' +
+        '  </div>' +
+        '  <div class="modal-footer-end">' +
+        '    <button type="button" id="cal-close-btn" class="btn-secondary">Close</button>' +
+        '  </div>' +
+        '</div>';
+
+      calibrateBackdrop.classList.remove('hidden');
+      document.getElementById('calibrate-close').addEventListener('click', closeCalibrateModal);
+      document.getElementById('cal-close-btn').addEventListener('click', closeCalibrateModal);
+
+      var sampleBtn = document.getElementById('cal-sample-btn');
+      if (sampleBtn && typeof onSampleLiveFn === 'function') {
+        sampleBtn.addEventListener('click', function () {
+          onSampleLiveFn(sensor, function (reading) {
+            var vInp = document.getElementById('cal-voltage-input');
+            if (vInp && reading && reading.voltage != null) {
+              vInp.value = Number(reading.voltage).toFixed(3);
+            }
+          });
+        });
+      }
+
+      async function saveCalPoint(target) {
+        var vInp = document.getElementById('cal-voltage-input');
+        var errBox = document.getElementById('cal-error-box');
+        if (errBox) errBox.classList.add('hidden');
+        var rawVal = vInp ? vInp.value.trim() : '';
+        try {
+          var res = await fetch('api/sensors/' + encodeURIComponent(devId) + '/calibrate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ target: target, voltage: rawVal ? Number(rawVal) : null }),
+          });
+          var json = await res.json();
+          if (!res.ok) throw new Error(json.message || 'Calibration failed');
+          deps.notify(
+            'ok',
+            devId + ' calibrated ' + (target === 'dry' ? 'Dry V' : 'Wet V') + ' = ' + Number(json.captured_voltage).toFixed(3) + 'V'
+          );
+          closeCalibrateModal();
+          deps.fetchAll();
+        } catch (err) {
+          if (errBox) {
+            errBox.textContent = err && err.message ? err.message : 'Calibration error';
+            errBox.classList.remove('hidden');
+          }
+        }
+      }
+
+      document.getElementById('cal-set-dry-btn').addEventListener('click', function () {
+        saveCalPoint('dry');
+      });
+      document.getElementById('cal-set-wet-btn').addEventListener('click', function () {
+        saveCalPoint('wet');
+      });
+    }
+
+    // ------------------------------------------------------------------
+    // 12. Device YAML Viewer / Downloader Modal
+    // ------------------------------------------------------------------
+    function closeYamlViewerModal() {
+      if (yamlViewerBackdrop) {
+        yamlViewerBackdrop.classList.add('hidden');
+        yamlViewerBackdrop.innerHTML = '';
+      }
+    }
+
+    async function openYamlViewerModal(sensor, onOpenFlasherFn) {
+      if (!yamlViewerBackdrop || !sensor) return;
+      var devId = sensor.device_id;
+      try {
+        var res = await fetch('api/sensors/' + encodeURIComponent(devId) + '/yaml');
+        var json = await res.json();
+        if (!res.ok) throw new Error(json.message || 'Failed to load YAML');
+        var filename = json.filename || (devId + '.yaml');
+        var content = json.content || '';
+        yamlViewerBackdrop.innerHTML =
+          '<div class="modal-panel modal-5xl">' +
+          '  <div class="modal-header">' +
+          '    <div>' +
+          '      <h3 id="yaml-viewer-modal-title" class="modal-title">' + ICON_FILE + ' Device YAML — ' + escapeHtml(filename) + '</h3>' +
+          '      <p class="modal-sub font-mono">' + escapeHtml(json.source_label || 'ESPHome Config') + ' · !secret references preserved</p>' +
+          '    </div>' +
+          '    <button type="button" id="yaml-viewer-close" class="modal-close-btn">' + ICON_X + '</button>' +
+          '  </div>' +
+          '  <textarea id="yaml-viewer-text" readonly rows="20" class="dark-textarea" style="min-height:380px;"></textarea>' +
+          '  <div class="modal-footer">' +
+          '    <div style="display:flex;gap:8px;flex-wrap:wrap;">' +
+          '      <button type="button" id="yaml-viewer-copy-btn" class="btn-secondary">Copy YAML</button>' +
+          '      <a href="api/sensors/' + encodeURIComponent(devId) + '/yaml?download=1" class="btn-primary" download="' + escapeHtml(filename) + '">Download .yaml</a>' +
+          '      <button type="button" id="yaml-viewer-flash-btn" class="btn-secondary">Open in Flash Firmware</button>' +
+          '    </div>' +
+          '    <button type="button" id="yaml-viewer-close-btn" class="btn-secondary">Close</button>' +
+          '  </div>' +
+          '</div>';
+        yamlViewerBackdrop.classList.remove('hidden');
+        document.getElementById('yaml-viewer-text').value = content;
+        document.getElementById('yaml-viewer-close').addEventListener('click', closeYamlViewerModal);
+        document.getElementById('yaml-viewer-close-btn').addEventListener('click', closeYamlViewerModal);
+        document.getElementById('yaml-viewer-copy-btn').addEventListener('click', function () {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(content).then(function () {
+              deps.notify('ok', 'Copied ' + filename + ' to clipboard');
+            });
+          } else {
+            var ta = document.getElementById('yaml-viewer-text');
+            if (ta) {
+              ta.select();
+              document.execCommand('copy');
+              deps.notify('ok', 'Copied ' + filename + ' to clipboard');
+            }
+          }
+        });
+        document.getElementById('yaml-viewer-flash-btn').addEventListener('click', function () {
+          closeYamlViewerModal();
+          if (typeof onOpenFlasherFn === 'function') {
+            onOpenFlasherFn({ sensor: sensor, filename: filename, content: content });
+          } else {
+            openFlashModal({ sensor: sensor });
+          }
+        });
+      } catch (err) {
+        deps.notify('err', 'Could not load YAML: ' + (err && err.message ? err.message : 'error'));
+      }
+    }
+
     return {
       openSensorModal: openSensorModal,
       openParmsModal: openParmsModal,
       openDocsModal: openDocsModal,
       openSmsModal: openSmsModal,
       openAlertLogsModal: openAlertLogsModal,
+      openAppLogsModal: openAppLogsModal,
+      openSystemLogsModal: openSystemLogsModal,
+      openWakeWaitModal: openWakeWaitModal,
+      closeWakeWaitModal: closeWakeWaitModal,
+      openDeviceWebModal: openDeviceWebModal,
+      openCalibrateModal: openCalibrateModal,
+      openYamlViewerModal: openYamlViewerModal,
       openFlashModal: openFlashModal,
       updateSmsCooldownsIfOpen: updateSmsCooldownsIfOpen,
     };

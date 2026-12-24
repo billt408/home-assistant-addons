@@ -5,8 +5,8 @@
 
 ## Table of Contents
 
-1. **Architecture & Machine Roles** — Pi 4B HA Add-on workers (`MQTT_INGESTOR`, `STORAGE_WORKER`, `ANALYTICS_POOL`, `STALE_WATCHDOG`, `PARMS_WATCHER`, `SMS_ALERTER`, `ESPHOME_FLASHER`) and NUC remote build host
-2. **MQTT Discovery, Topics & Sensor Diagnostics** — `<topic_prefix>/<node_id>/moisture`, `/battery`, `/signal`, `/rssi_request`, and `no_sensor` noise filtering
+1. **Architecture & Machine Roles** — Pi 4B HA Add-on workers (`MQTT_INGESTOR`, `STORAGE_WORKER`, `ANALYTICS_POOL`, `STALE_WATCHDOG`, `PARMS_WATCHER`, `SMS_ALERTER`, `ESPHOME_FLASHER`), SSRF-safe Web/SSE proxy, `App Log`, `ESP32 System Log`, and cancelable **Wake-Wait** dialog
+2. **MQTT Discovery, Topics & Device Control** — `<topic_prefix>/<node_id>/moisture`, `/battery`, `/signal`, `/debug`, `/status`, `/read_now`, `/restart`, `/deep_sleep`, `/sleep_now`, `/rssi_request`, and `no_sensor` noise filtering
 3. **Dry-Soil & Low-Battery SMS Alerts (`[sms_alerts]`)** — Twilio, SMTP Email-to-SMS, Webhook, independent `cooldown_hours` / `battery_cooldown_hours` & hysteresis, shared `send_window`, and Alert Log pruning
 4. **Configuration Reference (`/data/parms.ini`)** — Template merging, `<REDACTED>` secret masking, and add-on option precedence
 5. **ESPHome Compiler & USB / OTA Flasher** — Local (`Pi 4B`) vs Remote (`NUC SSH/SFTP`) compilation, presets, and `secrets.yaml`

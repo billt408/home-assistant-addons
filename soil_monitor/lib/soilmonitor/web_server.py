@@ -7,16 +7,21 @@ import json
 import logging
 import mimetypes
 import random
+import re
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
+import aiohttp
 from aiohttp import web
 
 from lib.soilmonitor import config as _cfg
 from lib.soilmonitor.esphome_flasher import (
     EspHomeFlasherManager,
     EspHomeValidationError,
+    get_device_yaml_for_node,
+    get_webserver_credentials,
     list_usb_ports,
     save_secrets_yaml,
 )
@@ -72,7 +77,21 @@ class SoilWebServer:
         app.router.add_put("/api/sensors/{device_id}", self.handle_upsert_sensor)
         app.router.add_post("/api/sensors/{device_id}/sms-cooldown/reset", self.handle_reset_sensor_sms_cooldown)
         app.router.add_post("/api/sensors/{device_id}/rssi-check", self.handle_rssi_check)
+        app.router.add_get("/api/sensors/{device_id}/probe", self.handle_probe_sensor)
+        app.router.add_post("/api/sensors/{device_id}/restart", self.handle_restart_sensor)
+        app.router.add_post("/api/sensors/{device_id}/read-now", self.handle_read_now_sensor)
+        app.router.add_post("/api/sensors/{device_id}/keep-awake", self.handle_keep_awake_sensor)
+        app.router.add_post("/api/sensors/{device_id}/sleep-now", self.handle_sleep_now_sensor)
+        app.router.add_post("/api/sensors/{device_id}/active", self.handle_set_sensor_active)
+        app.router.add_post("/api/sensors/{device_id}/calibrate", self.handle_calibrate_sensor)
+        app.router.add_get("/api/sensors/{device_id}/yaml", self.handle_get_device_yaml)
+        app.router.add_get("/api/sensors/{device_id}/system-logs", self.handle_get_device_system_logs)
+        app.router.add_get("/api/sensors/{device_id}/system-logs/stream", self.handle_stream_device_system_logs)
+        app.router.add_route("*", "/api/sensors/{device_id}/web", self.handle_proxy_device_web)
+        app.router.add_route("*", "/api/sensors/{device_id}/web/", self.handle_proxy_device_web)
+        app.router.add_route("*", "/api/sensors/{device_id}/web/{subpath:.*}", self.handle_proxy_device_web)
         app.router.add_delete("/api/sensors/{device_id}", self.handle_delete_sensor)
+        app.router.add_get("/api/logs", self.handle_get_app_logs)
         app.router.add_get("/api/parms", self.handle_get_parms)
         app.router.add_post("/api/parms", self.handle_save_parms)
         app.router.add_get("/api/sms-alerts", self.handle_get_sms_alerts)
@@ -280,6 +299,344 @@ class SoilWebServer:
         if not deleted:
             return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
         return web.json_response({"status": "ok", "deleted": device_id})
+
+    async def handle_get_app_logs(self, request: web.Request) -> web.Response:
+        try:
+            limit = int(request.query.get("limit", "300"))
+        except ValueError:
+            limit = 300
+        level = request.query.get("level", "").strip()
+        device_id = request.query.get("device_id", "").strip()
+        q = request.query.get("q", "").strip()
+        download = request.query.get("download", "").strip() in ("1", "true", "yes")
+        logs = self.coordinator.get_app_logs(limit=limit, level=level, device_id=device_id, q=q)
+        if download:
+            lines = [
+                f"{datetime.fromtimestamp(item['ts']).strftime('%Y-%m-%d %H:%M:%S')} [{item['level']}] {item['message']}"
+                for item in logs
+            ]
+            fname = f"sensor-monitor-app-log{('-' + device_id) if device_id else ''}.txt"
+            return web.Response(
+                text="\n".join(lines) + ("\n" if lines else ""),
+                content_type="text/plain",
+                headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+            )
+        return web.json_response(
+            {
+                "status": "ok",
+                "logs": logs,
+                "total_count": len(logs),
+                "timezone": _cfg.DISPLAY_TZ_NAME,
+            }
+        )
+
+    async def handle_probe_sensor(self, request: web.Request) -> web.Response:
+        device_id = request.match_info.get("device_id", "").strip()
+        try:
+            since_ts = int(float(request.query.get("since_ts", "0") or "0"))
+        except ValueError:
+            since_ts = 0
+        try:
+            res = await self.coordinator.probe_sensor_online(device_id, since_ts=since_ts)
+            return web.json_response({"status": "ok", **res})
+        except KeyError:
+            return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
+        except Exception as exc:
+            logging.error("PROBE_SENSOR_ERROR device=%s detail=%s", device_id, exc)
+            return web.json_response({"status": "error", "message": "Probe failed."}, status=500)
+
+    async def handle_restart_sensor(self, request: web.Request) -> web.Response:
+        device_id = request.match_info.get("device_id", "").strip()
+        try:
+            res = await self.coordinator.restart_sensor(device_id)
+            return web.json_response(res)
+        except KeyError:
+            return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
+        except Exception as exc:
+            logging.error("RESTART_SENSOR_ERROR device=%s detail=%s", device_id, exc)
+            return web.json_response({"status": "error", "message": "Restart request failed."}, status=500)
+
+    async def handle_read_now_sensor(self, request: web.Request) -> web.Response:
+        device_id = request.match_info.get("device_id", "").strip()
+        try:
+            timeout_s = max(1.5, min(10.0, float(request.query.get("timeout_s", "4.5") or "4.5")))
+        except ValueError:
+            timeout_s = 4.5
+        try:
+            res = await self.coordinator.request_sensor_read_now(device_id, timeout_s=timeout_s)
+            if res.get("status") == "error":
+                return web.json_response(res, status=503)
+            return web.json_response(res)
+        except KeyError:
+            return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
+        except Exception as exc:
+            logging.error("READ_NOW_ERROR device=%s detail=%s", device_id, exc)
+            return web.json_response({"status": "error", "message": "Force reading failed."}, status=500)
+
+    async def handle_keep_awake_sensor(self, request: web.Request) -> web.Response:
+        device_id = request.match_info.get("device_id", "").strip()
+        keep_awake = True
+        try:
+            if request.can_read_body:
+                raw = (await request.text()).strip()
+                if raw:
+                    payload = json.loads(raw)
+                    if isinstance(payload, dict) and "keep_awake" in payload:
+                        keep_awake = bool(payload["keep_awake"])
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON body."}, status=400)
+        try:
+            res = await self.coordinator.set_keep_awake(device_id, keep_awake)
+            return web.json_response(res)
+        except KeyError:
+            return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
+        except Exception as exc:
+            logging.error("KEEP_AWAKE_ERROR device=%s detail=%s", device_id, exc)
+            return web.json_response({"status": "error", "message": "Failed to update keep-awake state."}, status=500)
+
+    async def handle_sleep_now_sensor(self, request: web.Request) -> web.Response:
+        device_id = request.match_info.get("device_id", "").strip()
+        try:
+            res = await self.coordinator.send_sleep_now(device_id)
+            return web.json_response(res)
+        except KeyError:
+            return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
+        except Exception as exc:
+            logging.error("SLEEP_NOW_ERROR device=%s detail=%s", device_id, exc)
+            return web.json_response({"status": "error", "message": "Sleep Now command failed."}, status=500)
+
+    async def handle_set_sensor_active(self, request: web.Request) -> web.Response:
+        device_id = request.match_info.get("device_id", "").strip()
+        sensor = await asyncio.to_thread(self.coordinator.storage.get_sensor, device_id)
+        if sensor is None:
+            return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
+        active = not bool(sensor.get("active", 1))
+        try:
+            if request.can_read_body:
+                raw = (await request.text()).strip()
+                if raw:
+                    payload = json.loads(raw)
+                    if isinstance(payload, dict) and "active" in payload:
+                        active = bool(payload["active"])
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON body."}, status=400)
+        updated = await asyncio.to_thread(self.coordinator.storage.set_sensor_active, device_id, active)
+        logging.info("SENSOR_ACTIVE_SET device=%s active=%s", device_id, bool(active))
+        return web.json_response({"status": "ok", "device_id": device_id, "active": bool(active), "sensor": updated})
+
+    async def handle_calibrate_sensor(self, request: web.Request) -> web.Response:
+        device_id = request.match_info.get("device_id", "").strip()
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Expected JSON object.")
+        except Exception:
+            return web.json_response({"status": "error", "message": "Invalid JSON body."}, status=400)
+        target = str(payload.get("target") or "").strip().lower()
+        raw_v = payload.get("voltage")
+        voltage = float(raw_v) if raw_v is not None and raw_v != "" else None
+        try:
+            res = await asyncio.to_thread(self.coordinator.storage.calibrate_sensor_point, device_id, target, voltage)
+            logging.info(
+                "SENSOR_CALIBRATED device=%s target=%s voltage=%.3f dry_v=%.3f wet_v=%.3f",
+                device_id,
+                res["target"],
+                res["captured_voltage"],
+                res["dry_v"],
+                res["wet_v"],
+            )
+            return web.json_response({"status": "ok", **res})
+        except KeyError:
+            return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
+        except ValueError as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        except Exception as exc:
+            logging.error("CALIBRATE_SENSOR_ERROR device=%s detail=%s", device_id, exc)
+            return web.json_response({"status": "error", "message": "Calibration failed."}, status=500)
+
+    async def handle_get_device_yaml(self, request: web.Request) -> web.Response:
+        device_id = request.match_info.get("device_id", "").strip()
+        sensor = await asyncio.to_thread(self.coordinator.storage.get_sensor, device_id)
+        if sensor is None:
+            return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
+        info = await asyncio.to_thread(get_device_yaml_for_node, device_id, str(sensor.get("chip") or ""))
+        download = request.query.get("download", "").strip() in ("1", "true", "yes")
+        if download:
+            return web.Response(
+                text=info["content"],
+                content_type="text/yaml",
+                headers={"Content-Disposition": f'attachment; filename="{info["filename"]}"'},
+            )
+        return web.json_response({"status": "ok", "device_id": device_id, **info})
+
+    async def handle_get_device_system_logs(self, request: web.Request) -> web.Response:
+        device_id = request.match_info.get("device_id", "").strip()
+        download = request.query.get("download", "").strip() in ("1", "true", "yes")
+        try:
+            res = await self.coordinator.fetch_system_logs(device_id, live_seconds=1.3)
+        except KeyError:
+            return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
+        except Exception as exc:
+            logging.error("SYSTEM_LOGS_ERROR device=%s detail=%s", device_id, exc)
+            return web.json_response({"status": "error", "message": "Failed to fetch device logs."}, status=500)
+        if download:
+            combined = list(res.get("cached_lines") or []) + list(res.get("live_lines") or [])
+            lines = [
+                f"{datetime.fromtimestamp(item['ts']).strftime('%Y-%m-%d %H:%M:%S')} [{item['source']}] {item['line']}"
+                for item in combined
+            ]
+            fname = f"{device_id}-system-log.txt"
+            return web.Response(
+                text="\n".join(lines) + ("\n" if lines else ""),
+                content_type="text/plain",
+                headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+            )
+        return web.json_response(res)
+
+    async def handle_stream_device_system_logs(self, request: web.Request) -> web.StreamResponse:
+        device_id = request.match_info.get("device_id", "").strip()
+        sensor = await asyncio.to_thread(self.coordinator.storage.get_sensor, device_id)
+        if sensor is None:
+            return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
+        resp = web.StreamResponse(
+            status=200,
+            reason="OK",
+            headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        await resp.prepare(request)
+
+        async def _send_event(ev_type: str, payload: dict) -> bool:
+            try:
+                data = f"event: {ev_type}\ndata: {json.dumps(payload)}\n\n".encode("utf-8")
+                await resp.write(data)
+                return True
+            except Exception:
+                return False
+
+        ip = await self.coordinator.resolve_safe_node_ip(sensor)
+        if not ip:
+            await _send_event("status", {"online": False, "message": "Node IP unknown"})
+            return resp
+
+        user, pw = await asyncio.to_thread(get_webserver_credentials)
+        url = f"http://{ip}/events"
+        timeout = aiohttp.ClientTimeout(total=None, connect=2.0, sock_read=30.0)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                auth_obj = aiohttp.BasicAuth(user, pw) if (user or pw) else None
+                async with session.get(url, auth=auth_obj, allow_redirects=False) as upstream:
+                    active_resp = upstream
+                    if upstream.status == 401:
+                        www_auth = upstream.headers.get("WWW-Authenticate", "")
+                        digest = self.coordinator._build_digest_header(www_auth, "GET", "/events", user, pw)
+                        if digest:
+                            active_resp = await session.get(
+                                url, headers={"Authorization": digest}, allow_redirects=False
+                            )
+                    if active_resp.status >= 400:
+                        await _send_event("status", {"online": False, "message": f"ESPHome /events returned HTTP {active_resp.status}"})
+                        return resp
+                    await _send_event("status", {"online": True, "ip_address": ip})
+                    event_name = "message"
+                    while True:
+                        raw_line = await active_resp.content.readline()
+                        if not raw_line:
+                            break
+                        txt = raw_line.decode("utf-8", errors="replace").strip("\r\n")
+                        if txt.startswith("event:"):
+                            event_name = txt[6:].strip()
+                        elif txt.startswith("data:"):
+                            data_val = txt[5:].strip()
+                            if event_name == "log" and data_val:
+                                ok = await _send_event(
+                                    "log",
+                                    {"ts": int(time.time()), "line": re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", data_val)[:1200], "source": "esphome_live"},
+                                )
+                                if not ok:
+                                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await _send_event("status", {"online": False, "message": str(exc)})
+        return resp
+
+    async def handle_proxy_device_web(self, request: web.Request) -> web.StreamResponse:
+        device_id = request.match_info.get("device_id", "").strip()
+        subpath_raw = request.match_info.get("subpath", "")
+        sensors = await asyncio.to_thread(self.coordinator.storage.list_sensors, True)
+        sensor = next((s for s in sensors if s["device_id"] == device_id), None)
+        if sensor is None:
+            return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
+        try:
+            safe_path = self.coordinator.sanitize_web_subpath(subpath_raw)
+        except ValueError as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+
+        # Stream SSE /events transparently if requested from proxied ESPHome page
+        if safe_path == "/events":
+            ip = await self.coordinator.resolve_safe_node_ip(sensor)
+            if not ip:
+                return web.Response(status=503, text="Node offline or IP unknown")
+            user, pw = await asyncio.to_thread(get_webserver_credentials)
+            url = f"http://{ip}/events"
+            stream_resp = web.StreamResponse(
+                status=200,
+                headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+            await stream_resp.prepare(request)
+            try:
+                timeout = aiohttp.ClientTimeout(total=None, connect=2.0, sock_read=35.0)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    auth_obj = aiohttp.BasicAuth(user, pw) if (user or pw) else None
+                    async with session.get(url, auth=auth_obj, allow_redirects=False) as up:
+                        if up.status == 401:
+                            digest = self.coordinator._build_digest_header(up.headers.get("WWW-Authenticate", ""), "GET", "/events", user, pw)
+                            if digest:
+                                async with session.get(url, headers={"Authorization": digest}, allow_redirects=False) as up2:
+                                    async for chunk in up2.content.iter_chunked(1024):
+                                        await stream_resp.write(chunk)
+                                return stream_resp
+                        async for chunk in up.content.iter_chunked(1024):
+                            await stream_resp.write(chunk)
+            except Exception:
+                pass
+            return stream_resp
+
+        body: Optional[bytes] = None
+        if request.method in ("POST", "PUT", "PATCH") and request.can_read_body:
+            body = await request.read()
+        try:
+            status, headers, raw, _ip = await self.coordinator.request_node_http(
+                sensor,
+                subpath=safe_path,
+                method=request.method,
+                query_string=request.query_string,
+                body=body,
+                timeout_s=4.0,
+            )
+        except Exception as exc:
+            meta = self.coordinator._build_sleep_meta(sensor, device_id)
+            return web.json_response(
+                {"status": "sleeping", "message": f"Node web server unreachable: {exc}", **meta},
+                status=502,
+            )
+
+        ctype = str(headers.get("Content-Type") or "application/octet-stream").split(";")[0].strip()
+        if ctype == "text/html" and raw:
+            try:
+                html_text = raw.decode("utf-8", errors="replace")
+                # Keep root-relative URLs inside the Ingress proxy path cleanly
+                html_text = re.sub(r'(src|href|action)=["\']/(?!/)', r'\1="./', html_text)
+                html_text = html_text.replace("'/events'", "'./events'").replace('"/events"', '"./events"')
+                return web.Response(text=html_text, status=status, content_type="text/html")
+            except Exception:
+                pass
+        return web.Response(body=raw, status=status, content_type=ctype or "application/octet-stream")
 
     async def handle_get_parms(self, _request: web.Request) -> web.Response:
         data = await asyncio.to_thread(read_redacted_parms_ini)
