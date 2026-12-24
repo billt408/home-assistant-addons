@@ -6,6 +6,7 @@ import asyncio
 import base64
 from collections import deque
 from dataclasses import dataclass, field
+import difflib
 import io
 import logging
 import os
@@ -478,7 +479,17 @@ def validate_yaml_text(raw_text: str, *, label: str = "YAML", require_mapping: b
     def _construct_secret(loader: Any, node: Any) -> str:
         return f"!secret {loader.construct_scalar(node)}"
 
+    def _construct_any_tag(loader: Any, tag_suffix: str, node: Any) -> Any:
+        if isinstance(node, yaml.ScalarNode):
+            return f"!{tag_suffix} {loader.construct_scalar(node)}"
+        if isinstance(node, yaml.SequenceNode):
+            return loader.construct_sequence(node)
+        if isinstance(node, yaml.MappingNode):
+            return loader.construct_mapping(node)
+        return None
+
     _SafeSecretLoader.add_constructor("!secret", _construct_secret)
+    _SafeSecretLoader.add_multi_constructor("!", _construct_any_tag)
     try:
         parsed = yaml.load(raw_text, Loader=_SafeSecretLoader)
     except Exception as exc:
@@ -629,6 +640,371 @@ def sanitize_device_filename(raw_name: str) -> str:
     return clean
 
 
+def _parse_semver_tuple(ver_str: str) -> Optional[tuple[int, int, int, int]]:
+    clean = str(ver_str or "").strip()
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-r(\d+))?", clean)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4) or 0))
+
+
+def _is_fw_behind_package(saved_fw: str) -> bool:
+    pkg_t = _parse_semver_tuple(f"{_cfg.APP_VERSION}-r1")
+    sav_t = _parse_semver_tuple(saved_fw)
+    if not sav_t or not pkg_t:
+        return True
+    return sav_t[:3] < pkg_t[:3]
+
+
+def _extract_top_level_blocks(yaml_text: str) -> list[tuple[str, str]]:
+    """Return [(top_key, block_text_with_trailing_nl), ...] preserving exact comments/formatting."""
+    blocks: list[tuple[str, str]] = []
+    cur_key = ""
+    cur_lines: list[str] = []
+    for line in str(yaml_text or "").replace("\r\n", "\n").splitlines(keepends=True):
+        m = re.match(r"^([A-Za-z0-9_.-]+)\s*:(?:\s|$)", line)
+        if m:
+            if cur_key:
+                blocks.append((cur_key, "".join(cur_lines)))
+            cur_key = m.group(1)
+            cur_lines = [line]
+        elif cur_key:
+            cur_lines.append(line)
+    if cur_key:
+        blocks.append((cur_key, "".join(cur_lines)))
+    return blocks
+
+
+def _extract_block_kv_map(block_text: str) -> tuple[dict[str, tuple[str, str]], list[str]]:
+    """Extract direct 1-level child key -> (raw_value, inline_comment) and key order from a top-level YAML block."""
+    kv: dict[str, tuple[str, str]] = {}
+    order: list[str] = []
+    lines = block_text.splitlines()
+    for line in lines[1:]:
+        st = line.strip()
+        if not st or st.startswith("#"):
+            continue
+        m = re.match(r"^(  |\t)([A-Za-z0-9_.-]+)\s*:\s*(.*)$", line)
+        if not m:
+            continue
+        key = m.group(2).strip()
+        val_raw, comment = _split_yaml_value_and_comment(m.group(3))
+        if key not in kv:
+            order.append(key)
+        kv[key] = (val_raw.strip(), comment)
+    return kv, order
+
+
+def _extract_subblock_text(block_text: str, subkey: str) -> str:
+    """Extract a 2-space indented child block (e.g. wifi -> manual_ip:) verbatim if present."""
+    lines = block_text.splitlines(keepends=True)
+    captured: list[str] = []
+    in_sub = False
+    for line in lines[1:]:
+        stripped = line.strip()
+        if not in_sub:
+            if re.match(rf"^  {re.escape(subkey)}\s*:(?:\s|$)", line):
+                in_sub = True
+                captured.append(line)
+            continue
+        if not stripped or stripped.startswith("#"):
+            captured.append(line)
+            continue
+        if re.match(r"^    ", line):
+            captured.append(line)
+        else:
+            break
+    while captured and not captured[-1].strip():
+        captured.pop()
+    return "".join(captured)
+
+
+def match_builtin_preset(
+    *,
+    preset_id: str = "",
+    filename: str = "",
+    device_yaml: str = "",
+    chip: str = "",
+    device_id: str = "",
+) -> dict[str, str]:
+    presets = get_builtin_presets()
+    by_id = {p["id"]: p for p in presets}
+    if preset_id and preset_id in by_id:
+        return by_id[preset_id]
+
+    stem = Path(str(filename or "").strip()).stem.lower()
+    node = extract_yaml_node_name(device_yaml, filename or "node.yaml").lower()
+    dev_l = str(device_id or "").strip().lower()
+    chip_l = str(chip or "").strip().lower()
+    yaml_l = str(device_yaml or "").lower()
+
+    if dev_l in ("device1", "device-1") or node in ("device1", "device-1") or stem in ("device1", "device-1"):
+        return by_id["device1_s3"]
+    if "aht10:" in yaml_l or "pir" in yaml_l:
+        return by_id["device1_s3"]
+    if "c3" in chip_l or "esp32c3" in yaml_l or "seeed_xiao_esp32c3" in yaml_l or stem.startswith("c3"):
+        return by_id["moisture_c3"]
+    return by_id["moisture_s3"]
+
+
+def analyze_yaml_template_status(
+    device_yaml: str,
+    *,
+    filename: str = "",
+    preset_id: str = "",
+    chip: str = "",
+    device_id: str = "",
+) -> dict[str, Any]:
+    preset = match_builtin_preset(
+        preset_id=preset_id,
+        filename=filename,
+        device_yaml=device_yaml,
+        chip=chip,
+        device_id=device_id,
+    )
+    saved_fw = extract_yaml_firmware_version(device_yaml)
+    tpl_fw = extract_yaml_firmware_version(preset["content"]) or f"{_cfg.APP_VERSION}-r1"
+    reasons: list[str] = []
+    if not saved_fw:
+        reasons.append("missing firmware_version substitution")
+    elif _is_fw_behind_package(saved_fw):
+        reasons.append(f"firmware_version {saved_fw} < packaged {tpl_fw}")
+
+    yaml_l = str(device_yaml or "")
+    for feat, marker in (
+        ("MQTT read_now handler", "/read_now"),
+        ("MQTT restart handler", "/restart"),
+        ("restart button entity", "platform: restart"),
+        ("MQTT log_topic stream", "log_topic:"),
+    ):
+        if marker in preset["content"] and marker not in yaml_l:
+            reasons.append(f"missing {feat}")
+    if "sleep_checker" in preset["content"] and "sleep_checker" not in yaml_l:
+        reasons.append("missing sleep_checker keep-awake script")
+
+    return {
+        "matched_preset_id": preset["id"],
+        "matched_preset_label": preset["label"],
+        "matched_preset_filename": preset["filename"],
+        "saved_fw_version": saved_fw,
+        "template_fw_version": tpl_fw,
+        "update_available": bool(reasons),
+        "reasons": reasons,
+    }
+
+
+def merge_yaml_with_latest_template(
+    saved_yaml: str,
+    *,
+    filename: str = "",
+    preset_id: str = "",
+    chip: str = "",
+    device_id: str = "",
+) -> dict[str, Any]:
+    """Merge node-specific settings/secrets/overrides from saved_yaml into the latest packaged preset."""
+    raw_saved = str(saved_yaml or "").replace("\r\n", "\n")
+    if not raw_saved.strip():
+        raise EspHomeValidationError("Saved Device YAML cannot be empty.")
+    validate_yaml_text(raw_saved, label=filename or "device.yaml", require_mapping=True)
+
+    preset = match_builtin_preset(
+        preset_id=preset_id,
+        filename=filename,
+        device_yaml=raw_saved,
+        chip=chip,
+        device_id=device_id,
+    )
+    tpl_text = str(preset["content"] or "").replace("\r\n", "\n")
+    saved_fw = extract_yaml_firmware_version(raw_saved)
+    tpl_fw = extract_yaml_firmware_version(tpl_text) or f"{_cfg.APP_VERSION}-r1"
+
+    saved_blocks = _extract_top_level_blocks(raw_saved)
+    tpl_blocks = _extract_top_level_blocks(tpl_text)
+    saved_map: dict[str, str] = {}
+    for k, blk in saved_blocks:
+        saved_map[k] = blk
+
+    preserved_items: list[str] = []
+    upgraded_items: list[str] = []
+
+    # 1) Determine preserved substitutions
+    saved_subs, saved_sub_order = _extract_block_kv_map(saved_map.get("substitutions", ""))
+    tpl_subs, tpl_sub_order = _extract_block_kv_map(dict(tpl_blocks).get("substitutions", ""))
+
+    # Fallbacks for older templates that lacked substitutions or used sleep_duration
+    inferred_node = extract_yaml_node_name(raw_saved, filename or preset["filename"])
+    if "device_name" not in saved_subs and inferred_node:
+        saved_subs["device_name"] = (inferred_node, "")
+        saved_sub_order.insert(0, "device_name")
+
+    if "sleep_minutes" in tpl_subs and "sleep_minutes" not in saved_subs and "sleep_duration" in saved_subs:
+        sd_val = _unquote_yaml_scalar(saved_subs["sleep_duration"][0])
+        m_min = re.match(r"^(\d+)\s*m", sd_val.lower())
+        if m_min:
+            saved_subs["sleep_minutes"] = (f'"{m_min.group(1)}"', "")
+            saved_sub_order.append("sleep_minutes")
+
+    if "dry_voltage" in tpl_subs and "dry_voltage" not in saved_subs and "dry_voltage_threshold" in saved_subs:
+        saved_subs["dry_voltage"] = saved_subs["dry_voltage_threshold"]
+        saved_sub_order.append("dry_voltage")
+
+    # Target firmware_version: upgrade to current packaged version (or keep if already on current/newer minor & bump revision)
+    sav_t = _parse_semver_tuple(saved_fw)
+    pkg_t = _parse_semver_tuple(tpl_fw)
+    if sav_t and pkg_t and sav_t[:3] >= pkg_t[:3]:
+        target_fw = _increment_firmware_revision(saved_fw)
+    else:
+        target_fw = tpl_fw
+
+    merged_subs_lines: list[str] = ["substitutions:\n"]
+    used_sub_keys: set[str] = set()
+    kept_sub_summary: list[str] = []
+    for k in tpl_sub_order:
+        used_sub_keys.add(k)
+        if k == "firmware_version":
+            _, cmt = tpl_subs[k]
+            merged_subs_lines.append(f'  firmware_version: "{target_fw}"{cmt}\n')
+            continue
+        if k in saved_subs:
+            val_s, cmt_s = saved_subs[k]
+            _, cmt_t = tpl_subs[k]
+            final_cmt = cmt_s or cmt_t
+            merged_subs_lines.append(f"  {k}: {val_s}{final_cmt}\n")
+            kept_sub_summary.append(f"{k}={_unquote_yaml_scalar(val_s)}")
+        else:
+            val_t, cmt_t = tpl_subs[k]
+            merged_subs_lines.append(f"  {k}: {val_t}{cmt_t}\n")
+
+    for k in saved_sub_order:
+        if k in used_sub_keys or k == "firmware_version":
+            continue
+        val_s, cmt_s = saved_subs[k]
+        merged_subs_lines.append(f"  {k}: {val_s}{cmt_s}\n")
+        kept_sub_summary.append(f"{k}={_unquote_yaml_scalar(val_s)}")
+
+    if kept_sub_summary:
+        preserved_items.append("substitutions (" + ", ".join(kept_sub_summary) + ")")
+
+    # 2) Extract saved !secret references for api & ota + optional wifi overrides
+    api_secret_m = re.search(
+        r"^api:\s*(?:\n[ \t]+[^\n]*)*?\n[ \t]+key:\s*(!secret\s+[A-Za-z0-9_.-]+)",
+        raw_saved,
+        re.MULTILINE,
+    )
+    ota_secret_m = re.search(
+        r"^ota:\s*(?:\n[ \t]+[^\n]*)*?\n[ \t]+password:\s*(!secret\s+[A-Za-z0-9_.-]+)",
+        raw_saved,
+        re.MULTILINE,
+    )
+    saved_ap_pw_m = re.search(
+        r"^  ap:\s*\n(?:    [^\n]*\n)*?    password:\s*(\"[^\"]+\"|'[^']+'|[^#\n]+)",
+        saved_map.get("wifi", ""),
+        re.MULTILINE,
+    )
+    saved_manual_ip = _extract_subblock_text(saved_map.get("wifi", ""), "manual_ip")
+    saved_use_addr_m = re.search(r"^  use_address:\s*([^\n#]+)", saved_map.get("wifi", ""), re.MULTILINE)
+    saved_domain_m = re.search(r"^  domain:\s*([^\n#]+)", saved_map.get("wifi", ""), re.MULTILINE)
+
+    # Preserve leading header comment from template (first comment line)
+    header_comments: list[str] = []
+    for ln in tpl_text.splitlines(keepends=True):
+        if ln.lstrip().startswith("#") or not ln.strip():
+            header_comments.append(ln)
+            if ln.strip() == "":
+                break
+        else:
+            break
+
+    tpl_keys = {k for k, _ in tpl_blocks}
+    out_blocks: list[str] = []
+    for k, blk in tpl_blocks:
+        if k == "substitutions":
+            out_blocks.append("".join(merged_subs_lines) + "\n")
+        elif k == "api" and api_secret_m:
+            saved_api_ref = api_secret_m.group(1).strip()
+            new_blk = re.sub(r"!secret\s+[A-Za-z0-9_.-]+", saved_api_ref, blk, count=1)
+            out_blocks.append(new_blk)
+            preserved_items.append(f"api key ({saved_api_ref})")
+        elif k == "ota" and ota_secret_m:
+            saved_ota_ref = ota_secret_m.group(1).strip()
+            new_blk = re.sub(r"!secret\s+[A-Za-z0-9_.-]+", saved_ota_ref, blk, count=1)
+            out_blocks.append(new_blk)
+            preserved_items.append(f"ota password ({saved_ota_ref})")
+        elif k == "wifi":
+            new_blk = blk
+            if saved_ap_pw_m:
+                ap_pw_raw = saved_ap_pw_m.group(1).strip()
+                if ap_pw_raw and "<FALLBACK" not in ap_pw_raw:
+                    new_blk = re.sub(
+                        r"(^  ap:\s*\n(?:    [^\n]*\n)*?    password:\s*)([^\n]+)",
+                        lambda m: m.group(1) + ap_pw_raw,
+                        new_blk,
+                        count=1,
+                        flags=re.MULTILINE,
+                    )
+            extra_wifi: list[str] = []
+            if saved_use_addr_m and "use_address:" not in new_blk:
+                extra_wifi.append(f"  use_address: {saved_use_addr_m.group(1).strip()}\n")
+                preserved_items.append(f"wifi use_address ({saved_use_addr_m.group(1).strip()})")
+            if saved_domain_m and "domain:" not in new_blk:
+                extra_wifi.append(f"  domain: {saved_domain_m.group(1).strip()}\n")
+            if saved_manual_ip and "manual_ip:" not in new_blk:
+                extra_wifi.append(saved_manual_ip + ("\n" if not saved_manual_ip.endswith("\n") else ""))
+                preserved_items.append("wifi manual_ip")
+            if extra_wifi:
+                if not new_blk.endswith("\n"):
+                    new_blk += "\n"
+                new_blk = new_blk.rstrip("\n") + "\n" + "".join(extra_wifi) + "\n"
+            out_blocks.append(new_blk)
+        else:
+            out_blocks.append(blk)
+
+    # Append any custom top-level YAML sections from saved_yaml that are not in the template
+    extra_custom_blocks: list[tuple[str, str]] = [
+        (k, blk) for k, blk in saved_blocks if k not in tpl_keys
+    ]
+    if extra_custom_blocks:
+        custom_chunk = "# Preserved custom section(s) from saved YAML\n" + "".join(
+            blk if blk.endswith("\n") else blk + "\n" for _, blk in extra_custom_blocks
+        )
+        out_blocks.append(custom_chunk)
+        preserved_items.append(
+            "custom sections (" + ", ".join(k for k, _ in extra_custom_blocks) + ")"
+        )
+
+    merged_yaml = "".join(header_comments) + "".join(out_blocks)
+    merged_yaml = re.sub(r"\n{3,}", "\n\n", merged_yaml).rstrip() + "\n"
+
+    upgraded_items.append(f"firmware_version: {saved_fw or 'none'} -> {target_fw}")
+    upgraded_items.append(f"Template synced from {preset['label']}")
+    if raw_saved.strip() == merged_yaml.strip():
+        upgraded_items = [f"Already up to date with {preset['label']} ({target_fw})"]
+
+    diff_lines = list(
+        difflib.unified_diff(
+            raw_saved.splitlines(),
+            merged_yaml.splitlines(),
+            fromfile=f"saved/{filename or preset['filename']}",
+            tofile=f"merged/{filename or preset['filename']}",
+            lineterm="",
+            n=2,
+        )
+    )
+
+    return {
+        "filename": filename or f"{inferred_node}.yaml",
+        "preset_id": preset["id"],
+        "preset_label": preset["label"],
+        "saved_fw_version": saved_fw,
+        "template_fw_version": target_fw,
+        "merged_yaml": merged_yaml,
+        "changed": raw_saved.strip() != merged_yaml.strip(),
+        "preserved_items": preserved_items,
+        "upgraded_items": upgraded_items,
+        "diff_lines": diff_lines[:350],
+    }
+
+
 def list_saved_device_yamls() -> list[dict[str, Any]]:
     base = _esphome_dir()
     items: list[dict[str, Any]] = []
@@ -638,12 +1014,19 @@ def list_saved_device_yamls() -> list[dict[str, Any]]:
         try:
             text = p.read_text(encoding="utf-8", errors="replace")
             stat = p.stat()
+            status = analyze_yaml_template_status(text, filename=p.name)
             items.append(
                 {
                     "filename": p.name,
                     "updated_ts": int(stat.st_mtime),
                     "size_bytes": int(stat.st_size),
                     "content": text,
+                    "firmware_version": status["saved_fw_version"],
+                    "template_fw_version": status["template_fw_version"],
+                    "matched_preset_id": status["matched_preset_id"],
+                    "matched_preset_label": status["matched_preset_label"],
+                    "update_available": status["update_available"],
+                    "update_reasons": status["reasons"],
                 }
             )
         except OSError:
@@ -1995,6 +2378,56 @@ class EspHomeFlasherManager:
             except Exception:
                 pass
         return True
+
+    def save_device_yaml(
+        self,
+        *,
+        filename: str,
+        device_yaml: str,
+        secrets_yaml: Optional[str] = None,
+        auto_fill_secrets: bool = True,
+        bump_fw: bool = True,
+    ) -> dict[str, Any]:
+        clean_file = sanitize_device_filename(filename)
+        validate_yaml_text(device_yaml, label=clean_file, require_mapping=True)
+
+        sec_path = ensure_secrets_file()
+        seeded_keys: list[str] = []
+        with _SECRETS_LOCK:
+            existing_sec = sec_path.read_text(encoding="utf-8-sig") if sec_path.exists() else ""
+            if secrets_yaml is not None and secrets_yaml.strip():
+                merged_sec = merge_redacted_secrets_yaml_text(secrets_yaml, existing_sec)
+            else:
+                merged_sec = existing_sec
+            if auto_fill_secrets:
+                merged_sec, seeded_keys = auto_seed_missing_secrets(merged_sec, device_yaml)
+            validate_yaml_text(merged_sec, label="secrets.yaml", require_mapping=True)
+            _atomic_write(sec_path, merged_sec, mode=0o600)
+
+        dev_path = _esphome_dir() / clean_file
+        prev_yaml = dev_path.read_text(encoding="utf-8", errors="replace") if dev_path.is_file() else None
+        normalized_dev_yaml = str(device_yaml or "").replace("\r\n", "\n")
+        if normalized_dev_yaml and not normalized_dev_yaml.endswith("\n"):
+            normalized_dev_yaml += "\n"
+        fw_bumped = False
+        if bump_fw or not dev_path.is_file():
+            normalized_dev_yaml, fw_version, fw_bumped = bump_yaml_firmware_version(
+                normalized_dev_yaml, prev_yaml
+            )
+        else:
+            fw_version = extract_yaml_firmware_version(normalized_dev_yaml)
+        _atomic_write(dev_path, normalized_dev_yaml, mode=0o644)
+
+        return {
+            "filename": clean_file,
+            "path": str(dev_path),
+            "device_yaml": normalized_dev_yaml,
+            "firmware_version": fw_version or None,
+            "fw_bumped": fw_bumped,
+            "seeded_secrets": seeded_keys,
+            "secrets": read_redacted_secrets(),
+            "devices": list_saved_device_yamls(),
+        }
 
     async def start_job(
         self,

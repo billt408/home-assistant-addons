@@ -1757,3 +1757,90 @@ code, pre, .font-mono {
 #wake-wait-modal-backdrop {
   z-index: 70;
 }
+
+.merge-banner-neutral,
+.merge-banner-amber,
+.merge-banner-ok {
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-size: 11px;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.merge-banner-neutral {
+  background-color: #f8fafc;
+  border: 1px solid #cbd5e1;
+  color: #334155;
+}
+
+.merge-banner-amber {
+  background-color: #fffbeb;
+  border: 1px solid #fcd34d;
+  color: #78350f;
+}
+
+.merge-banner-ok {
+  background-color: #ecfdf5;
+  border: 1px solid #6ee7b7;
+  color: #065f46;
+}
+
+.merge-banner-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.merge-banner-text {
+  flex: 1 1 240px;
+}
+
+.merge-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.flash-diff-pre {
+  margin: 0;
+  max-height: 220px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 5px;
+  border: 1px solid #1e293b;
+  background-color: #020617;
+  color: #cbd5e1;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre;
+}
+
+.flash-diff-pre .diff-add {
+  display: block;
+  color: #6ee7b7;
+  background-color: rgba(16, 185, 129, 0.14);
+}
+
+.flash-diff-pre .diff-del {
+  display: block;
+  color: #fda4af;
+  background-color: rgba(244, 63, 94, 0.15);
+}
+
+.flash-diff-pre .diff-hunk {
+  display: block;
+  color: #7dd3fc;
+  font-weight: 600;
+}
+
+.flash-diff-pre .diff-ctx {
+  display: block;
+  color: #94a3b8;
+}

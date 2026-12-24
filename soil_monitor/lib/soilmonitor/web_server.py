@@ -20,9 +20,11 @@ from lib.soilmonitor import config as _cfg
 from lib.soilmonitor.esphome_flasher import (
     EspHomeFlasherManager,
     EspHomeValidationError,
+    analyze_yaml_template_status,
     get_device_yaml_for_node,
     get_webserver_credentials,
     list_usb_ports,
+    merge_yaml_with_latest_template,
     save_secrets_yaml,
 )
 from lib.soilmonitor.parms_watcher import (
@@ -103,6 +105,8 @@ class SoilWebServer:
         app.router.add_get("/api/esphome/state", self.handle_esphome_state)
         app.router.add_get("/api/esphome/usb-ports", self.handle_esphome_usb_ports)
         app.router.add_post("/api/esphome/secrets", self.handle_esphome_save_secrets)
+        app.router.add_post("/api/esphome/save", self.handle_esphome_save_device)
+        app.router.add_post("/api/esphome/merge", self.handle_esphome_merge_template)
         app.router.add_get("/api/esphome/remote-config", self.handle_esphome_get_remote_config)
         app.router.add_post("/api/esphome/remote-config", self.handle_esphome_save_remote_config)
         app.router.add_post("/api/esphome/remote-test", self.handle_esphome_test_remote)
@@ -460,6 +464,12 @@ class SoilWebServer:
         if sensor is None:
             return web.json_response({"status": "error", "message": "Sensor not found."}, status=404)
         info = await asyncio.to_thread(get_device_yaml_for_node, device_id, str(sensor.get("chip") or ""))
+        status_meta = analyze_yaml_template_status(
+            info["content"],
+            filename=info["filename"],
+            chip=str(sensor.get("chip") or ""),
+            device_id=device_id,
+        )
         download = request.query.get("download", "").strip() in ("1", "true", "yes")
         if download:
             return web.Response(
@@ -467,7 +477,7 @@ class SoilWebServer:
                 content_type="text/yaml",
                 headers={"Content-Disposition": f'attachment; filename="{info["filename"]}"'},
             )
-        return web.json_response({"status": "ok", "device_id": device_id, **info})
+        return web.json_response({"status": "ok", "device_id": device_id, **info, "template_status": status_meta})
 
     async def handle_get_device_system_logs(self, request: web.Request) -> web.Response:
         device_id = request.match_info.get("device_id", "").strip()
@@ -886,6 +896,57 @@ class SoilWebServer:
         except Exception as exc:
             logging.warning("ESPHOME_REMOTE_TEST_ERROR detail=%s", exc)
             return web.json_response({"status": "error", "message": str(exc)}, status=502)
+
+    async def handle_esphome_save_device(self, request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Expected JSON object.")
+        except Exception as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        try:
+            res = await asyncio.to_thread(
+                self.flasher.save_device_yaml,
+                filename=str(payload.get("filename") or "moisture4.yaml"),
+                device_yaml=str(payload.get("device_yaml") or ""),
+                secrets_yaml=payload.get("secrets_yaml"),
+                auto_fill_secrets=bool(payload.get("auto_fill_secrets", True)),
+                bump_fw=bool(payload.get("bump_fw", True)),
+            )
+            logging.info(
+                "ESPHOME_DEVICE_YAML_SAVED file=%s fw=%s",
+                res["filename"],
+                res.get("firmware_version"),
+            )
+            return web.json_response({"status": "ok", **res})
+        except EspHomeValidationError as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        except Exception as exc:
+            logging.error("ESPHOME_SAVE_YAML_ERROR detail=%s", exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    async def handle_esphome_merge_template(self, request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Expected JSON object.")
+        except Exception as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        try:
+            res = await asyncio.to_thread(
+                merge_yaml_with_latest_template,
+                str(payload.get("device_yaml") or ""),
+                filename=str(payload.get("filename") or ""),
+                preset_id=str(payload.get("preset_id") or ""),
+                chip=str(payload.get("chip") or ""),
+                device_id=str(payload.get("device_id") or ""),
+            )
+            return web.json_response({"status": "ok", **res})
+        except EspHomeValidationError as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        except Exception as exc:
+            logging.error("ESPHOME_MERGE_YAML_ERROR detail=%s", exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
 
     async def handle_esphome_start_job(self, request: web.Request) -> web.Response:
         try:

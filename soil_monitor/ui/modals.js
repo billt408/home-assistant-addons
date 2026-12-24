@@ -152,6 +152,8 @@
       targetMode: 'usb', // usb | ota
       selectedUsbPort: '',
       otaTarget: '',
+      targetSensorId: '',
+      targetChip: '',
       filename: 'moisture4.yaml',
       selectedTemplateKey: '',
       deviceYaml: '',
@@ -159,6 +161,13 @@
       secretsRedactedCount: 0,
       missingWifi: [],
       autoFillSecrets: true,
+      autoHandleSleep: true,
+      restoreSleepAfterOta: true,
+      saveBusy: false,
+      mergeBusy: false,
+      mergeReport: null,
+      showMergeDiff: false,
+      pendingOtaContext: null,
       errorMsg: '',
       activeJob: null,
       pollTimer: null,
@@ -2043,9 +2052,13 @@
         preEl.scrollTop = preEl.scrollHeight;
       }
       if (cancelBtn) cancelBtn.disabled = !running;
-      if (buildBtn) buildBtn.disabled = running || flashState.busy || flashState.cleanBusy || !flashState.esphomeAvailable;
-      if (compileBtn) compileBtn.disabled = running || flashState.busy || flashState.cleanBusy || !flashState.esphomeAvailable;
-      if (uploadBtn) uploadBtn.disabled = running || flashState.busy || flashState.cleanBusy || !flashState.esphomeAvailable;
+      if (buildBtn) buildBtn.disabled = running || flashState.busy || flashState.saveBusy || flashState.mergeBusy || flashState.cleanBusy || !flashState.esphomeAvailable;
+      if (compileBtn) compileBtn.disabled = running || flashState.busy || flashState.saveBusy || flashState.mergeBusy || flashState.cleanBusy || !flashState.esphomeAvailable;
+      if (uploadBtn) uploadBtn.disabled = running || flashState.busy || flashState.saveBusy || flashState.mergeBusy || flashState.cleanBusy || !flashState.esphomeAvailable;
+      var saveYamlBtn = document.getElementById('flash-save-yaml-btn');
+      if (saveYamlBtn) saveYamlBtn.disabled = running || flashState.busy || flashState.saveBusy || flashState.mergeBusy;
+      var mergeBtn = document.getElementById('flash-merge-template-btn');
+      if (mergeBtn) mergeBtn.disabled = running || flashState.busy || flashState.saveBusy || flashState.mergeBusy;
       var envWrap = document.getElementById('flash-env-banner-wrap');
       if (envWrap) {
         envWrap.innerHTML = buildFlashEnvBannerHtml();
@@ -2108,11 +2121,6 @@
                 scheduleFlashJobPoll(jobId);
                 return;
               }
-              if (json.job.status === 'ok') {
-                deps.notify('ok', 'ESPHome ' + json.job.mode + ' finished for ' + json.job.filename);
-              } else if (json.job.status === 'error') {
-                deps.notify('err', json.job.error || 'ESPHome job failed');
-              }
               refreshRemoteCardOnly();
               refreshFlashSecretsAndDevices();
               if (
@@ -2120,6 +2128,47 @@
                 (flashState.buildHost === 'remote' && json.job.mode !== 'upload_only')
               ) {
                 probeRemoteHostSilently();
+              }
+
+              if (json.job.status === 'ok') {
+                var otaCtx = flashState.pendingOtaContext;
+                if (otaCtx && otaCtx.awaitingWake && json.job.mode === 'compile_only') {
+                  otaCtx.awaitingWake = false;
+                  await continueOtaFlashAfterCompile(otaCtx);
+                  return;
+                }
+                if (otaCtx && (json.job.mode === 'upload_only' || json.job.mode === 'compile_and_flash')) {
+                  flashState.pendingOtaContext = null;
+                  if (otaCtx.autoEnabledKeepAwake && otaCtx.restoreSleepAfter && otaCtx.sensor) {
+                    try {
+                      await fetch(
+                        'api/sensors/' + encodeURIComponent(otaCtx.sensor.device_id) + '/keep-awake',
+                        {
+                          method: 'POST',
+                          headers: { 'Content-Type': 'application/json' },
+                          body: JSON.stringify({ keep_awake: false }),
+                        }
+                      );
+                      deps.notify(
+                        'ok',
+                        'OTA flash finished for ' + json.job.filename + ' · Deep Sleep restored (ON) for ' + otaCtx.sensor.device_id
+                      );
+                      if (deps.fetchAll) deps.fetchAll();
+                    } catch (_kaErr) {
+                      deps.notify('ok', 'ESPHome ' + json.job.mode + ' finished for ' + json.job.filename);
+                    }
+                  } else {
+                    deps.notify('ok', 'ESPHome ' + json.job.mode + ' finished for ' + json.job.filename);
+                    if (deps.fetchAll) deps.fetchAll();
+                  }
+                } else {
+                  deps.notify('ok', 'ESPHome ' + json.job.mode + ' finished for ' + json.job.filename);
+                }
+              } else if (json.job.status === 'error') {
+                flashState.pendingOtaContext = null;
+                deps.notify('err', json.job.error || 'ESPHome job failed');
+              } else if (json.job.status === 'cancelled') {
+                flashState.pendingOtaContext = null;
               }
             }
           }
@@ -2382,6 +2431,274 @@
       }
     }
 
+    function resolveFlashTargetSensor() {
+      var st = deps.getState ? deps.getState() : null;
+      var sensors = (st && Array.isArray(st.sensors) ? st.sensors : []) || [];
+      if (!sensors.length) return null;
+
+      if (flashState.targetSensorId) {
+        var direct = sensors.find(function (s) {
+          return s.device_id === flashState.targetSensorId;
+        });
+        if (direct) return direct;
+      }
+
+      var yamlNode = extractYamlNodeName(flashState.deviceYaml).toLowerCase();
+      var stem = filenameStem(flashState.filename).toLowerCase();
+      var otaHost = String(flashState.otaTarget || '').trim().toLowerCase().replace(/\.local$/, '');
+
+      return (
+        sensors.find(function (s) {
+          var idL = String(s.device_id || '').toLowerCase();
+          var nnL = String(s.node_name || '').toLowerCase();
+          var ipL = String(s.ip_address || '').toLowerCase();
+          return (
+            (yamlNode && (idL === yamlNode || nnL === yamlNode || idL.replace(/_/g, '-') === yamlNode)) ||
+            (stem && (idL === stem || nnL === stem || idL.replace(/_/g, '-') === stem)) ||
+            (otaHost && (ipL === otaHost || idL === otaHost || nnL === otaHost))
+          );
+        }) || null
+      );
+    }
+
+    function extractYamlFwVersion(yamlText) {
+      var m = String(yamlText || '').match(/^[ \t]*firmware_version[ \t]*:[ \t]*["']?([^"'\r\n#]+)["']?/m);
+      return m && m[1] ? m[1].trim() : '';
+    }
+
+    function parseSemver3(verStr) {
+      var m = String(verStr || '').trim().match(/^(\d+)\.(\d+)\.(\d+)/);
+      if (!m) return null;
+      return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)];
+    }
+
+    function matchPresetForCurrentYaml() {
+      var presets = flashState.presets || [];
+      if (!presets.length) return null;
+      var sel = String(flashState.selectedTemplateKey || '');
+      if (sel.indexOf('preset:') === 0) {
+        var pid = sel.slice(7);
+        var exp = presets.find(function (p) { return p.id === pid; });
+        if (exp) return exp;
+      }
+      var yamlL = String(flashState.deviceYaml || '').toLowerCase();
+      var stem = filenameStem(flashState.filename).toLowerCase();
+      var node = extractYamlNodeName(flashState.deviceYaml).toLowerCase();
+      var sensor = resolveFlashTargetSensor();
+      var chipL = String((sensor && sensor.chip) || flashState.targetChip || '').toLowerCase();
+
+      if (stem === 'device1' || node === 'device1' || yamlL.indexOf('aht10:') !== -1 || yamlL.indexOf('pir') !== -1) {
+        return presets.find(function (p) { return p.id === 'device1_s3'; }) || presets[0];
+      }
+      if (chipL.indexOf('c3') !== -1 || yamlL.indexOf('esp32c3') !== -1 || stem.indexOf('c3') === 0) {
+        return presets.find(function (p) { return p.id === 'moisture_c3'; }) || presets[0];
+      }
+      return presets.find(function (p) { return p.id === 'moisture_s3'; }) || presets[0];
+    }
+
+    function computeFlashMergeMeta() {
+      var curYaml = String(flashState.deviceYaml || '');
+      var curFw = extractYamlFwVersion(curYaml);
+      var preset = matchPresetForCurrentYaml();
+      var tplFw = preset ? extractYamlFwVersion(preset.content) : '';
+      var curSem = parseSemver3(curFw);
+      var tplSem = parseSemver3(tplFw);
+      var behindSemver = false;
+      if (!curFw && tplFw) {
+        behindSemver = true;
+      } else if (curSem && tplSem) {
+        if (curSem[0] !== tplSem[0]) behindSemver = curSem[0] < tplSem[0];
+        else if (curSem[1] !== tplSem[1]) behindSemver = curSem[1] < tplSem[1];
+        else behindSemver = curSem[2] < tplSem[2];
+      }
+      var missingHandlers = [];
+      if (preset) {
+        if (preset.content.indexOf('/read_now') !== -1 && curYaml.indexOf('/read_now') === -1) missingHandlers.push('read_now');
+        if (preset.content.indexOf('/restart') !== -1 && curYaml.indexOf('/restart') === -1) missingHandlers.push('restart');
+        if (preset.content.indexOf('platform: restart') !== -1 && curYaml.indexOf('platform: restart') === -1) missingHandlers.push('restart button');
+        if (preset.content.indexOf('sleep_checker') !== -1 && curYaml.indexOf('sleep_checker') === -1) missingHandlers.push('sleep_checker');
+      }
+      var savedMatch = (flashState.savedDevices || []).find(function (d) {
+        return d.filename === flashState.filename;
+      });
+      var isDirty = savedMatch
+        ? savedMatch.content.replace(/\r\n/g, '\n').trim() !== curYaml.replace(/\r\n/g, '\n').trim()
+        : !!curYaml.trim();
+      return {
+        preset: preset,
+        curFw: curFw,
+        tplFw: tplFw,
+        behindSemver: behindSemver,
+        missingHandlers: missingHandlers,
+        updateAvailable: behindSemver || missingHandlers.length > 0,
+        savedMatch: savedMatch,
+        isDirty: isDirty,
+      };
+    }
+
+    function buildFlashMergeBannerHtml() {
+      var meta = computeFlashMergeMeta();
+      var presetLabel = meta.preset ? meta.preset.label : 'Latest Packaged Template';
+      var tplFw = meta.tplFw || 'latest';
+      var running = !!(flashState.activeJob && flashState.activeJob.status === 'running');
+      var disabledAttr = (running || flashState.busy || flashState.saveBusy || flashState.mergeBusy) ? ' disabled' : '';
+
+      var statusText = '';
+      var boxClass = 'merge-banner-neutral';
+      if (flashState.mergeReport && !flashState.mergeReport.changed) {
+        statusText = 'Already up to date with <strong>' + escapeHtml(flashState.mergeReport.preset_label) + '</strong> (<span class="font-mono">' + escapeHtml(flashState.mergeReport.template_fw_version) + '</span>).';
+      } else if (flashState.mergeReport && flashState.mergeReport.changed) {
+        boxClass = 'merge-banner-ok';
+        statusText =
+          'Merged <strong>' + escapeHtml(flashState.mergeReport.template_fw_version) + '</strong> (' + escapeHtml(flashState.mergeReport.preset_label) + '). Preserved: ' +
+          escapeHtml((flashState.mergeReport.preserved_items || []).join(' · ') || 'node settings') +
+          (meta.isDirty ? ' · <em>Unsaved in editor (Save YAML or Build &amp; Flash saves automatically)</em>' : '');
+      } else if (meta.updateAvailable) {
+        boxClass = 'merge-banner-amber';
+        var reasonDesc = meta.behindSemver
+          ? 'Editor YAML is <span class="font-mono">' + escapeHtml(meta.curFw || 'unversioned') + '</span> · Packaged template is <span class="font-mono">' + escapeHtml(tplFw) + '</span>'
+          : 'Missing packaged handlers: <span class="font-mono">' + escapeHtml(meta.missingHandlers.join(', ')) + '</span>';
+        statusText = reasonDesc + ' (' + escapeHtml(presetLabel) + '). Merge preserves your node substitutions, voltages, and <span class="font-mono">!secret</span> keys.';
+      } else {
+        statusText =
+          'Template parity: <span class="font-mono">' + escapeHtml(meta.curFw || tplFw) + '</span>' +
+          (meta.savedMatch
+            ? (meta.isDirty ? ' · Unsaved changes in editor (saved automatically on Compile/Flash)' : ' · Saved at <span class="font-mono">/data/esphome/' + escapeHtml(meta.savedMatch.filename) + '</span>')
+            : ' · Not saved on disk yet (Save YAML or Compile/Flash saves to disk)');
+      }
+
+      var diffHtml = '';
+      if (flashState.mergeReport && flashState.showMergeDiff && Array.isArray(flashState.mergeReport.diff_lines) && flashState.mergeReport.diff_lines.length) {
+        diffHtml =
+          '<pre class="flash-diff-pre">' +
+          flashState.mergeReport.diff_lines
+            .map(function (ln) {
+              var cls = ln.indexOf('+') === 0 && ln.indexOf('+++') !== 0
+                ? 'diff-add'
+                : ln.indexOf('-') === 0 && ln.indexOf('---') !== 0
+                ? 'diff-del'
+                : ln.indexOf('@@') === 0
+                ? 'diff-hunk'
+                : 'diff-ctx';
+              return '<span class="' + cls + '">' + escapeHtml(ln) + '</span>';
+            })
+            .join('\n') +
+          '</pre>';
+      }
+
+      return (
+        '<div class="' + boxClass + '">' +
+        '  <div class="merge-banner-row">' +
+        '    <div class="merge-banner-text">' + statusText + '</div>' +
+        '    <div class="merge-banner-actions">' +
+        '      <button type="button" id="flash-merge-template-btn" class="' + (meta.updateAvailable ? 'btn-amber' : 'btn-secondary') + '" style="padding:3px 9px;font-size:11px;"' + disabledAttr + '>' +
+        (flashState.mergeBusy ? 'Merging...' : 'Merge Latest Template') +
+        '</button>' +
+        (flashState.mergeReport && flashState.mergeReport.changed
+          ? '<button type="button" id="flash-toggle-diff-btn" class="btn-secondary" style="padding:3px 9px;font-size:11px;">' +
+            (flashState.showMergeDiff ? 'Hide Diff' : 'View Diff') +
+            '</button>'
+          : '') +
+        '    </div>' +
+        '  </div>' +
+        diffHtml +
+        '</div>'
+      );
+    }
+
+    function updateFlashMergeBannerOnly() {
+      var wrap = document.getElementById('flash-merge-banner-wrap');
+      if (!wrap) return;
+      wrap.innerHTML = buildFlashMergeBannerHtml();
+      var mBtn = document.getElementById('flash-merge-template-btn');
+      if (mBtn) mBtn.addEventListener('click', mergeFlashYamlWithTemplate);
+      var dBtn = document.getElementById('flash-toggle-diff-btn');
+      if (dBtn) {
+        dBtn.addEventListener('click', function () {
+          flashState.showMergeDiff = !flashState.showMergeDiff;
+          updateFlashMergeBannerOnly();
+        });
+      }
+    }
+
+    async function saveDeviceYamlFromFlashModal() {
+      syncFlashInputsToState();
+      flashState.saveBusy = true;
+      flashState.errorMsg = '';
+      renderFlashModal();
+      try {
+        var res = await fetch('api/esphome/save', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filename: flashState.filename.trim() || 'moisture4.yaml',
+            device_yaml: flashState.deviceYaml,
+            secrets_yaml: flashState.secretsYaml,
+            auto_fill_secrets: flashState.autoFillSecrets,
+            bump_fw: true,
+          }),
+        });
+        var json = await res.json();
+        if (!res.ok) throw new Error(json.message || 'Failed to save Device YAML');
+        if (json.filename) flashState.filename = json.filename;
+        if (json.device_yaml) flashState.deviceYaml = json.device_yaml;
+        if (Array.isArray(json.devices)) flashState.savedDevices = json.devices;
+        if (json.secrets) {
+          flashState.secretsYaml = String(json.secrets.content || '');
+          flashState.secretsRedactedCount = Number(json.secrets.redacted_count || 0);
+          flashState.missingWifi = Array.isArray(json.secrets.missing_wifi) ? json.secrets.missing_wifi : [];
+        }
+        flashState.selectedTemplateKey = 'saved:' + flashState.filename;
+        deps.notify('ok', 'Saved /data/esphome/' + flashState.filename + (json.firmware_version ? ' (' + json.firmware_version + ')' : ''));
+      } catch (err) {
+        flashState.errorMsg = err && err.message ? err.message : 'Save Device YAML failed';
+      } finally {
+        flashState.saveBusy = false;
+        renderFlashModal();
+      }
+    }
+
+    async function mergeFlashYamlWithTemplate() {
+      syncFlashInputsToState();
+      var meta = computeFlashMergeMeta();
+      var targetSensor = resolveFlashTargetSensor();
+      flashState.mergeBusy = true;
+      flashState.errorMsg = '';
+      updateFlashMergeBannerOnly();
+      try {
+        var res = await fetch('api/esphome/merge', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filename: flashState.filename.trim() || 'moisture4.yaml',
+            device_yaml: flashState.deviceYaml,
+            preset_id: meta.preset ? meta.preset.id : '',
+            chip: (targetSensor && targetSensor.chip) || flashState.targetChip || '',
+            device_id: (targetSensor && targetSensor.device_id) || flashState.targetSensorId || '',
+          }),
+        });
+        var json = await res.json();
+        if (!res.ok) throw new Error(json.message || 'Merge failed');
+        flashState.mergeReport = json;
+        flashState.showMergeDiff = !!json.changed;
+        if (json.merged_yaml) {
+          flashState.deviceYaml = json.merged_yaml;
+          var area = document.getElementById('flash-device-yaml');
+          if (area) area.value = flashState.deviceYaml;
+        }
+        if (json.changed) {
+          deps.notify('ok', 'Merged ' + (json.template_fw_version || 'latest template') + ' while keeping your node settings');
+        } else {
+          deps.notify('ok', 'YAML is already up to date with ' + (json.preset_label || 'latest template'));
+        }
+      } catch (err) {
+        flashState.errorMsg = err && err.message ? err.message : 'Merge failed';
+      } finally {
+        flashState.mergeBusy = false;
+        renderFlashModal();
+      }
+    }
+
     async function saveSecretsFromFlashModal() {
       syncFlashInputsToState();
       flashState.busy = true;
@@ -2411,25 +2728,9 @@
       }
     }
 
-    async function startFlashJob(mode) {
-      syncFlashInputsToState();
-      flashState.errorMsg = '';
-      var target = '';
-      if (mode !== 'compile_only') {
-        target =
-          flashState.targetMode === 'ota'
-            ? flashState.otaTarget.trim()
-            : flashState.selectedUsbPort.trim();
-        if (!target) {
-          flashState.errorMsg =
-            flashState.targetMode === 'ota'
-              ? 'Enter an OTA hostname or IP (e.g. moisture4.local or 192.168.1.85).'
-              : 'No USB serial port selected. Plug the ESP32 into Pi 4B USB and click Rescan USB, or switch to Wi-Fi OTA.';
-          renderFlashModal();
-          return;
-        }
-      }
+    async function executeFlashJobDirect(mode, target) {
       flashState.busy = true;
+      flashState.errorMsg = '';
       renderFlashModal();
       try {
         var res = await fetch('api/esphome/jobs', {
@@ -2461,15 +2762,175 @@
           scheduleFlashJobPoll(json.job.job_id);
         }
       } catch (err) {
+        flashState.pendingOtaContext = null;
         flashState.busy = false;
         flashState.errorMsg = err && err.message ? err.message : 'Could not start ESPHome job';
         renderFlashModal();
       }
     }
 
+    async function continueOtaFlashAfterCompile(otaCtx) {
+      var sensor = otaCtx && otaCtx.sensor;
+      var target = otaCtx && otaCtx.target;
+      if (!sensor || !target) {
+        flashState.pendingOtaContext = null;
+        return;
+      }
+      try {
+        var pRes = await fetch('api/sensors/' + encodeURIComponent(sensor.device_id) + '/probe');
+        var pJson = await pRes.json();
+        if (pRes.ok && pJson.online) {
+          deps.notify('ok', sensor.device_id + ' is awake — starting Wi-Fi OTA upload...');
+          await executeFlashJobDirect('upload_only', target);
+          return;
+        }
+        openWakeWaitModal({
+          sensor: sensor,
+          actionLabel: 'Wi-Fi OTA Upload (' + flashState.filename + ')',
+          sleepMinutes: (pJson && pJson.sleep_minutes) || sensor.sleep_minutes,
+          lastContactTs: (pJson && pJson.last_contact_ts) || sensor.last_ts || sensor.last_rssi_ts,
+          estWakeTs: pJson && pJson.estimated_next_wake_ts,
+          sinceTs: Math.floor(Date.now() / 1000) - 2,
+          keepAwakeNotice:
+            'Firmware is saved & compiled. Retained Keep Awake (deep_sleep=OFF) is queued; OTA upload starts automatically the instant ' +
+            sensor.device_id +
+            ' checks in.',
+          extraActionLabel: 'Try Flash Now Anyway',
+          onExtraAction: function () {
+            executeFlashJobDirect('upload_only', target);
+          },
+          onResume: function () {
+            executeFlashJobDirect('upload_only', target);
+          },
+          onCancel: function () {
+            flashState.pendingOtaContext = null;
+            deps.notify('ok', 'Compiled firmware & YAML saved. Wi-Fi OTA wait cancelled.');
+          },
+        });
+      } catch (_err) {
+        await executeFlashJobDirect('upload_only', target);
+      }
+    }
+
+    async function startFlashJob(mode) {
+      syncFlashInputsToState();
+      flashState.errorMsg = '';
+      flashState.pendingOtaContext = null;
+      var target = '';
+      if (mode !== 'compile_only') {
+        target =
+          flashState.targetMode === 'ota'
+            ? flashState.otaTarget.trim()
+            : flashState.selectedUsbPort.trim();
+        if (!target) {
+          flashState.errorMsg =
+            flashState.targetMode === 'ota'
+              ? 'Enter an OTA hostname or IP (e.g. moisture4.local or 192.168.1.85).'
+              : 'No USB serial port selected. Plug the ESP32 into Pi 4B USB and click Rescan USB, or switch to Wi-Fi OTA.';
+          renderFlashModal();
+          return;
+        }
+      }
+
+      if (mode !== 'compile_only' && flashState.targetMode === 'ota' && flashState.autoHandleSleep) {
+        var sensor = resolveFlashTargetSensor();
+        if (sensor) {
+          var hasDeepSleepYaml = /^deep_sleep\s*:/m.test(String(flashState.deviceYaml || '')) || Number(sensor.sleep_minutes || 0) > 0;
+          try {
+            var pRes = await fetch('api/sensors/' + encodeURIComponent(sensor.device_id) + '/probe');
+            var pJson = await pRes.json();
+            if (pRes.ok && !pJson.online) {
+              var autoEnabled = !sensor.keep_awake;
+              if (autoEnabled) {
+                try {
+                  await fetch('api/sensors/' + encodeURIComponent(sensor.device_id) + '/keep-awake', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ keep_awake: true }),
+                  });
+                } catch (_e) {
+                  autoEnabled = false;
+                }
+              }
+              var otaCtx = {
+                sensor: sensor,
+                target: target,
+                autoEnabledKeepAwake: autoEnabled,
+                restoreSleepAfter: !!flashState.restoreSleepAfterOta,
+                awaitingWake: mode === 'compile_and_flash',
+              };
+              flashState.pendingOtaContext = otaCtx;
+
+              if (mode === 'compile_and_flash') {
+                deps.notify(
+                  'ok',
+                  sensor.device_id +
+                    ' is sleeping — queued Keep Awake (deep_sleep=OFF) and pre-compiling firmware first.'
+                );
+                await executeFlashJobDirect('compile_only', '');
+                return;
+              }
+
+              // upload_only while sleeping
+              openWakeWaitModal({
+                sensor: sensor,
+                actionLabel: 'Wi-Fi OTA Upload (' + flashState.filename + ')',
+                sleepMinutes: pJson.sleep_minutes || sensor.sleep_minutes,
+                lastContactTs: pJson.last_contact_ts || sensor.last_ts || sensor.last_rssi_ts,
+                estWakeTs: pJson.estimated_next_wake_ts,
+                sinceTs: Math.floor(Date.now() / 1000) - 2,
+                keepAwakeNotice:
+                  'Retained Keep Awake (deep_sleep=OFF) is queued; OTA upload starts automatically when ' +
+                  sensor.device_id +
+                  ' checks in.',
+                extraActionLabel: 'Try Flash Now Anyway',
+                onExtraAction: function () {
+                  executeFlashJobDirect('upload_only', target);
+                },
+                onResume: function () {
+                  executeFlashJobDirect('upload_only', target);
+                },
+                onCancel: function () {
+                  flashState.pendingOtaContext = null;
+                },
+              });
+              return;
+            }
+
+            // Online right now, but battery sleep node might go back to sleep mid-compile!
+            if (mode === 'compile_and_flash' && hasDeepSleepYaml && !sensor.keep_awake) {
+              var holdOk = false;
+              try {
+                await fetch('api/sensors/' + encodeURIComponent(sensor.device_id) + '/keep-awake', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ keep_awake: true }),
+                });
+                holdOk = true;
+              } catch (_e2) {}
+              if (holdOk) {
+                flashState.pendingOtaContext = {
+                  sensor: sensor,
+                  target: target,
+                  autoEnabledKeepAwake: true,
+                  restoreSleepAfter: !!flashState.restoreSleepAfterOta,
+                  awaitingWake: false,
+                };
+              }
+            }
+          } catch (_probeErr) {
+            // Fall back to direct job execution if probe fails
+          }
+        }
+      }
+
+      await executeFlashJobDirect(mode, target);
+    }
+
     async function cancelActiveFlashJob() {
       var job = flashState.activeJob;
       if (!job || job.status !== 'running') return;
+      flashState.pendingOtaContext = null;
       try {
         var res = await fetch('api/esphome/jobs/' + encodeURIComponent(job.job_id) + '/cancel', {
           method: 'POST',
@@ -2564,50 +3025,65 @@
         );
       }
       var st = deps.getState ? deps.getState() : null;
-      var baseVer = (st && st.app_version ? String(st.app_version) : '0.1.86') + '-r1';
+      var baseVer = (st && st.app_version ? String(st.app_version) : '0.1.103') + '-r1';
       if (/^substitutions:[ \t]*$/m.test(text)) {
         return text.replace(/^substitutions:[ \t]*$/m, 'substitutions:\n  firmware_version: "' + baseVer + '"');
       }
       return text;
     }
 
-    function applyFlashSensorTarget(sensor) {
+    function applyFlashSensorTarget(opts) {
+      var sensor = opts && opts.sensor ? opts.sensor : null;
       if (!sensor) return;
-      var candidates = [];
-      [sensor.node_name, sensor.device_id].forEach(function (v) {
-        var clean = String(v || '').trim();
-        if (!clean) return;
-        candidates.push(clean.toLowerCase());
-        candidates.push(clean.toLowerCase().replace(/[^a-z0-9_-]/g, '-'));
-        candidates.push(clean.toLowerCase().replace(/-/g, '_'));
-      });
-      var savedMatch = flashState.savedDevices.find(function (d) {
-        var stem = filenameStem(d.filename).toLowerCase();
-        var yNode = extractYamlNodeName(d.content).toLowerCase();
-        return candidates.indexOf(stem) !== -1 || (yNode && candidates.indexOf(yNode) !== -1);
-      });
-      if (savedMatch) {
-        flashState.filename = savedMatch.filename;
-        flashState.deviceYaml = savedMatch.content;
-        flashState.selectedTemplateKey = 'saved:' + savedMatch.filename;
+      flashState.targetSensorId = sensor.device_id || '';
+      flashState.targetChip = sensor.chip || '';
+      flashState.mergeReport = null;
+      flashState.showMergeDiff = false;
+
+      if (opts && opts.content) {
+        flashState.filename = opts.filename || ((sensor.device_id || 'node') + '.yaml');
+        flashState.deviceYaml = String(opts.content);
+        var matchByFn = (flashState.savedDevices || []).find(function (d) {
+          return d.filename === flashState.filename;
+        });
+        flashState.selectedTemplateKey = matchByFn ? 'saved:' + matchByFn.filename : '';
       } else {
-        var chipStr = String(sensor.chip || '').toLowerCase();
-        var devLower = String(sensor.device_id || '').toLowerCase();
-        var presetMatch =
-          flashState.presets.find(function (p) {
-            return devLower === 'device1' && p.id === 'device1_s3';
-          }) ||
-          flashState.presets.find(function (p) {
-            return chipStr.indexOf('c3') !== -1 && p.id.indexOf('c3') !== -1;
-          }) ||
-          flashState.presets[0];
-        if (presetMatch) {
-          var targetStem = String(sensor.node_name || sensor.device_id || filenameStem(presetMatch.filename))
-            .trim()
-            .replace(/[^A-Za-z0-9_-]/g, '-');
-          flashState.filename = targetStem + '.yaml';
-          flashState.deviceYaml = syncYamlNodeName(presetMatch.content, targetStem);
-          flashState.selectedTemplateKey = 'preset:' + presetMatch.id;
+        var candidates = [];
+        [sensor.node_name, sensor.device_id].forEach(function (v) {
+          var clean = String(v || '').trim();
+          if (!clean) return;
+          candidates.push(clean.toLowerCase());
+          candidates.push(clean.toLowerCase().replace(/[^a-z0-9_-]/g, '-'));
+          candidates.push(clean.toLowerCase().replace(/-/g, '_'));
+        });
+        var savedMatch = flashState.savedDevices.find(function (d) {
+          var stem = filenameStem(d.filename).toLowerCase();
+          var yNode = extractYamlNodeName(d.content).toLowerCase();
+          return candidates.indexOf(stem) !== -1 || (yNode && candidates.indexOf(yNode) !== -1);
+        });
+        if (savedMatch) {
+          flashState.filename = savedMatch.filename;
+          flashState.deviceYaml = savedMatch.content;
+          flashState.selectedTemplateKey = 'saved:' + savedMatch.filename;
+        } else {
+          var chipStr = String(sensor.chip || '').toLowerCase();
+          var devLower = String(sensor.device_id || '').toLowerCase();
+          var presetMatch =
+            flashState.presets.find(function (p) {
+              return devLower === 'device1' && p.id === 'device1_s3';
+            }) ||
+            flashState.presets.find(function (p) {
+              return chipStr.indexOf('c3') !== -1 && p.id.indexOf('c3') !== -1;
+            }) ||
+            flashState.presets[0];
+          if (presetMatch) {
+            var targetStem = String(sensor.node_name || sensor.device_id || filenameStem(presetMatch.filename))
+              .trim()
+              .replace(/[^A-Za-z0-9_-]/g, '-');
+            flashState.filename = targetStem + '.yaml';
+            flashState.deviceYaml = syncYamlNodeName(presetMatch.content, targetStem);
+            flashState.selectedTemplateKey = 'preset:' + presetMatch.id;
+          }
         }
       }
       var targetHost = String(sensor.ip_address || '').trim() ||
@@ -2616,30 +3092,35 @@
           : '');
       if (targetHost) {
         flashState.otaTarget = targetHost;
+        if (sensor.ip_address || sensor.last_ts) {
+          flashState.targetMode = 'ota';
+        }
       }
     }
 
     function updateFlashMismatchBannerOnly() {
       var wrap = document.getElementById('flash-node-mismatch-wrap');
-      if (!wrap) return;
-      var fnEl = document.getElementById('flash-filename-input');
-      var ymEl = document.getElementById('flash-device-yaml');
-      var fn = fnEl ? fnEl.value : flashState.filename;
-      var ym = ymEl ? ymEl.value : flashState.deviceYaml;
-      wrap.innerHTML = buildFlashNodeMismatchHtml(fn, ym);
-      var syncBtn = document.getElementById('flash-sync-nodename-btn');
-      if (syncBtn) {
-        syncBtn.addEventListener('click', function () {
-          syncFlashInputsToState();
-          var targetStem = filenameStem(flashState.filename);
-          if (!targetStem) return;
-          flashState.deviceYaml = bumpYamlFwRevision(syncYamlNodeName(flashState.deviceYaml, targetStem));
-          var ymArea = document.getElementById('flash-device-yaml');
-          if (ymArea) ymArea.value = flashState.deviceYaml;
-          updateFlashMismatchBannerOnly();
-          deps.notify('ok', 'Synced YAML device_name & firmware_version revision for "' + targetStem + '"');
-        });
+      if (wrap) {
+        var fnEl = document.getElementById('flash-filename-input');
+        var ymEl = document.getElementById('flash-device-yaml');
+        var fn = fnEl ? fnEl.value : flashState.filename;
+        var ym = ymEl ? ymEl.value : flashState.deviceYaml;
+        wrap.innerHTML = buildFlashNodeMismatchHtml(fn, ym);
+        var syncBtn = document.getElementById('flash-sync-nodename-btn');
+        if (syncBtn) {
+          syncBtn.addEventListener('click', function () {
+            syncFlashInputsToState();
+            var targetStem = filenameStem(flashState.filename);
+            if (!targetStem) return;
+            flashState.deviceYaml = bumpYamlFwRevision(syncYamlNodeName(flashState.deviceYaml, targetStem));
+            var ymArea = document.getElementById('flash-device-yaml');
+            if (ymArea) ymArea.value = flashState.deviceYaml;
+            updateFlashMismatchBannerOnly();
+            deps.notify('ok', 'Synced YAML device_name & firmware_version revision for "' + targetStem + '"');
+          });
+        }
       }
+      updateFlashMergeBannerOnly();
     }
 
     function buildFlashEnvBannerHtml() {
@@ -3038,6 +3519,7 @@
             (flashState.selectedTemplateKey === key ? ' selected' : '') +
             '>Saved: ' +
             escapeHtml(d.filename) +
+            (d.update_available ? ' (Update available)' : '') +
             '</option>'
         );
       });
@@ -3091,6 +3573,22 @@
         binHtml +
         '</div>';
 
+      var otaSleepBarHtml =
+        flashState.targetMode === 'ota'
+          ? '<div style="width:100%;display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding-top:4px;border-top:1px dashed #cbd5e1;font-size:11px;color:#334155;">' +
+            '  <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">' +
+            '    <input type="checkbox" id="flash-auto-sleep-chk"' + (flashState.autoHandleSleep ? ' checked' : '') + ' />' +
+            '    <span>Auto-handle sleeping device (pre-compile, queue <strong>Keep Awake</strong>, wait for wake &amp; flash)</span>' +
+            '  </label>' +
+            (flashState.autoHandleSleep
+              ? '  <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">' +
+                '    <input type="checkbox" id="flash-restore-sleep-chk"' + (flashState.restoreSleepAfterOta ? ' checked' : '') + ' />' +
+                '    <span>Restore Deep Sleep (ON) automatically after OTA finishes</span>' +
+                '  </label>'
+              : '') +
+            '</div>'
+          : '';
+
       flashBackdrop.innerHTML =
         '<div class="modal-panel modal-6xl">' +
         '  <div class="modal-header">' +
@@ -3098,7 +3596,7 @@
         '      <h3 id="flash-modal-title" class="modal-title">' +
         ICON_ZAP +
         ' ESPHome Firmware Builder &amp; USB / OTA Flasher</h3>' +
-        '      <p class="modal-sub">Compile locally on Pi 4B or offload compilation to a faster machine via SSH/SFTP, then flash over Pi 4B USB or Wi-Fi OTA.</p>' +
+        '      <p class="modal-sub">Retrieve saved YAML, merge with the latest packaged template, compile on Pi 4B or Remote SSH, and flash over USB or sleeping-aware Wi-Fi OTA.</p>' +
         '    </div>' +
         '    <button type="button" id="flash-modal-close" class="modal-close-btn">' +
         ICON_X +
@@ -3149,6 +3647,7 @@
             '" placeholder="moisture4.local or 192.168.1.85" class="field-input font-mono" />' +
             '    </div>') +
         binBadgeHtml +
+        otaSleepBarHtml +
         '  </div>' +
         '  <div id="flash-remote-card-wrap">' +
         buildRemoteConfigCardHtml(running) +
@@ -3157,7 +3656,7 @@
         '    <div class="flash-editor-col">' +
         '      <div class="flash-editor-hdr">' +
         '        <span class="font-semibold text-slate-800" style="font-size:12px;">1. Device YAML (e.g. device1.yaml)</span>' +
-        '        <div style="display:flex;align-items:center;gap:6px;">' +
+        '        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
         '          <select id="flash-template-select" class="field-select" style="width:auto;max-width:230px;padding:4px 8px;font-size:11px;">' +
         templateOptions.join('') +
         '          </select>' +
@@ -3171,7 +3670,15 @@
         '        <input id="flash-filename-input" value="' +
         escapeHtml(flashState.filename) +
         '" placeholder="moisture4.yaml" class="field-input font-mono" style="flex:1;" />' +
+        '        <button type="button" id="flash-save-yaml-btn"' +
+        (running || flashState.busy || flashState.saveBusy || flashState.mergeBusy ? ' disabled' : '') +
+        ' class="btn-secondary" style="padding:4px 10px;font-size:11px;white-space:nowrap;">' +
+        (flashState.saveBusy ? 'Saving...' : 'Save YAML') +
+        '</button>' +
         '      </div>' +
+        '      <div id="flash-merge-banner-wrap">' +
+        buildFlashMergeBannerHtml() +
+        '</div>' +
         '      <div id="flash-node-mismatch-wrap">' +
         buildFlashNodeMismatchHtml(flashState.filename, flashState.deviceYaml) +
         '</div>' +
@@ -3187,7 +3694,7 @@
         '            <input id="flash-secrets-file" type="file" accept=".yaml,.yml,text/yaml" style="display:none;" />' +
         '          </label>' +
         '          <button type="button" id="flash-save-secrets-btn"' +
-        (flashState.busy ? ' disabled' : '') +
+        (flashState.busy || flashState.saveBusy ? ' disabled' : '') +
         ' class="btn-secondary" style="padding:4px 10px;font-size:11px;">Save Secrets</button>' +
         '        </div>' +
         '      </div>' +
@@ -3212,12 +3719,12 @@
         '  <div class="modal-footer">' +
         '    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">' +
         '      <button type="button" id="flash-compile-only-btn"' +
-        (running || flashState.busy || !flashState.esphomeAvailable ? ' disabled' : '') +
+        (running || flashState.busy || flashState.saveBusy || flashState.mergeBusy || !flashState.esphomeAvailable ? ' disabled' : '') +
         ' class="btn-secondary">' +
         (flashState.buildHost === 'remote' ? 'Remote Compile Only' : 'Compile Only') +
         '</button>' +
         '      <button type="button" id="flash-upload-only-btn"' +
-        (running || flashState.busy || !flashState.esphomeAvailable ? ' disabled' : '') +
+        (running || flashState.busy || flashState.saveBusy || flashState.mergeBusy || !flashState.esphomeAvailable ? ' disabled' : '') +
         ' class="btn-secondary">Upload Only</button>' +
         '      <button type="button" id="flash-cancel-btn"' +
         (!running ? ' disabled' : '') +
@@ -3226,7 +3733,7 @@
         '    <div style="display:flex;align-items:center;gap:8px;">' +
         '      <button type="button" id="flash-close-btn" class="btn-secondary">Close</button>' +
         '      <button type="button" id="flash-build-flash-btn"' +
-        (running || flashState.busy || !flashState.esphomeAvailable ? ' disabled' : '') +
+        (running || flashState.busy || flashState.saveBusy || flashState.mergeBusy || !flashState.esphomeAvailable ? ' disabled' : '') +
         ' class="btn-cyan">' +
         (flashState.buildHost === 'remote' ? 'Remote Build &amp; Flash Device' : 'Build &amp; Flash Device') +
         '</button>' +
@@ -3250,7 +3757,28 @@
       var fnInput = document.getElementById('flash-filename-input');
       var ymInput = document.getElementById('flash-device-yaml');
       if (fnInput) fnInput.addEventListener('input', updateFlashMismatchBannerOnly);
-      if (ymInput) ymInput.addEventListener('input', updateFlashMismatchBannerOnly);
+      if (ymInput) {
+        ymInput.addEventListener('input', function () {
+          flashState.mergeReport = null;
+          flashState.showMergeDiff = false;
+          updateFlashMismatchBannerOnly();
+        });
+      }
+
+      var autoSleepChk = document.getElementById('flash-auto-sleep-chk');
+      if (autoSleepChk) {
+        autoSleepChk.addEventListener('change', function () {
+          syncFlashInputsToState();
+          flashState.autoHandleSleep = !!autoSleepChk.checked;
+          renderFlashModal();
+        });
+      }
+      var restoreSleepChk = document.getElementById('flash-restore-sleep-chk');
+      if (restoreSleepChk) {
+        restoreSleepChk.addEventListener('change', function () {
+          flashState.restoreSleepAfterOta = !!restoreSleepChk.checked;
+        });
+      }
 
       flashBackdrop.querySelectorAll('button[data-flash-build-host]').forEach(function (btn) {
         btn.addEventListener('click', function () {
@@ -3285,6 +3813,8 @@
           syncFlashInputsToState();
           var val = tplSelect.value;
           flashState.selectedTemplateKey = val;
+          flashState.mergeReport = null;
+          flashState.showMergeDiff = false;
           if (val.indexOf('saved:') === 0) {
             var fn = val.slice(6);
             var sMatch = flashState.savedDevices.find(function (d) {
@@ -3319,6 +3849,8 @@
             flashState.filename = f.name || flashState.filename;
             flashState.deviceYaml = String(reader.result || '');
             flashState.selectedTemplateKey = '';
+            flashState.mergeReport = null;
+            flashState.showMergeDiff = false;
             renderFlashModal();
           };
           reader.readAsText(f);
@@ -3338,6 +3870,11 @@
           };
           reader.readAsText(f);
         });
+      }
+
+      var saveYamlBtn = document.getElementById('flash-save-yaml-btn');
+      if (saveYamlBtn) {
+        saveYamlBtn.addEventListener('click', saveDeviceYamlFromFlashModal);
       }
 
       document
@@ -3368,13 +3905,20 @@
       flashState.remoteNotice = '';
       flashState.confirmCleanScope = '';
       flashState.confirmRemoteCleanScope = '';
+      flashState.mergeReport = null;
+      flashState.showMergeDiff = false;
+      flashState.pendingOtaContext = null;
+      if (!opts || !opts.sensor) {
+        flashState.targetSensorId = '';
+        flashState.targetChip = '';
+      }
       try {
         var res = await fetch('api/esphome/state');
         var json = await res.json();
         if (!res.ok) throw new Error(json.message || 'HTTP ' + res.status);
         applyFlashStateSnapshot(json, false);
         if (opts && opts.sensor) {
-          applyFlashSensorTarget(opts.sensor);
+          applyFlashSensorTarget(opts);
         }
         flashState.open = true;
         renderFlashModal();
@@ -3492,7 +4036,12 @@
         '    <div class="wake-spinner-ring" aria-hidden="true"></div>' +
         '    <div style="flex:1;min-width:0;">' +
         '      <div class="text-sm font-semibold text-slate-900">Node is not responding (possibly in deep sleep)</div>' +
-        '      <div class="text-xs text-slate-600" style="margin-top:2px;">Listening for MQTT check-in or ESPHome HTTP port 80. <strong>' + escapeHtml(actionLabel) + '</strong> will resume automatically when it wakes.</div>' +
+        '      <div class="text-xs text-slate-600" style="margin-top:2px;">' +
+        escapeHtml(
+          opts.keepAwakeNotice ||
+            ('Listening for MQTT check-in or ESPHome HTTP port 80. ' + actionLabel + ' will resume automatically when it wakes.')
+        ) +
+        '</div>' +
         '    </div>' +
         '    <div style="text-align:right;flex-shrink:0;">' +
         '      <div class="text-xs text-slate-500">Spinning</div>' +
@@ -3519,10 +4068,13 @@
         '    </div>' +
         '  </div>' +
         '  <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:#334155;padding:8px 10px;border:1px solid #e2e8f0;border-radius:6px;background:#f8fafc;cursor:pointer;">' +
-        '    <input type="checkbox" id="wake-wait-keep-awake"' + (keepAwakeQueued ? ' checked' : '') + ' />' +
+        '    <input type="checkbox" id="wake-wait-keep-awake"' + (keepAwakeQueued || opts.keepAwakeNotice ? ' checked' : '') + ' />' +
         '    <span>Queue <strong>Keep Awake</strong> (retained <span class="font-mono">deep_sleep=OFF</span>) so the node stays online after waking</span>' +
         '  </label>' +
-        '  <div class="modal-footer-end">' +
+        '  <div class="modal-footer-end" style="justify-content:space-between;gap:8px;">' +
+        (opts.extraActionLabel && typeof opts.onExtraAction === 'function'
+          ? '    <button type="button" id="wake-wait-extra-btn" class="btn-cyan">' + escapeHtml(opts.extraActionLabel) + '</button>'
+          : '    <span></span>') +
         '    <button type="button" id="wake-wait-cancel-btn" class="btn-secondary">Cancel Wait</button>' +
         '  </div>' +
         '</div>';
@@ -3537,6 +4089,13 @@
 
       document.getElementById('wake-wait-close').addEventListener('click', handleCancel);
       document.getElementById('wake-wait-cancel-btn').addEventListener('click', handleCancel);
+      var extraBtn = document.getElementById('wake-wait-extra-btn');
+      if (extraBtn && typeof opts.onExtraAction === 'function') {
+        extraBtn.addEventListener('click', function () {
+          closeWakeWaitModal();
+          opts.onExtraAction();
+        });
+      }
 
       var kaChk = document.getElementById('wake-wait-keep-awake');
       if (kaChk) {
@@ -4053,12 +4612,16 @@
         if (!res.ok) throw new Error(json.message || 'Failed to load YAML');
         var filename = json.filename || (devId + '.yaml');
         var content = json.content || '';
+        var tplStatus = json.template_status || null;
+        var updateNote = tplStatus && tplStatus.update_available
+          ? ' · Packaged update ' + (tplStatus.template_fw_version || '') + ' available (merge in Flash Firmware)'
+          : '';
         yamlViewerBackdrop.innerHTML =
           '<div class="modal-panel modal-5xl">' +
           '  <div class="modal-header">' +
           '    <div>' +
           '      <h3 id="yaml-viewer-modal-title" class="modal-title">' + ICON_FILE + ' Device YAML — ' + escapeHtml(filename) + '</h3>' +
-          '      <p class="modal-sub font-mono">' + escapeHtml(json.source_label || 'ESPHome Config') + ' · !secret references preserved</p>' +
+          '      <p class="modal-sub font-mono">' + escapeHtml(json.source_label || 'ESPHome Config') + ' · !secret references preserved' + escapeHtml(updateNote) + '</p>' +
           '    </div>' +
           '    <button type="button" id="yaml-viewer-close" class="modal-close-btn">' + ICON_X + '</button>' +
           '  </div>' +
