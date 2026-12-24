@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Sensor Monitor — Home Assistant</title>
-    <link rel="stylesheet" href="./styles.css?v=0.1.103" />
+    <link rel="stylesheet" href="./styles.css?v=0.1.106" />
   </head>
   <body class="app-body">
     <div class="app-shell">
@@ -160,6 +160,69 @@
           </div>
         </section>
 
+        <!-- Second Row: 4-Card Interactive Telemetry & Chart Launchers -->
+        <section class="kpi-grid launcher-grid" aria-label="Telemetry &amp; Chart Launchers">
+          <button
+            type="button"
+            id="launcher-battery"
+            class="kpi-card launcher-card"
+            aria-haspopup="dialog"
+            aria-controls="battery-chart-modal-backdrop"
+          >
+            <div class="launcher-card-head">
+              <span class="kpi-label">Battery Power Remaining (%)</span>
+              <span class="launcher-action">Open chart &#8594;</span>
+            </div>
+            <div id="launcher-bat-val" class="kpi-value font-mono tabular-nums">--%</div>
+            <div id="launcher-bat-sub" class="kpi-sub tabular-nums">No battery telemetry yet</div>
+          </button>
+
+          <button
+            type="button"
+            id="launcher-wifi"
+            class="kpi-card launcher-card"
+            aria-haspopup="dialog"
+            aria-controls="wifi-chart-modal-backdrop"
+          >
+            <div class="launcher-card-head">
+              <span class="kpi-label">Wi-Fi Signal Strength (dBm)</span>
+              <span class="launcher-action">Open chart &#8594;</span>
+            </div>
+            <div id="launcher-wifi-val" class="kpi-value font-mono tabular-nums">-- dBm</div>
+            <div id="launcher-wifi-sub" class="kpi-sub tabular-nums">No Wi-Fi signal telemetry yet</div>
+          </button>
+
+          <button
+            type="button"
+            id="launcher-temp"
+            class="kpi-card launcher-card"
+            aria-haspopup="dialog"
+            aria-controls="temp-chart-modal-backdrop"
+          >
+            <div class="launcher-card-head">
+              <span class="kpi-label">Temperature Reading (Fahrenheit)</span>
+              <span class="launcher-action">Open chart &#8594;</span>
+            </div>
+            <div id="launcher-temp-val" class="kpi-value font-mono tabular-nums">--°F</div>
+            <div id="launcher-temp-sub" class="kpi-sub tabular-nums">No temperature telemetry yet</div>
+          </button>
+
+          <button
+            type="button"
+            id="launcher-workers"
+            class="kpi-card launcher-card"
+            aria-haspopup="dialog"
+            aria-controls="workers-modal-backdrop"
+          >
+            <div class="launcher-card-head">
+              <span class="kpi-label">Parallel Async Worker &amp; ProcessPool Telemetry</span>
+              <span class="launcher-action">Inspect &#8594;</span>
+            </div>
+            <div id="launcher-workers-val" class="kpi-value font-mono tabular-nums">0 / 6</div>
+            <div id="launcher-workers-sub" class="kpi-sub font-mono tabular-nums">Pool: --</div>
+          </button>
+        </section>
+
         <!-- Unregistered MQTT Auto-Discovery Banner -->
         <section id="unregistered-section" class="unregistered-card hidden"></section>
 
@@ -239,16 +302,78 @@
           </div>
         </section>
 
-        <!-- Separate Battery Power Remaining (%) Chart -->
-        <section class="panel-card">
-          <div class="panel-header-row">
+        <!-- Sensor Fleet Table + CRUD -->
+        <section class="table-card">
+          <div class="table-card-header">
             <div>
-              <h2 class="panel-title">Battery Power Remaining (%)</h2>
+              <h2 class="panel-title">Sensor Fleet</h2>
               <p class="panel-subtitle">
-                Tracks LiPo % remaining &amp; cell voltage published to <span id="battery-topic-prefix" class="font-mono">tumi</span>/+/battery · Drag or scroll to zoom (1m min).
+                Calibrate dry/wet thresholds, sleep cadence, and inspect ProcessPool drying slopes without reflashing nodes.
               </p>
             </div>
 
+            <div class="fleet-filters-wrap">
+              <div class="filter-select-wrap">
+                <label for="zone-filter-select" class="filter-select-label">Location filter</label>
+                <select id="zone-filter-select" aria-label="Location filter" class="filter-select">
+                  <option value="ALL" selected>ALL</option>
+                </select>
+              </div>
+              <input
+                type="search"
+                id="fleet-search-input"
+                placeholder="Filter nodes..."
+                class="search-input"
+              />
+            </div>
+          </div>
+
+          <div id="fleet-body">
+            <div class="table-loading">Loading sensor telemetry...</div>
+          </div>
+        </section>
+      </main>
+
+      <footer class="app-footer">
+        <div class="app-footer-inner">
+          <span id="footer-site-name">Sensor Monitor</span>
+          <span id="footer-version" class="font-mono">--</span>
+        </div>
+      </footer>
+
+      <!-- Modal Host Containers -->
+      <div id="sensor-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sensor-modal-title"></div>
+      <div id="parms-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="parms-modal-title"></div>
+      <div id="docs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="docs-modal-title"></div>
+      <div id="sms-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sms-modal-title"></div>
+      <div id="alert-logs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="alert-logs-modal-title"></div>
+      <div id="app-logs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="app-logs-modal-title"></div>
+      <div id="system-logs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="system-logs-modal-title"></div>
+      <div id="wake-wait-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="wake-wait-modal-title"></div>
+      <div id="yaml-viewer-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="yaml-viewer-modal-title"></div>
+      <div id="calibrate-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="calibrate-modal-title"></div>
+      <div id="device-web-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="device-web-modal-title"></div>
+      <div id="flash-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="flash-modal-title"></div>
+
+      <!-- Telemetry Chart & Worker Modals (launched from Row 2 cards) -->
+      <div id="battery-chart-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="battery-modal-title">
+        <div class="modal-panel modal-5xl chart-modal-panel">
+          <div class="modal-header">
+            <div>
+              <h3 id="battery-modal-title" class="modal-title">Battery Power Remaining (%)</h3>
+              <p class="modal-sub">
+                Tracks LiPo % remaining &amp; cell voltage published to <span id="battery-topic-prefix" class="font-mono">tumi</span>/+/battery · Drag or scroll to zoom (1m min).
+              </p>
+            </div>
+            <button type="button" class="modal-close-btn" data-close-modal="battery-chart-modal-backdrop" aria-label="Close modal">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 6 6 18"></path>
+                <path d="m6 6 12 12"></path>
+              </svg>
+            </button>
+          </div>
+
+          <div class="panel-header-row">
             <div class="chart-controls-wrap">
               <div class="segmented-bar">
                 <button type="button" id="b-pan-left" title="Pan earlier" class="icon-ctrl-btn">
@@ -306,25 +431,38 @@
 
           <div id="battery-chart-wrap" class="chart-body-wrap">
             <div class="svg-scroll-wrap">
-              <svg id="battery-svg" viewBox="0 0 920 250" class="chart-svg chart-svg-battery cursor-crosshair"></svg>
+              <svg id="battery-svg" viewBox="0 0 920 260" class="chart-svg chart-svg-battery cursor-crosshair"></svg>
             </div>
             <div class="legend-footer">
               <div id="battery-legend" class="legend-items"></div>
               <span id="battery-cursor" class="cursor-readout font-mono tabular-nums hidden"></span>
             </div>
           </div>
-        </section>
 
-        <!-- Separate Wi-Fi Signal Strength (dBm) Chart -->
-        <section class="panel-card">
-          <div class="panel-header-row">
+          <div class="modal-footer-end">
+            <button type="button" class="btn-secondary" data-close-modal="battery-chart-modal-backdrop">Close</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="wifi-chart-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="wifi-modal-title">
+        <div class="modal-panel modal-5xl chart-modal-panel">
+          <div class="modal-header">
             <div>
-              <h2 class="panel-title">Wi-Fi Signal Strength (dBm)</h2>
-              <p class="panel-subtitle">
+              <h3 id="wifi-modal-title" class="modal-title">Wi-Fi Signal Strength (dBm)</h3>
+              <p class="modal-sub">
                 Tracks RSSI (dBm) published to <span id="wifi-topic-prefix" class="font-mono">tumi</span>/+/signal &amp; moisture · Drag or scroll to zoom (1m min).
               </p>
             </div>
+            <button type="button" class="modal-close-btn" data-close-modal="wifi-chart-modal-backdrop" aria-label="Close modal">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 6 6 18"></path>
+                <path d="m6 6 12 12"></path>
+              </svg>
+            </button>
+          </div>
 
+          <div class="panel-header-row">
             <div class="chart-controls-wrap">
               <div class="segmented-bar">
                 <button type="button" id="w-pan-left" title="Pan earlier" class="icon-ctrl-btn">
@@ -377,78 +515,135 @@
 
           <div id="wifi-chart-wrap" class="chart-body-wrap">
             <div class="svg-scroll-wrap">
-              <svg id="wifi-svg" viewBox="0 0 920 250" class="chart-svg chart-svg-wifi cursor-crosshair"></svg>
+              <svg id="wifi-svg" viewBox="0 0 920 260" class="chart-svg chart-svg-wifi cursor-crosshair"></svg>
             </div>
             <div class="legend-footer">
               <div id="wifi-legend" class="legend-items"></div>
               <span id="wifi-cursor" class="cursor-readout font-mono tabular-nums hidden"></span>
             </div>
           </div>
-        </section>
 
-        <!-- Sensor Fleet Table + CRUD -->
-        <section class="table-card">
-          <div class="table-card-header">
+          <div class="modal-footer-end">
+            <button type="button" class="btn-secondary" data-close-modal="wifi-chart-modal-backdrop">Close</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="temp-chart-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="temp-modal-title">
+        <div class="modal-panel modal-5xl chart-modal-panel">
+          <div class="modal-header">
             <div>
-              <h2 class="panel-title">Sensor Fleet</h2>
-              <p class="panel-subtitle">
-                Calibrate dry/wet thresholds, sleep cadence, and inspect ProcessPool drying slopes without reflashing nodes.
+              <h3 id="temp-modal-title" class="modal-title">Temperature Reading (Fahrenheit)</h3>
+              <p class="modal-sub">
+                Tracks ambient &amp; board temperature published to <span id="temp-topic-prefix" class="font-mono">tumi</span>/+/temperature &amp; moisture · Drag or scroll to zoom (1m min).
               </p>
             </div>
+            <button type="button" class="modal-close-btn" data-close-modal="temp-chart-modal-backdrop" aria-label="Close modal">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 6 6 18"></path>
+                <path d="m6 6 12 12"></path>
+              </svg>
+            </button>
+          </div>
 
-            <div class="fleet-filters-wrap">
+          <div class="panel-header-row">
+            <div class="chart-controls-wrap">
+              <div class="segmented-bar">
+                <button type="button" id="t-pan-left" title="Pan earlier" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m15 18-6-6 6-6"></path>
+                  </svg>
+                </button>
+                <button type="button" id="t-zoom-out" title="Zoom out" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <path d="m21 21-4.3-4.3"></path>
+                    <path d="M8 11h6"></path>
+                  </svg>
+                </button>
+                <span id="t-zoom-label" class="zoom-span-label font-mono tabular-nums">24h</span>
+                <button type="button" id="t-zoom-in" title="Zoom in (1m min)" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"></circle>
+                    <path d="m21 21-4.3-4.3"></path>
+                    <path d="M11 8v6"></path>
+                    <path d="M8 11h6"></path>
+                  </svg>
+                </button>
+                <button type="button" id="t-pan-right" title="Pan later" class="icon-ctrl-btn">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m9 18 6-6-6-6"></path>
+                  </svg>
+                </button>
+                <button type="button" id="t-zoom-reset" class="zoom-reset-btn hidden">Reset</button>
+              </div>
+
               <div class="filter-select-wrap">
-                <label for="zone-filter-select" class="filter-select-label">Location filter</label>
-                <select id="zone-filter-select" aria-label="Location filter" class="filter-select">
-                  <option value="ALL" selected>ALL</option>
+                <label for="t-hours-select" class="filter-select-label">Timeframe filter</label>
+                <select id="t-hours-select" aria-label="Timeframe filter" class="filter-select">
+                  <option value="6">6h</option>
+                  <option value="24" selected>24h</option>
+                  <option value="168">7d</option>
+                  <option value="720">30d</option>
                 </select>
               </div>
-              <input
-                type="search"
-                id="fleet-search-input"
-                placeholder="Filter nodes..."
-                class="search-input"
-              />
+
+              <div id="t-metric-group" class="segmented-bar">
+                <button type="button" data-metric="temp_f" class="seg-btn active">Fahrenheit (°F)</button>
+                <button type="button" data-metric="temp_c" class="seg-btn">Celsius (°C)</button>
+              </div>
             </div>
           </div>
 
-          <div id="fleet-body">
-            <div class="table-loading">Loading sensor telemetry...</div>
+          <div id="temp-empty" class="chart-empty chart-empty-sm hidden">
+            <p class="empty-title">No temperature telemetry recorded in this window</p>
+            <p id="temp-empty-sub" class="empty-sub">
+              Publish <span class="font-mono">temp_f</span> / <span class="font-mono">temp_c</span> to <span class="font-mono">tumi/+/temperature</span> or <span class="font-mono">tumi/+/moisture</span>, or click Test Reading above.
+            </p>
           </div>
-        </section>
 
-        <!-- Worker Health Registry Strip -->
-        <section class="panel-card">
-          <h3 class="workers-title">Parallel Async Worker &amp; ProcessPool Telemetry</h3>
-          <div id="workers-grid" class="workers-grid"></div>
-        </section>
-      </main>
+          <div id="temp-chart-wrap" class="chart-body-wrap">
+            <div class="svg-scroll-wrap">
+              <svg id="temp-svg" viewBox="0 0 920 260" class="chart-svg chart-svg-temp cursor-crosshair"></svg>
+            </div>
+            <div class="legend-footer">
+              <div id="temp-legend" class="legend-items"></div>
+              <span id="temp-cursor" class="cursor-readout font-mono tabular-nums hidden"></span>
+            </div>
+          </div>
 
-      <footer class="app-footer">
-        <div class="app-footer-inner">
-          <span id="footer-site-name">Sensor Monitor</span>
-          <span id="footer-version" class="font-mono">--</span>
+          <div class="modal-footer-end">
+            <button type="button" class="btn-secondary" data-close-modal="temp-chart-modal-backdrop">Close</button>
+          </div>
         </div>
-      </footer>
+      </div>
 
-      <!-- Modal Host Containers -->
-      <div id="sensor-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sensor-modal-title"></div>
-      <div id="parms-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="parms-modal-title"></div>
-      <div id="docs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="docs-modal-title"></div>
-      <div id="sms-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="sms-modal-title"></div>
-      <div id="alert-logs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="alert-logs-modal-title"></div>
-      <div id="app-logs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="app-logs-modal-title"></div>
-      <div id="system-logs-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="system-logs-modal-title"></div>
-      <div id="wake-wait-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="wake-wait-modal-title"></div>
-      <div id="yaml-viewer-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="yaml-viewer-modal-title"></div>
-      <div id="calibrate-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="calibrate-modal-title"></div>
-      <div id="device-web-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="device-web-modal-title"></div>
-      <div id="flash-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="flash-modal-title"></div>
+      <div id="workers-modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="workers-modal-title">
+        <div class="modal-panel modal-3xl">
+          <div class="modal-header">
+            <div>
+              <h3 id="workers-modal-title" class="modal-title">Parallel Async Worker &amp; ProcessPool Telemetry</h3>
+              <p class="modal-sub">Live asyncio tasks and ProcessPoolExecutor health inside the add-on coordinator.</p>
+            </div>
+            <button type="button" class="modal-close-btn" data-close-modal="workers-modal-backdrop" aria-label="Close modal">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 6 6 18"></path>
+                <path d="m6 6 12 12"></path>
+              </svg>
+            </button>
+          </div>
+          <div id="workers-grid" class="workers-grid"></div>
+          <div class="modal-footer-end">
+            <button type="button" class="btn-secondary" data-close-modal="workers-modal-backdrop">Close</button>
+          </div>
+        </div>
+      </div>
+
       <div id="fleet-actions-portal" class="actions-menu hidden" role="menu" aria-label="Sensor actions"></div>
     </div>
 
-    <script src="./charts.js?v=0.1.103"></script>
-    <script src="./modals.js?v=0.1.103"></script>
-    <script src="./app.js?v=0.1.103"></script>
+    <script src="./charts.js?v=0.1.106"></script>
+    <script src="./modals.js?v=0.1.106"></script>
+    <script src="./app.js?v=0.1.106"></script>
   </body>
 </html>

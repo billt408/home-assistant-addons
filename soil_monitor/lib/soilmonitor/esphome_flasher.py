@@ -543,6 +543,8 @@ def auto_seed_missing_secrets(secrets_text: str, device_yaml_text: str) -> tuple
             gen_val = base64.b64encode(os.urandom(32)).decode("ascii")
         elif kl.endswith("_ota_password") or kl == "ota_password":
             gen_val = secrets.token_hex(12)
+        elif kl.endswith("_ap_password") or kl == "ap_password":
+            gen_val = secrets.token_urlsafe(12)
         elif kl == "webserver_username" and key not in present:
             gen_val = "admin"
         elif kl == "webserver_password" and not present.get(key):
@@ -719,6 +721,348 @@ def _extract_subblock_text(block_text: str, subkey: str) -> str:
     return "".join(captured)
 
 
+def _normalize_gpio_pin(pin: Any) -> str:
+    if isinstance(pin, dict) and "number" in pin:
+        raw = str(pin.get("number") or "").strip()
+    else:
+        raw = str(pin or "").strip()
+    if not raw:
+        return ""
+    m = re.match(r"^(?:gpio)?(\d+)$", raw, re.IGNORECASE)
+    if m:
+        return f"GPIO{int(m.group(1))}"
+    return raw.upper()
+
+
+def _is_pure_camera_yaml(yaml_text: str) -> bool:
+    yl = str(yaml_text or "").lower()
+    if "esp32_camera:" not in yl:
+        return False
+    soil_markers = (
+        "soil_voltage",
+        "soil_moisture",
+        "soil_monitor",
+        "dry_voltage",
+        "wet_voltage",
+        "aht10:",
+        "sleep_checker",
+        "/moisture",
+    )
+    if any(m in yl for m in soil_markers):
+        return False
+    if re.search(r"^\s*(?:device_name|name)\s*:\s*[\"']?device1[\"']?\s*(?:#.*)?$", yl, re.MULTILINE):
+        return False
+    return True
+
+
+def _has_esphome_i2c_pins_conflict(yaml_text: str) -> bool:
+    text = str(yaml_text or "").replace("\r\n", "\n")
+    if not text.strip():
+        return False
+    if yaml is not None:
+        try:
+            parsed = validate_yaml_text(text, label="yaml", require_mapping=True)
+            if isinstance(parsed, dict) and "i2c" in parsed and "esp32_camera" in parsed:
+                cam = parsed.get("esp32_camera")
+                if isinstance(cam, dict) and "i2c_pins" in cam:
+                    return True
+                if isinstance(cam, list) and any(isinstance(c, dict) and "i2c_pins" in c for c in cam):
+                    return True
+            return False
+        except Exception:
+            pass
+    return bool(
+        re.search(r"^i2c\s*:", text, re.MULTILINE)
+        and re.search(r"^esp32_camera\s*:", text, re.MULTILINE)
+        and re.search(r"^[ \t]+i2c_pins\s*:", text, re.MULTILINE)
+    )
+
+
+def _pick_unique_i2c_id(used_ids: set[str], preferred: str = "camera_i2c") -> str:
+    if preferred not in used_ids:
+        return preferred
+    idx = 2
+    while f"{preferred}_{idx}" in used_ids:
+        idx += 1
+    return f"{preferred}_{idx}"
+
+
+def _parse_i2c_buses_from_block(i2c_blk: str) -> tuple[str, list[dict[str, str]]]:
+    """Return (kind: 'none'|'dict'|'list', buses: [{'id':..., 'sda':..., 'scl':...}])."""
+    lines = str(i2c_blk or "").splitlines()
+    body_lines = [ln for ln in lines[1:] if ln.strip() and not ln.strip().startswith("#")]
+    if not body_lines:
+        return "none", []
+
+    is_list = any(re.match(r"^[ \t]*-\s", ln) for ln in body_lines)
+    if not is_list:
+        kv, _ = _extract_block_kv_map(i2c_blk)
+        bus = {
+            "id": _unquote_yaml_scalar(kv["id"][0]) if "id" in kv else "",
+            "sda": _unquote_yaml_scalar(kv["sda"][0]) if "sda" in kv else "",
+            "scl": _unquote_yaml_scalar(kv["scl"][0]) if "scl" in kv else "",
+        }
+        return "dict", [bus]
+
+    buses: list[dict[str, str]] = []
+    cur: Optional[dict[str, str]] = None
+    for ln in body_lines:
+        m_item = re.match(r"^[ \t]*-\s*(.*)$", ln)
+        if m_item:
+            if cur is not None:
+                buses.append(cur)
+            cur = {"id": "", "sda": "", "scl": ""}
+            rest = m_item.group(1).strip()
+            if rest:
+                m_kv = re.match(r"^([A-Za-z0-9_.-]+)\s*:\s*(.*)$", rest)
+                if m_kv and m_kv.group(1) in ("id", "sda", "scl"):
+                    val_raw, _ = _split_yaml_value_and_comment(m_kv.group(2))
+                    cur[m_kv.group(1)] = _unquote_yaml_scalar(val_raw)
+        elif cur is not None:
+            m_kv = re.match(r"^[ \t]+([A-Za-z0-9_.-]+)\s*:\s*(.*)$", ln)
+            if m_kv and m_kv.group(1) in ("id", "sda", "scl"):
+                val_raw, _ = _split_yaml_value_and_comment(m_kv.group(2))
+                cur[m_kv.group(1)] = _unquote_yaml_scalar(val_raw)
+    if cur is not None:
+        buses.append(cur)
+    return "list", buses
+
+
+def _extract_camera_i2c_pins_from_block(cam_blk: str) -> tuple[str, str]:
+    """Return raw (sda, scl) scalar values from esp32_camera.i2c_pins subblock or inline map."""
+    lines = str(cam_blk or "").splitlines()
+    for idx, ln in enumerate(lines):
+        m_pins = re.match(r"^([ \t]+)i2c_pins\s*:\s*(.*)$", ln)
+        if not m_pins:
+            continue
+        pin_ind_len = len(m_pins.group(1))
+        rest = m_pins.group(2).strip()
+        sda_txt = ""
+        scl_txt = ""
+        if rest.startswith("{"):
+            ms = re.search(r"\bsda\s*:\s*([^,}]+)", rest)
+            mc = re.search(r"\bscl\s*:\s*([^,}]+)", rest)
+            sda_txt = ms.group(1).strip().strip("\"'") if ms else ""
+            scl_txt = mc.group(1).strip().strip("\"'") if mc else ""
+            return sda_txt, scl_txt
+        for sub in lines[idx + 1 :]:
+            st = sub.strip()
+            if not st or st.startswith("#"):
+                continue
+            m_ind = re.match(r"^([ \t]+)\S", sub)
+            if not m_ind or len(m_ind.group(1)) <= pin_ind_len:
+                break
+            m_kv = re.match(r"^[ \t]+(sda|scl)\s*:\s*(.*)$", sub)
+            if m_kv:
+                val_raw, _ = _split_yaml_value_and_comment(m_kv.group(2))
+                if m_kv.group(1) == "sda":
+                    sda_txt = val_raw.strip()
+                elif m_kv.group(1) == "scl":
+                    scl_txt = val_raw.strip()
+        return sda_txt, scl_txt
+    return "", ""
+
+
+def migrate_esphome_i2c_pins(yaml_text: str) -> tuple[str, list[str]]:
+    """Safely migrate deprecated `esp32_camera.i2c_pins:` into top-level `i2c:` + `i2c_id:` without breaking pins."""
+    norm = str(yaml_text or "").replace("\r\n", "\n")
+    if norm and not norm.endswith("\n"):
+        norm += "\n"
+    if not _has_esphome_i2c_pins_conflict(norm):
+        return norm, []
+
+    validate_yaml_text(norm, label="yaml", require_mapping=True)
+
+    first_blk_m = re.search(r"^[A-Za-z0-9_.-]+\s*:(?:\s|$)", norm, re.MULTILINE)
+    preamble = norm[: first_blk_m.start()] if first_blk_m else ""
+    blocks = _extract_top_level_blocks(norm)
+    blk_map = dict(blocks)
+    if "i2c" not in blk_map or "esp32_camera" not in blk_map:
+        return norm, []
+
+    raw_sda_txt, raw_scl_txt = _extract_camera_i2c_pins_from_block(blk_map["esp32_camera"])
+    sda_norm = _normalize_gpio_pin(raw_sda_txt)
+    scl_norm = _normalize_gpio_pin(raw_scl_txt)
+    if not sda_norm or not scl_norm:
+        return norm, []
+
+    i2c_kind, buses = _parse_i2c_buses_from_block(blk_map["i2c"])
+    used_ids = {str(b.get("id") or "").strip() for b in buses if b.get("id")}
+    matched_idx: Optional[int] = None
+    matched_bus: Optional[dict[str, str]] = None
+    for idx, b in enumerate(buses):
+        if _normalize_gpio_pin(b.get("sda")) == sda_norm and _normalize_gpio_pin(b.get("scl")) == scl_norm:
+            matched_idx = idx
+            matched_bus = b
+            break
+
+    if matched_bus is not None and matched_bus.get("id"):
+        target_bus_id = str(matched_bus.get("id") or "").strip()
+        i2c_action = "reused_existing"
+    elif matched_bus is not None:
+        target_bus_id = _pick_unique_i2c_id(used_ids, "camera_i2c")
+        i2c_action = "added_id_to_matching"
+    else:
+        target_bus_id = _pick_unique_i2c_id(used_ids, "camera_i2c")
+        i2c_action = "appended_bus"
+
+    need_display_i2c_id = (
+        "display" in blk_map
+        and i2c_action == "appended_bus"
+        and i2c_kind == "dict"
+        and bool(re.search(r"platform:\s*(?:ssd1306_i2c|sh1106_i2c)\b", blk_map["display"]))
+        and "i2c_id:" not in blk_map["display"]
+    )
+    first_bus_id = str(buses[0].get("id") or "").strip() if buses else ""
+    added_first_bus_id = False
+    if need_display_i2c_id and not first_bus_id:
+        first_bus_id = _pick_unique_i2c_id(used_ids | {target_bus_id}, "oled_i2c")
+        used_ids.add(first_bus_id)
+        added_first_bus_id = True
+
+    out_blocks: list[str] = []
+
+    for k, blk in blocks:
+        if k == "i2c" and i2c_action != "reused_existing":
+            lines = blk.splitlines(keepends=True)
+            trailing_blanks: list[str] = []
+            while len(lines) > 1 and not lines[-1].strip():
+                trailing_blanks.insert(0, lines.pop())
+
+            if i2c_action == "added_id_to_matching":
+                if i2c_kind == "dict":
+                    lines.insert(1, f"  id: {target_bus_id}\n")
+                elif i2c_kind == "list" and matched_idx is not None:
+                    item_seen = -1
+                    new_lines: list[str] = []
+                    inserted = False
+                    for ln in lines:
+                        m_item = re.match(r"^([ \t]*)(-)([ \t]+)(.+)$", ln.rstrip("\r\n"))
+                        if m_item:
+                            item_seen += 1
+                            if item_seen == matched_idx and not inserted:
+                                lead, dash, gap, rest = m_item.groups()
+                                nl = "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else "\n")
+                                new_lines.append(f"{lead}{dash} id: {target_bus_id}{nl}")
+                                new_lines.append(f"{lead} {' ' * len(gap)}{rest}{nl}")
+                                inserted = True
+                                continue
+                        new_lines.append(ln)
+                    lines = new_lines
+            else:
+                if i2c_kind == "none" or len(lines) == 1:
+                    lines = [
+                        lines[0] if lines[0].endswith("\n") else lines[0] + "\n",
+                        f"  - id: {target_bus_id}\n",
+                        f"    sda: {raw_sda_txt}\n",
+                        f"    scl: {raw_scl_txt}\n",
+                        "    scan: false\n",
+                    ]
+                elif i2c_kind == "dict":
+                    converted: list[str] = [lines[0] if lines[0].endswith("\n") else lines[0] + "\n"]
+                    saw_first_kv = False
+                    for ln in lines[1:]:
+                        stripped = ln.strip()
+                        if not saw_first_kv and stripped and not stripped.startswith("#"):
+                            m_first = re.match(r"^([ \t]+)(\S.*)$", ln.rstrip("\r\n"))
+                            if m_first:
+                                if added_first_bus_id:
+                                    converted.append(f"{m_first.group(1)}- id: {first_bus_id}\n")
+                                    converted.append(f"{m_first.group(1)}  {m_first.group(2)}\n")
+                                else:
+                                    converted.append(f"{m_first.group(1)}- {m_first.group(2)}\n")
+                                saw_first_kv = True
+                                continue
+                        if not saw_first_kv:
+                            converted.append(ln)
+                        elif not stripped:
+                            converted.append(ln)
+                        else:
+                            converted.append("  " + ln)
+                    converted.extend([
+                        f"  - id: {target_bus_id}\n",
+                        f"    sda: {raw_sda_txt}\n",
+                        f"    scl: {raw_scl_txt}\n",
+                        "    scan: false\n",
+                    ])
+                    lines = converted
+                elif i2c_kind == "list":
+                    list_ind = "  "
+                    for ln in lines[1:]:
+                        m_li = re.match(r"^([ \t]*)-\s", ln)
+                        if m_li:
+                            list_ind = m_li.group(1)
+                            break
+                    prop_ind = f"{list_ind}  "
+                    lines.extend([
+                        f"{list_ind}- id: {target_bus_id}\n",
+                        f"{prop_ind}sda: {raw_sda_txt}\n",
+                        f"{prop_ind}scl: {raw_scl_txt}\n",
+                        f"{prop_ind}scan: false\n",
+                    ])
+            out_blocks.append("".join(lines + trailing_blanks))
+        elif k == "display" and need_display_i2c_id and first_bus_id:
+            disp_lines = blk.splitlines(keepends=True)
+            new_disp_lines: list[str] = []
+            for ln in disp_lines:
+                new_disp_lines.append(ln)
+                if re.match(r"^[ \t]*-\s*platform:\s*(?:ssd1306_i2c|sh1106_i2c)\b", ln):
+                    m_lead = re.match(r"^([ \t]*)-\s*", ln)
+                    prop_ind = (m_lead.group(1) if m_lead else "  ") + "  "
+                    new_disp_lines.append(f"{prop_ind}i2c_id: {first_bus_id}\n")
+            out_blocks.append("".join(new_disp_lines))
+        elif k == "esp32_camera":
+            lines = blk.splitlines(keepends=True)
+            new_cam_lines: list[str] = []
+            idx = 0
+            replaced_pins = False
+            while idx < len(lines):
+                ln = lines[idx]
+                m_pins = re.match(r"^([ \t]+)i2c_pins\s*:(.*)$", ln.rstrip("\r\n"))
+                if m_pins and not replaced_pins:
+                    pin_ind = m_pins.group(1)
+                    pin_ind_len = len(pin_ind)
+                    nl = "\r\n" if ln.endswith("\r\n") else ("\n" if ln.endswith("\n") else "\n")
+                    new_cam_lines.append(f"{pin_ind}i2c_id: {target_bus_id}{nl}")
+                    replaced_pins = True
+                    idx += 1
+                    pending_blanks: list[str] = []
+                    while idx < len(lines):
+                        nxt = lines[idx]
+                        nxt_strip = nxt.strip()
+                        if not nxt_strip or nxt_strip.startswith("#"):
+                            pending_blanks.append(nxt)
+                            idx += 1
+                            continue
+                        m_ind = re.match(r"^([ \t]+)\S", nxt)
+                        if m_ind and len(m_ind.group(1)) > pin_ind_len:
+                            pending_blanks.clear()
+                            idx += 1
+                            continue
+                        break
+                    new_cam_lines.extend(pending_blanks)
+                    continue
+                new_cam_lines.append(ln)
+                idx += 1
+            out_blocks.append("".join(new_cam_lines))
+        else:
+            out_blocks.append(blk)
+
+    migrated = preamble + "".join(out_blocks)
+    migrated = re.sub(r"\n{3,}", "\n\n", migrated).rstrip() + "\n"
+    validate_yaml_text(migrated, label="migrated yaml", require_mapping=True)
+
+    if i2c_action == "reused_existing":
+        notes = [f"Switched esp32_camera.i2c_pins ({raw_sda_txt}/{raw_scl_txt}) -> i2c_id: {target_bus_id} (reused matching i2c bus)"]
+    elif i2c_action == "added_id_to_matching":
+        notes = [f"Added id: {target_bus_id} to matching i2c bus and switched esp32_camera.i2c_pins -> i2c_id: {target_bus_id}"]
+    else:
+        notes = [f"Added dedicated {target_bus_id} ({raw_sda_txt}/{raw_scl_txt}, scan: false) under i2c: list and switched esp32_camera -> i2c_id: {target_bus_id}"]
+    if need_display_i2c_id and first_bus_id:
+        notes.append(f"Bound OLED display to i2c_id: {first_bus_id} so multi-bus I2C remains unambiguous")
+    return migrated, notes
+
+
 def match_builtin_preset(
     *,
     preset_id: str = "",
@@ -740,8 +1084,12 @@ def match_builtin_preset(
 
     if dev_l in ("device1", "device-1") or node in ("device1", "device-1") or stem in ("device1", "device-1"):
         return by_id["device1_s3"]
-    if "aht10:" in yaml_l or "pir" in yaml_l:
+    if dev_l in ("esphome-camera", "esphome_camera") or node in ("esphome-camera", "esphome_camera") or stem in ("esphome-camera", "esphome_camera"):
+        return by_id["esphome_camera"]
+    if "aht10:" in yaml_l or ("pir" in yaml_l and "esp32_camera:" not in yaml_l):
         return by_id["device1_s3"]
+    if "esp32_camera:" in yaml_l and "soil_voltage" not in yaml_l:
+        return by_id["esphome_camera"]
     if "c3" in chip_l or "esp32c3" in yaml_l or "seeed_xiao_esp32c3" in yaml_l or stem.startswith("c3"):
         return by_id["moisture_c3"]
     return by_id["moisture_s3"]
@@ -755,6 +1103,21 @@ def analyze_yaml_template_status(
     chip: str = "",
     device_id: str = "",
 ) -> dict[str, Any]:
+    if not preset_id and _is_pure_camera_yaml(device_yaml):
+        cam_reasons: list[str] = []
+        if _has_esphome_i2c_pins_conflict(device_yaml):
+            cam_reasons.append("esp32_camera i2c_pins incompatible with i2c block (switch to i2c_id)")
+        saved_fw = extract_yaml_firmware_version(device_yaml)
+        return {
+            "matched_preset_id": "camera_node",
+            "matched_preset_label": "Camera Node (Preserved)",
+            "matched_preset_filename": filename or "camera-node.yaml",
+            "saved_fw_version": saved_fw,
+            "template_fw_version": saved_fw or "camera",
+            "update_available": bool(cam_reasons),
+            "reasons": cam_reasons,
+        }
+
     preset = match_builtin_preset(
         preset_id=preset_id,
         filename=filename,
@@ -781,6 +1144,8 @@ def analyze_yaml_template_status(
             reasons.append(f"missing {feat}")
     if "sleep_checker" in preset["content"] and "sleep_checker" not in yaml_l:
         reasons.append("missing sleep_checker keep-awake script")
+    if _has_esphome_i2c_pins_conflict(device_yaml):
+        reasons.append("esp32_camera i2c_pins incompatible with i2c block (switch to i2c_id)")
 
     return {
         "matched_preset_id": preset["id"],
@@ -806,6 +1171,35 @@ def merge_yaml_with_latest_template(
     if not raw_saved.strip():
         raise EspHomeValidationError("Saved Device YAML cannot be empty.")
     validate_yaml_text(raw_saved, label=filename or "device.yaml", require_mapping=True)
+
+    # Pure ESP32 camera configs are preserved verbatim while applying non-breaking ESPHome migrations
+    if not preset_id and _is_pure_camera_yaml(raw_saved):
+        inferred_cam = extract_yaml_node_name(raw_saved, filename or "camera-node.yaml")
+        saved_cam_fw = extract_yaml_firmware_version(raw_saved)
+        migrated_cam, i2c_notes = migrate_esphome_i2c_pins(raw_saved)
+        changed_cam = raw_saved.strip() != migrated_cam.strip()
+        diff_cam = list(
+            difflib.unified_diff(
+                raw_saved.splitlines(),
+                migrated_cam.splitlines(),
+                fromfile=f"saved/{filename or 'camera-node.yaml'}",
+                tofile=f"merged/{filename or 'camera-node.yaml'}",
+                lineterm="",
+                n=2,
+            )
+        )
+        return {
+            "filename": filename or f"{inferred_cam}.yaml",
+            "preset_id": "camera_node",
+            "preset_label": "Camera Node (Preserved)",
+            "saved_fw_version": saved_cam_fw,
+            "template_fw_version": saved_cam_fw or "camera",
+            "merged_yaml": migrated_cam,
+            "changed": changed_cam,
+            "preserved_items": ["All esp32_camera, pinout, web_server, and Wi-Fi settings"],
+            "upgraded_items": i2c_notes or ["Camera YAML already uses valid ESPHome i2c_id/i2c_pins schema"],
+            "diff_lines": diff_cam[:350],
+        }
 
     preset = match_builtin_preset(
         preset_id=preset_id,
@@ -974,9 +1368,11 @@ def merge_yaml_with_latest_template(
 
     merged_yaml = "".join(header_comments) + "".join(out_blocks)
     merged_yaml = re.sub(r"\n{3,}", "\n\n", merged_yaml).rstrip() + "\n"
+    merged_yaml, i2c_notes = migrate_esphome_i2c_pins(merged_yaml)
 
     upgraded_items.append(f"firmware_version: {saved_fw or 'none'} -> {target_fw}")
     upgraded_items.append(f"Template synced from {preset['label']}")
+    upgraded_items.extend(i2c_notes)
     if raw_saved.strip() == merged_yaml.strip():
         upgraded_items = [f"Already up to date with {preset['label']} ({target_fw})"]
 
@@ -1125,6 +1521,9 @@ def get_device_yaml_for_node(device_id: str, chip: str = "") -> dict[str, Any]:
     chip_low = str(chip or "").lower()
     if norm_target in ("device1", "device-1"):
         preset = presets["device1_s3"]
+        content = preset["content"]
+    elif norm_target in ("esphome-camera", "esphome_camera"):
+        preset = presets["esphome_camera"]
         content = preset["content"]
     elif "c3" in chip_low or "c3" in norm_target:
         preset = presets["moisture_c3"]
@@ -1335,6 +1734,7 @@ mqtt:
     - topic: "{prefix}/${{device_name}}/read_now"
       then:
         - component.update: wifi_rssi_dbm
+        - component.update: board_temp_c
         - component.update: soil_voltage_v
     - topic: "{prefix}/${{device_name}}/restart"
       then:
@@ -1364,6 +1764,26 @@ sensor:
     name: "WiFi Signal"
     id: wifi_rssi_dbm
     update_interval: 15s
+
+  - platform: internal_temperature
+    name: "Board Temperature"
+    id: board_temp_c
+    internal: true
+    update_interval: 15s
+
+  - platform: template
+    name: "Temperature"
+    id: temp_f
+    unit_of_measurement: "°F"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 15s
+    lambda: |-
+      if (isnan(id(board_temp_c).state)) {{
+        return NAN;
+      }}
+      return (id(board_temp_c).state * 9.0f / 5.0f) + 32.0f;
 
   - platform: adc
     pin: GPIO1
@@ -1417,6 +1837,11 @@ sensor:
               root["source"] = "esphome";
               if (!isnan(id(wifi_rssi_dbm).state)) {{
                 root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
+              }}
+              if (!isnan(id(board_temp_c).state)) {{
+                float tc = id(board_temp_c).state;
+                root["temp_c"] = roundf(tc * 10.0f) / 10.0f;
+                root["temp_f"] = roundf(((tc * 9.0f / 5.0f) + 32.0f) * 10.0f) / 10.0f;
               }}
               if (id(wifi_ip_addr).has_state()) {{
                 root["ip_address"] = id(wifi_ip_addr).state;
@@ -1606,6 +2031,7 @@ mqtt:
     - topic: "{prefix}/${{device_name}}/read_now"
       then:
         - component.update: wifi_rssi_dbm
+        - component.update: board_temp_c
         - component.update: soil_voltage_v
     - topic: "{prefix}/${{device_name}}/restart"
       then:
@@ -1645,6 +2071,26 @@ sensor:
     name: "WiFi Signal"
     id: wifi_rssi_dbm
     update_interval: 15s
+
+  - platform: internal_temperature
+    name: "Board Temperature"
+    id: board_temp_c
+    internal: true
+    update_interval: 15s
+
+  - platform: template
+    name: "Temperature"
+    id: temp_f
+    unit_of_measurement: "°F"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 15s
+    lambda: |-
+      if (isnan(id(board_temp_c).state)) {{
+        return NAN;
+      }}
+      return (id(board_temp_c).state * 9.0f / 5.0f) + 32.0f;
 
   - platform: adc
     pin: GPIO3
@@ -1696,6 +2142,11 @@ sensor:
               root["source"] = "esphome";
               if (!isnan(id(wifi_rssi_dbm).state)) {{
                 root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
+              }}
+              if (!isnan(id(board_temp_c).state)) {{
+                float tc = id(board_temp_c).state;
+                root["temp_c"] = roundf(tc * 10.0f) / 10.0f;
+                root["temp_f"] = roundf(((tc * 9.0f / 5.0f) + 32.0f) * 10.0f) / 10.0f;
               }}
               if (id(wifi_ip_addr).has_state()) {{
                 root["ip_address"] = id(wifi_ip_addr).state;
@@ -1802,6 +2253,8 @@ mqtt:
     - topic: "{prefix}/${{device_name}}/read_now"
       then:
         - component.update: wifi_rssi_dbm
+        - component.update: aht20_bus_hub
+        - component.update: board_temp_c
         - component.update: soil_voltage_v
     - topic: "{prefix}/${{device_name}}/restart"
       then:
@@ -1860,6 +2313,59 @@ sensor:
     id: wifi_rssi_dbm
     update_interval: 15s
 
+  - platform: internal_temperature
+    name: "Board Temperature"
+    id: board_temp_c
+    internal: true
+    update_interval: 15s
+
+  - platform: aht10
+    id: aht20_bus_hub
+    i2c_id: bus_a
+    variant: AHT20
+    address: 0x38
+    update_interval: 15s
+    temperature:
+      name: "AHT20 Temperature"
+      id: aht20_temp_c
+      internal: true
+      on_value:
+        - if:
+            condition:
+              and:
+                - mqtt.connected:
+                - lambda: 'return !isnan(x);'
+            then:
+              - mqtt.publish_json:
+                  topic: "{prefix}/${{device_name}}/temperature"
+                  payload: |-
+                    root["device_id"] = "${{device_name}}";
+                    root["node_name"] = App.get_name().c_str();
+                    root["firmware_version"] = "${{firmware_version}}";
+                    root["temp_c"] = roundf(x * 10.0f) / 10.0f;
+                    root["temp_f"] = roundf(((x * 9.0f / 5.0f) + 32.0f) * 10.0f) / 10.0f;
+                    root["unit"] = "F";
+                    root["source"] = "aht20";
+    humidity:
+      name: "AHT20 Humidity"
+      id: aht20_humidity
+      internal: true
+
+  - platform: template
+    name: "Temperature"
+    id: temp_f
+    unit_of_measurement: "°F"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 15s
+    lambda: |-
+      float tc = !isnan(id(aht20_temp_c).state) ? id(aht20_temp_c).state : id(board_temp_c).state;
+      if (isnan(tc)) {{
+        return NAN;
+      }}
+      return (tc * 9.0f / 5.0f) + 32.0f;
+
   - platform: adc
     pin: GPIO8
     name: "Soil Moisture Voltage"
@@ -1909,10 +2415,289 @@ sensor:
               if (!isnan(id(wifi_rssi_dbm).state)) {{
                 root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
               }}
+              if (!isnan(id(aht20_temp_c).state) || !isnan(id(board_temp_c).state)) {{
+                float tc = !isnan(id(aht20_temp_c).state) ? id(aht20_temp_c).state : id(board_temp_c).state;
+                root["temp_c"] = roundf(tc * 10.0f) / 10.0f;
+                root["temp_f"] = roundf(((tc * 9.0f / 5.0f) + 32.0f) * 10.0f) / 10.0f;
+              }}
               if (id(wifi_ip_addr).has_state()) {{
                 root["ip_address"] = id(wifi_ip_addr).state;
               }}
 """
+
+    esphome_camera_yaml = """# esphome-camera — Seeed Studio XIAO ESP32-S3 Sense Camera + SSD1306 OLED + PIR + Button
+esphome:
+  name: esphome-camera
+  friendly_name: esphome-camera
+  min_version: 2025.5.0
+  name_add_mac_suffix: false
+  platformio_options:
+    build_flags: -DBOARD_HAS_PSRAM
+    board_build.arduino.memory_type: qio_opi
+    board_build.flash_size: 8MB
+  libraries:
+    - EloquentEsp32cam
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: ESP32S3
+  framework:
+    type: arduino
+    platform_version: 5.4.0
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+# Deep sleep configuration: wake briefly, subscribe/display, then sleep 15 min
+#deep_sleep:
+#  id: deep_sleep_cam
+#  run_duration: 60s      # time awake after each boot
+#  sleep_duration: 15min  # deep sleep duration between boots
+
+# Enable logging
+logger:
+  level: DEBUG
+
+# Enable Home Assistant API
+api:
+  encryption:
+    key: !secret esph-camera_api_key
+
+ota:
+  - platform: esphome
+    password: !secret esph-camera_ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  # Enable fallback hotspot (captive portal) in case wifi connection fails
+  ap:
+    ssid: "Esphome-Camera Fallback Hotspot"
+    password: !secret esph-camera_ap_password
+
+captive_portal:
+
+web_server:
+  port: 80
+  auth:
+    username: !secret webserver_username
+    password: !secret webserver_password
+
+# Two dedicated ESP32-S3 hardware I2C buses (OLED display + OV2640 camera)
+i2c:
+  - id: oled_i2c
+    sda: GPIO5
+    scl: GPIO6
+    scan: true
+  - id: camera_i2c
+    sda: GPIO40
+    scl: GPIO39
+    scan: false
+
+# ESP32 Camera Web Server (for MJPEG stream and snapshots)
+esp32_camera_web_server:
+  - port: 8080
+    mode: stream
+  - port: 8081
+    mode: snapshot
+
+# ESP32 Camera configuration (adjust pins for your camera module)
+esp32_camera:
+  name: "XIAO ESP32S3 Camera"
+  external_clock:
+    pin: GPIO10
+    frequency: 20MHz
+  i2c_id: camera_i2c
+  data_pins: [GPIO15, GPIO17, GPIO18, GPIO16, GPIO14, GPIO12, GPIO11, GPIO48]
+  vsync_pin: GPIO38
+  href_pin: GPIO47
+  pixel_clock_pin: GPIO13
+  resolution: 800x600
+  jpeg_quality: 12
+  vertical_flip: true      # Flips the image upside-down
+  horizontal_mirror: true  # Mirrors the image left-right
+
+#spi:
+#  clk_pin: 36
+#  mosi_pin: 35
+#  miso_pin: 37  # Optional for displays, can omit if not used
+
+#display:
+#  - platform: ili9xxx
+#    model: "TFT_135X240"
+#    cs_pin: 5
+#    dc_pin: 27
+#    reset_pin: 33
+#    backlight_pin: 25
+#    brightness: 0.5
+#    id: my_display
+#    lambda: |-
+#      it.print(0, 0, id(my_text));
+
+globals:
+  - id: show_message
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: display_message
+    type: std::string
+    restore_value: no
+    initial_value: '"starting..."'
+
+font:
+  - file: "gfonts://Roboto"
+    id: my_font
+    size: 16
+
+display:
+  - platform: ssd1306_i2c
+    i2c_id: oled_i2c
+    model: "SSD1306 128x64"
+    id: oled_display
+    address: 0x3C
+    rotation: 180  # Equivalent to setFlipMode(1)
+    lambda: |-
+      const int max_chars_per_line = 16;   // adjust to taste
+      const int line_height = 16;          // matches font size
+      auto msg = id(display_message);
+
+      if (msg.length() == 0) {
+        return;
+      }
+
+      int line = 0;
+      for (size_t i = 0; i < msg.length(); i += max_chars_per_line) {
+        if (line >= 4) break;  // 4 lines max on 128x64 with size 16
+        auto segment = msg.substr(i, max_chars_per_line);
+        it.printf(0, line * line_height, id(my_font), "%s", segment.c_str());
+        line++;
+      }
+
+# Define the button as a binary sensor
+binary_sensor:
+  - platform: gpio
+    pin:
+      number: 2
+      mode: INPUT_PULLUP
+      inverted: false
+    name: "Push Button"
+    id: push_button
+    on_press:
+      #- switch.turn_on: user_led
+      - logger.log: "USER button pressed on ESP32S3 Sense"
+      - lambda: |-
+          id(display_message) = "Button Pressed!";
+      - delay: 2s
+      - lambda: |-
+          id(display_message).clear();
+    on_release:
+      - switch.turn_off: user_led
+
+  - platform: gpio
+    pin:
+      number: GPIO9
+      mode:
+        input: true
+        pulldown: true
+      inverted: false
+    name: "Parallax PIR Motion"
+    device_class: motion
+    on_press:
+      - switch.turn_on: user_led
+      - logger.log: "MOTION sensed on ESP32S3 Sense"
+      - lambda: |-
+          id(display_message) = "MOTION !!!";
+      - delay: 2s
+      - lambda: |-
+          id(display_message).clear();
+    on_release:
+      - switch.turn_off: user_led
+
+  - platform: template
+    name: "Simulated Parallax PIR Motion"
+    id: simulated_pir
+    device_class: motion
+    on_press:
+      - logger.log: "Simulated MOTION sensed on ESP32S3 Sense"
+    on_release:
+      - logger.log: "Simulated motion cleared on ESP32S3 Sense"
+
+# Define the built-in LED as a switch (adjust GPIO as needed)
+switch:
+  - platform: gpio
+    pin: 21  # Change to your board's actual LED_BUILTIN GPIO if different
+    id: user_led
+    name: "LED Builtin"
+    restore_mode: ALWAYS_OFF
+    inverted: true
+
+  - platform: template
+    name: "Trigger Simulated PIR"
+    turn_on_action:
+      - binary_sensor.template.publish:
+          id: simulated_pir
+          state: ON
+      - delay: 5s
+      - binary_sensor.template.publish:
+          id: simulated_pir
+          state: OFF
+
+text:
+  - platform: template
+    name: "Display Message"
+    id: text_input
+    max_length: 64
+    mode: TEXT
+    set_action:
+      then:
+        - lambda: |-
+            id(display_message) = x;
+        - delay: 4s
+        - lambda: |-
+            id(display_message).clear();
+        - logger.log:
+            format: "New message: %s"
+            args: ["x.c_str()"]
+
+# MQTT client to talk to your broker
+mqtt:
+  broker: !secret mqtt_broker
+  port: !secret mqtt_port
+  username: !secret mqtt_username
+  password: !secret mqtt_password
+  discovery: false   # optional, keep HA API as your main integration
+#  on_message:
+#    - topic: __MQTT_PREFIX__/#
+#      then:
+#        - logger.log:
+#            format: "MQTT __MQTT_PREFIX__/# : %s"
+#            args: ["x.c_str()"]
+#    - topic: __MQTT_PREFIX__/esphome-camera/sleep_control
+#      payload: 'DISABLE_SLEEP'
+#      then:
+#        - deep_sleep.prevent: deep_sleep_cam
+#        - logger.log: "Deep sleep prevented based on MQTT control message"
+
+text_sensor:
+  - platform: mqtt_subscribe
+    name: "Device1 Motion Message"
+    id: device1_motion_msg
+    topic: "__MQTT_PREFIX__/device1/motion"
+    internal: true
+    on_value:
+      then:
+        - logger.log:
+            format: "MQTT device1/motion: %s"
+            args: ["x.c_str()"]
+        - lambda: |-
+            // Show the incoming MQTT message on the OLED
+            id(display_message) = x;
+        - delay: 10s
+        - lambda: |-
+            id(display_message).clear();
+""".replace("__MQTT_PREFIX__", prefix)
 
     return [
         {
@@ -1932,6 +2717,12 @@ sensor:
             "label": "device1 (XIAO ESP32-S3 + Grove Base)",
             "filename": "device1.yaml",
             "content": device1_yaml,
+        },
+        {
+            "id": "esphome_camera",
+            "label": "esphome-camera (XIAO ESP32-S3 Sense + OLED + PIR)",
+            "filename": "esphome-camera.yaml",
+            "content": esphome_camera_yaml,
         },
     ]
 

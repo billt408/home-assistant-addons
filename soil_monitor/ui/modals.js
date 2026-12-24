@@ -2487,8 +2487,17 @@
       var sensor = resolveFlashTargetSensor();
       var chipL = String((sensor && sensor.chip) || flashState.targetChip || '').toLowerCase();
 
-      if (stem === 'device1' || node === 'device1' || yamlL.indexOf('aht10:') !== -1 || yamlL.indexOf('pir') !== -1) {
+      if (stem === 'device1' || stem === 'device-1' || node === 'device1' || node === 'device-1') {
         return presets.find(function (p) { return p.id === 'device1_s3'; }) || presets[0];
+      }
+      if (stem === 'esphome-camera' || stem === 'esphome_camera' || node === 'esphome-camera' || node === 'esphome_camera') {
+        return presets.find(function (p) { return p.id === 'esphome_camera'; }) || presets[0];
+      }
+      if (yamlL.indexOf('aht10:') !== -1 || (yamlL.indexOf('pir') !== -1 && yamlL.indexOf('esp32_camera:') === -1)) {
+        return presets.find(function (p) { return p.id === 'device1_s3'; }) || presets[0];
+      }
+      if (yamlL.indexOf('esp32_camera:') !== -1 && yamlL.indexOf('soil_voltage') === -1) {
+        return presets.find(function (p) { return p.id === 'esphome_camera'; }) || presets[0];
       }
       if (chipL.indexOf('c3') !== -1 || yamlL.indexOf('esp32c3') !== -1 || stem.indexOf('c3') === 0) {
         return presets.find(function (p) { return p.id === 'moisture_c3'; }) || presets[0];
@@ -2496,20 +2505,51 @@
       return presets.find(function (p) { return p.id === 'moisture_s3'; }) || presets[0];
     }
 
+    function isPureCameraYamlText(yamlText) {
+      var yl = String(yamlText || '').toLowerCase();
+      if (yl.indexOf('esp32_camera:') === -1) return false;
+      var soilMarkers = [
+        'soil_voltage',
+        'soil_moisture',
+        'soil_monitor',
+        'dry_voltage',
+        'wet_voltage',
+        'aht10:',
+        'sleep_checker',
+        '/moisture',
+      ];
+      if (soilMarkers.some(function (m) { return yl.indexOf(m) !== -1; })) return false;
+      if (/^[ \t]*(?:device_name|name)\s*:\s*["']?device1["']?\s*(?:#.*)?$/m.test(yl)) return false;
+      return true;
+    }
+
+    function hasEsphomeI2cConflict(yamlText) {
+      var text = String(yamlText || '').replace(/\r\n/g, '\n');
+      return (
+        /^i2c\s*:/m.test(text) &&
+        /^esp32_camera\s*:/m.test(text) &&
+        /^[ \t]+i2c_pins\s*:/m.test(text)
+      );
+    }
+
     function computeFlashMergeMeta() {
       var curYaml = String(flashState.deviceYaml || '');
+      var pureCamera = isPureCameraYamlText(curYaml);
+      var hasI2cConflict = hasEsphomeI2cConflict(curYaml);
       var curFw = extractYamlFwVersion(curYaml);
-      var preset = matchPresetForCurrentYaml();
+      var preset = pureCamera ? null : matchPresetForCurrentYaml();
       var tplFw = preset ? extractYamlFwVersion(preset.content) : '';
       var curSem = parseSemver3(curFw);
       var tplSem = parseSemver3(tplFw);
       var behindSemver = false;
-      if (!curFw && tplFw) {
-        behindSemver = true;
-      } else if (curSem && tplSem) {
-        if (curSem[0] !== tplSem[0]) behindSemver = curSem[0] < tplSem[0];
-        else if (curSem[1] !== tplSem[1]) behindSemver = curSem[1] < tplSem[1];
-        else behindSemver = curSem[2] < tplSem[2];
+      if (!pureCamera) {
+        if (!curFw && tplFw) {
+          behindSemver = true;
+        } else if (curSem && tplSem) {
+          if (curSem[0] !== tplSem[0]) behindSemver = curSem[0] < tplSem[0];
+          else if (curSem[1] !== tplSem[1]) behindSemver = curSem[1] < tplSem[1];
+          else behindSemver = curSem[2] < tplSem[2];
+        }
       }
       var missingHandlers = [];
       if (preset) {
@@ -2518,6 +2558,9 @@
         if (preset.content.indexOf('platform: restart') !== -1 && curYaml.indexOf('platform: restart') === -1) missingHandlers.push('restart button');
         if (preset.content.indexOf('sleep_checker') !== -1 && curYaml.indexOf('sleep_checker') === -1) missingHandlers.push('sleep_checker');
       }
+      if (hasI2cConflict) {
+        missingHandlers.push('i2c_id compatibility');
+      }
       var savedMatch = (flashState.savedDevices || []).find(function (d) {
         return d.filename === flashState.filename;
       });
@@ -2525,6 +2568,8 @@
         ? savedMatch.content.replace(/\r\n/g, '\n').trim() !== curYaml.replace(/\r\n/g, '\n').trim()
         : !!curYaml.trim();
       return {
+        pureCamera: pureCamera,
+        hasI2cConflict: hasI2cConflict,
         preset: preset,
         curFw: curFw,
         tplFw: tplFw,
@@ -2538,8 +2583,8 @@
 
     function buildFlashMergeBannerHtml() {
       var meta = computeFlashMergeMeta();
-      var presetLabel = meta.preset ? meta.preset.label : 'Latest Packaged Template';
-      var tplFw = meta.tplFw || 'latest';
+      var presetLabel = meta.pureCamera ? 'Camera Node (Preserved)' : (meta.preset ? meta.preset.label : 'Latest Packaged Template');
+      var tplFw = meta.tplFw || (meta.pureCamera ? (meta.curFw || 'camera') : 'latest');
       var running = !!(flashState.activeJob && flashState.activeJob.status === 'running');
       var disabledAttr = (running || flashState.busy || flashState.saveBusy || flashState.mergeBusy) ? ' disabled' : '';
 
@@ -2555,7 +2600,9 @@
           (meta.isDirty ? ' · <em>Unsaved in editor (Save YAML or Build &amp; Flash saves automatically)</em>' : '');
       } else if (meta.updateAvailable) {
         boxClass = 'merge-banner-amber';
-        var reasonDesc = meta.behindSemver
+        var reasonDesc = meta.hasI2cConflict && !meta.behindSemver
+          ? '<span class="font-mono">esp32_camera.i2c_pins</span> conflicts with top-level <span class="font-mono">i2c:</span> — converts safely to <span class="font-mono">i2c_id</span>'
+          : meta.behindSemver
           ? 'Editor YAML is <span class="font-mono">' + escapeHtml(meta.curFw || 'unversioned') + '</span> · Packaged template is <span class="font-mono">' + escapeHtml(tplFw) + '</span>'
           : 'Missing packaged handlers: <span class="font-mono">' + escapeHtml(meta.missingHandlers.join(', ')) + '</span>';
         statusText = reasonDesc + ' (' + escapeHtml(presetLabel) + '). Merge preserves your node substitutions, voltages, and <span class="font-mono">!secret</span> keys.';
@@ -3025,7 +3072,7 @@
         );
       }
       var st = deps.getState ? deps.getState() : null;
-      var baseVer = (st && st.app_version ? String(st.app_version) : '0.1.103') + '-r1';
+      var baseVer = (st && st.app_version ? String(st.app_version) : '0.1.106') + '-r1';
       if (/^substitutions:[ \t]*$/m.test(text)) {
         return text.replace(/^substitutions:[ \t]*$/m, 'substitutions:\n  firmware_version: "' + baseVer + '"');
       }
@@ -3070,7 +3117,10 @@
           var devLower = String(sensor.device_id || '').toLowerCase();
           var presetMatch =
             flashState.presets.find(function (p) {
-              return devLower === 'device1' && p.id === 'device1_s3';
+              return (devLower === 'device1' || devLower === 'device-1') && p.id === 'device1_s3';
+            }) ||
+            flashState.presets.find(function (p) {
+              return (devLower === 'esphome-camera' || devLower === 'esphome_camera') && p.id === 'esphome_camera';
             }) ||
             flashState.presets.find(function (p) {
               return chipStr.indexOf('c3') !== -1 && p.id.indexOf('c3') !== -1;

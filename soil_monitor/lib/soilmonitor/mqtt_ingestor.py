@@ -10,6 +10,7 @@ import time
 from typing import Optional
 
 from lib.soilmonitor import config as _cfg
+from lib.soilmonitor.storage import normalize_temperature_pair
 
 try:
     import aiomqtt
@@ -18,7 +19,7 @@ except ImportError:  # pragma: no cover
 
 
 class MqttIngestorWorker:
-    """Subscribes to <topic_prefix>/+/(moisture|battery|signal) and handles outgoing requests."""
+    """Subscribes to <topic_prefix>/+/(moisture|battery|signal|temperature|climate) and handles outgoing requests."""
 
     provider = "MQTT_INGESTOR"
 
@@ -71,7 +72,7 @@ class MqttIngestorWorker:
 
     @classmethod
     def parse_moisture_payload(cls, topic: str, raw_text: str) -> Optional[dict]:
-        """Validate & normalize tumi/<id>/(moisture|battery|signal) payloads."""
+        """Validate & normalize tumi/<id>/(moisture|battery|signal|temperature|climate) payloads."""
         parts = [p for p in str(topic or "").split("/") if p]
         topic_dev = parts[1] if len(parts) >= 2 else ""
         topic_kind = parts[-1].lower() if parts else "moisture"
@@ -92,6 +93,12 @@ class MqttIngestorWorker:
                     data = {"device_id": topic_dev, "rssi_dbm": num}
                 else:
                     return None
+            elif topic_kind in ("temperature", "climate"):
+                num = cls._parse_float(str(raw_text).strip())
+                if num is not None and topic_dev:
+                    data = {"device_id": topic_dev, "temperature": num}
+                else:
+                    return None
             else:
                 return None
 
@@ -100,6 +107,8 @@ class MqttIngestorWorker:
                 data = {"device_id": topic_dev, "battery_pct": float(data)}
             elif topic_kind == "signal" and isinstance(data, (int, float)) and topic_dev:
                 data = {"device_id": topic_dev, "rssi_dbm": float(data)}
+            elif topic_kind in ("temperature", "climate") and isinstance(data, (int, float)) and topic_dev:
+                data = {"device_id": topic_dev, "temperature": float(data)}
             else:
                 return None
 
@@ -175,6 +184,37 @@ class MqttIngestorWorker:
             if firmware_version:
                 break
 
+        raw_temp_f = None
+        for tf_key in ("temp_f", "temperature_f", "aht20_temperature_f", "board_temp_f"):
+            val = cls._parse_float(data.get(tf_key))
+            if val is not None:
+                raw_temp_f = val
+                break
+
+        raw_temp_c = None
+        for tc_key in ("temp_c", "temperature_c", "aht20_temperature_c", "board_temp_c"):
+            val = cls._parse_float(data.get(tc_key))
+            if val is not None:
+                raw_temp_c = val
+                break
+
+        if raw_temp_f is None and raw_temp_c is None:
+            generic_t = cls._parse_float(
+                data.get("temperature") if data.get("temperature") is not None else data.get("temp")
+            )
+            if generic_t is not None:
+                t_unit = str(data.get("temp_unit") or data.get("unit_of_measurement") or data.get("unit") or "").strip().lower()
+                if "c" in t_unit and "f" not in t_unit:
+                    raw_temp_c = generic_t
+                elif "f" in t_unit:
+                    raw_temp_f = generic_t
+                elif topic_kind in ("temperature", "climate") and generic_t <= 45.0:
+                    raw_temp_c = generic_t
+                else:
+                    raw_temp_f = generic_t
+
+        temp_f, temp_c = normalize_temperature_pair(raw_temp_f, raw_temp_c)
+
         if topic_kind == "signal":
             if rssi_dbm is None and ip_address is None and node_name is None and firmware_version is None:
                 return None
@@ -205,6 +245,25 @@ class MqttIngestorWorker:
                 "node_name": node_name,
                 "firmware_version": firmware_version,
                 "source": str(data.get("source") or "mqtt_battery").strip(),
+                "rssi_dbm": rssi_dbm,
+                "ts": ts,
+                "topic": topic,
+                "raw_payload": raw_text,
+            }
+
+        if topic_kind in ("temperature", "climate"):
+            if temp_f is None and ip_address is None and node_name is None and firmware_version is None and rssi_dbm is None:
+                return None
+            return {
+                "kind": "temperature",
+                "device_id": device_id,
+                "chip": str(data.get("chip") or "XIAO ESP32-S3").strip(),
+                "temp_f": temp_f,
+                "temp_c": temp_c,
+                "ip_address": ip_address,
+                "node_name": node_name,
+                "firmware_version": firmware_version,
+                "source": str(data.get("source") or f"mqtt_{topic_kind}").strip(),
                 "rssi_dbm": rssi_dbm,
                 "ts": ts,
                 "topic": topic,
@@ -244,6 +303,8 @@ class MqttIngestorWorker:
             "rssi_dbm": rssi_dbm,
             "battery_pct": bat_pct,
             "battery_v": bat_v,
+            "temp_f": temp_f,
+            "temp_c": temp_c,
             "ts": ts,
             "topic": topic,
             "raw_payload": raw_text,
@@ -277,6 +338,8 @@ class MqttIngestorWorker:
         moisture_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/moisture"
         battery_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/battery"
         signal_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/signal"
+        temperature_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/temperature"
+        climate_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/climate"
         debug_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/debug"
         status_filter = f"{_cfg.MQTT_TOPIC_PREFIX}/+/status"
         backoff = 2.0
@@ -300,6 +363,8 @@ class MqttIngestorWorker:
                                 (moisture_filter, 0),
                                 (battery_filter, 0),
                                 (signal_filter, 0),
+                                (temperature_filter, 0),
+                                (climate_filter, 0),
                                 (debug_filter, 0),
                                 (status_filter, 0),
                             ]
@@ -307,12 +372,14 @@ class MqttIngestorWorker:
                         self.coordinator.set_connected(self.provider, True)
                         backoff = 2.0
                         logging.info(
-                            "MQTT_SUBSCRIBED host=%s port=%d topics=%s,%s,%s,%s",
+                            "MQTT_SUBSCRIBED host=%s port=%d topics=%s,%s,%s,%s,%s,%s",
                             _cfg.MQTT_HOST,
                             _cfg.MQTT_PORT,
                             moisture_filter,
                             battery_filter,
                             signal_filter,
+                            temperature_filter,
+                            climate_filter,
                             debug_filter,
                         )
 

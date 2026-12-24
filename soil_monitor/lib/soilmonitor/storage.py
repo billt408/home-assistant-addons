@@ -231,6 +231,43 @@ def clamp_battery_pct(
     return None
 
 
+def c_to_f(temp_c: float) -> float:
+    return round((float(temp_c) * 9.0 / 5.0) + 32.0, 2)
+
+
+def f_to_c(temp_f: float) -> float:
+    return round((float(temp_f) - 32.0) * 5.0 / 9.0, 2)
+
+
+def normalize_temperature_pair(
+    temp_f: Optional[float] = None,
+    temp_c: Optional[float] = None,
+) -> tuple[Optional[float], Optional[float]]:
+    eff_c: Optional[float] = None
+    eff_f: Optional[float] = None
+    if temp_c is not None:
+        try:
+            c_val = float(temp_c)
+            if math.isfinite(c_val) and -50.0 <= c_val <= 125.0:
+                eff_c = round(c_val, 2)
+        except (TypeError, ValueError):
+            eff_c = None
+    if temp_f is not None:
+        try:
+            f_val = float(temp_f)
+            if math.isfinite(f_val) and -58.0 <= f_val <= 257.0:
+                eff_f = round(f_val, 2)
+        except (TypeError, ValueError):
+            eff_f = None
+    if eff_c is None and eff_f is not None:
+        eff_c = f_to_c(eff_f)
+    elif eff_f is None and eff_c is not None:
+        eff_f = c_to_f(eff_c)
+    if eff_c is None or eff_f is None:
+        return None, None
+    return eff_f, eff_c
+
+
 class SoilStorage:
     """Thread-safe SQLite WAL backend supporting 12-50+ ESP32 yard nodes."""
 
@@ -363,6 +400,20 @@ class SoilStorage:
             cur.execute("CREATE INDEX IF NOT EXISTS idx_signal_dev_ts ON signal_readings(device_id, ts);")
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS temperature_readings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    device_id TEXT NOT NULL,
+                    ts INTEGER NOT NULL,
+                    temp_f REAL,
+                    temp_c REAL,
+                    source TEXT,
+                    raw_payload TEXT
+                );
+                """
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_temp_dev_ts ON temperature_readings(device_id, ts);")
+            cur.execute(
+                """
                 CREATE TABLE IF NOT EXISTS discovered_unregistered (
                     device_id TEXT PRIMARY KEY,
                     chip TEXT,
@@ -371,6 +422,9 @@ class SoilStorage:
                     last_rssi_dbm INTEGER,
                     last_battery_pct REAL,
                     last_battery_v REAL,
+                    last_temp_f REAL,
+                    last_temp_c REAL,
+                    last_temp_ts INTEGER,
                     ip_address TEXT,
                     node_name TEXT,
                     firmware_version TEXT,
@@ -388,6 +442,12 @@ class SoilStorage:
                 cur.execute("ALTER TABLE discovered_unregistered ADD COLUMN last_battery_pct REAL;")
             if "last_battery_v" not in unreg_cols:
                 cur.execute("ALTER TABLE discovered_unregistered ADD COLUMN last_battery_v REAL;")
+            if "last_temp_f" not in unreg_cols:
+                cur.execute("ALTER TABLE discovered_unregistered ADD COLUMN last_temp_f REAL;")
+            if "last_temp_c" not in unreg_cols:
+                cur.execute("ALTER TABLE discovered_unregistered ADD COLUMN last_temp_c REAL;")
+            if "last_temp_ts" not in unreg_cols:
+                cur.execute("ALTER TABLE discovered_unregistered ADD COLUMN last_temp_ts INTEGER;")
             if "ip_address" not in unreg_cols:
                 cur.execute("ALTER TABLE discovered_unregistered ADD COLUMN ip_address TEXT;")
             if "node_name" not in unreg_cols:
@@ -456,7 +516,10 @@ class SoilStorage:
                     r.source AS last_source,
                     b.ts AS last_battery_ts,
                     b.battery_pct AS last_battery_pct,
-                    b.battery_v AS last_battery_v
+                    b.battery_v AS last_battery_v,
+                    t.ts AS last_temp_ts,
+                    t.temp_f AS last_temp_f,
+                    t.temp_c AS last_temp_c
                 FROM sensors s
                 LEFT JOIN readings r ON r.id = (
                     SELECT id FROM readings r2
@@ -468,6 +531,12 @@ class SoilStorage:
                     SELECT id FROM battery_readings b2
                     WHERE b2.device_id = s.device_id
                     ORDER BY b2.ts DESC, b2.id DESC
+                    LIMIT 1
+                )
+                LEFT JOIN temperature_readings t ON t.id = (
+                    SELECT id FROM temperature_readings t2
+                    WHERE t2.device_id = s.device_id
+                    ORDER BY t2.ts DESC, t2.id DESC
                     LIMIT 1
                 )
             """
@@ -716,6 +785,7 @@ class SoilStorage:
                 self._conn.execute("DELETE FROM readings WHERE device_id = ?", (clean,))
                 self._conn.execute("DELETE FROM battery_readings WHERE device_id = ?", (clean,))
                 self._conn.execute("DELETE FROM signal_readings WHERE device_id = ?", (clean,))
+                self._conn.execute("DELETE FROM temperature_readings WHERE device_id = ?", (clean,))
             self._conn.commit()
             return cur.rowcount > 0
 
@@ -738,6 +808,8 @@ class SoilStorage:
         ts: Optional[int],
         battery_pct: Optional[float] = None,
         battery_v: Optional[float] = None,
+        temp_f: Optional[float] = None,
+        temp_c: Optional[float] = None,
         sensor_present: Optional[bool] = None,
         diag_reason: str = "",
         ip_address: Optional[str] = None,
@@ -749,6 +821,7 @@ class SoilStorage:
         clean_id = str(device_id or "").strip()
         eff_ts = int(ts) if ts and int(ts) > 1_600_000_000 else int(time.time())
         eff_bat_pct = clamp_battery_pct(battery_pct, battery_v)
+        eff_temp_f, eff_temp_c = normalize_temperature_pair(temp_f, temp_c)
         eff_ip = str(ip_address).strip()[:64] if ip_address and str(ip_address).strip() else None
         eff_nn = str(node_name).strip()[:120] if node_name and str(node_name).strip() else None
         eff_fw = str(firmware_version).strip()[:64] if firmware_version and str(firmware_version).strip() else None
@@ -764,9 +837,10 @@ class SoilStorage:
                     """
                     INSERT INTO discovered_unregistered (
                         device_id, chip, last_voltage, last_level, last_rssi_dbm,
-                        last_battery_pct, last_battery_v, ip_address, node_name, firmware_version,
+                        last_battery_pct, last_battery_v, last_temp_f, last_temp_c, last_temp_ts,
+                        ip_address, node_name, firmware_version,
                         topic, last_seen_ts, message_count
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
                     ON CONFLICT(device_id) DO UPDATE SET
                         chip = excluded.chip,
                         last_voltage = COALESCE(excluded.last_voltage, discovered_unregistered.last_voltage),
@@ -774,6 +848,9 @@ class SoilStorage:
                         last_rssi_dbm = COALESCE(excluded.last_rssi_dbm, discovered_unregistered.last_rssi_dbm),
                         last_battery_pct = COALESCE(excluded.last_battery_pct, discovered_unregistered.last_battery_pct),
                         last_battery_v = COALESCE(excluded.last_battery_v, discovered_unregistered.last_battery_v),
+                        last_temp_f = COALESCE(excluded.last_temp_f, discovered_unregistered.last_temp_f),
+                        last_temp_c = COALESCE(excluded.last_temp_c, discovered_unregistered.last_temp_c),
+                        last_temp_ts = COALESCE(excluded.last_temp_ts, discovered_unregistered.last_temp_ts),
                         ip_address = COALESCE(excluded.ip_address, discovered_unregistered.ip_address),
                         node_name = COALESCE(excluded.node_name, discovered_unregistered.node_name),
                         firmware_version = COALESCE(excluded.firmware_version, discovered_unregistered.firmware_version),
@@ -781,7 +858,12 @@ class SoilStorage:
                         last_seen_ts = excluded.last_seen_ts,
                         message_count = discovered_unregistered.message_count + 1;
                     """,
-                    (clean_id, chip, voltage, unreg_level, rssi_dbm, eff_bat_pct, battery_v, eff_ip, eff_nn, eff_fw, topic, eff_ts),
+                    (
+                        clean_id, chip, voltage, unreg_level, rssi_dbm,
+                        eff_bat_pct, battery_v, eff_temp_f, eff_temp_c,
+                        eff_ts if eff_temp_f is not None else None,
+                        eff_ip, eff_nn, eff_fw, topic, eff_ts,
+                    ),
                 )
                 self._conn.commit()
                 return {
@@ -790,6 +872,8 @@ class SoilStorage:
                     "ip_address": eff_ip,
                     "node_name": eff_nn,
                     "firmware_version": eff_fw,
+                    "temp_f": eff_temp_f,
+                    "temp_c": eff_temp_c,
                     "ts": eff_ts,
                 }
 
@@ -873,6 +957,15 @@ class SoilStorage:
                     """,
                     (clean_id, eff_ts, eff_bat_pct, battery_v, source, raw_payload[:1000]),
                 )
+            if eff_temp_f is not None or eff_temp_c is not None:
+                self._conn.execute(
+                    """
+                    INSERT INTO temperature_readings (
+                        device_id, ts, temp_f, temp_c, source, raw_payload
+                    ) VALUES (?, ?, ?, ?, ?, ?);
+                    """,
+                    (clean_id, eff_ts, eff_temp_f, eff_temp_c, source, raw_payload[:1000]),
+                )
             self._conn.commit()
             return {
                 "registered": True,
@@ -904,6 +997,8 @@ class SoilStorage:
                 "rssi_dbm": rssi_dbm,
                 "battery_pct": eff_bat_pct,
                 "battery_v": battery_v,
+                "temp_f": eff_temp_f,
+                "temp_c": eff_temp_c,
             }
 
     def ingest_battery_reading(
@@ -1102,6 +1197,127 @@ class SoilStorage:
                 "device_id": clean_id,
                 "ts": eff_ts,
                 "rssi_dbm": eff_rssi,
+                "ip_address": eff_ip or sensor["ip_address"],
+                "node_name": eff_nn or sensor["node_name"],
+                "firmware_version": eff_fw or sensor["firmware_version"],
+                "source": source,
+                "recorded": True,
+            }
+
+    def ingest_temperature_reading(
+        self,
+        *,
+        device_id: str,
+        temp_f: Optional[float] = None,
+        temp_c: Optional[float] = None,
+        chip: str = "XIAO ESP32-S3",
+        source: str = "mqtt_temperature",
+        rssi_dbm: Optional[int] = None,
+        ip_address: Optional[str] = None,
+        node_name: Optional[str] = None,
+        firmware_version: Optional[str] = None,
+        ts: Optional[int] = None,
+        topic: str = "",
+        raw_payload: str = "",
+    ) -> dict[str, Any]:
+        clean_id = str(device_id or "").strip()
+        eff_ts = int(ts) if ts and int(ts) > 1_600_000_000 else int(time.time())
+        eff_temp_f, eff_temp_c = normalize_temperature_pair(temp_f, temp_c)
+        eff_ip = str(ip_address).strip()[:64] if ip_address and str(ip_address).strip() else None
+        eff_nn = str(node_name).strip()[:120] if node_name and str(node_name).strip() else None
+        eff_fw = str(firmware_version).strip()[:64] if firmware_version and str(firmware_version).strip() else None
+        if not clean_id or (eff_temp_f is None and eff_ip is None and eff_nn is None and eff_fw is None and rssi_dbm is None):
+            return {"registered": False, "device_id": clean_id, "ts": eff_ts, "recorded": False}
+        eff_rssi = int(rssi_dbm) if rssi_dbm is not None else None
+        with self._lock:
+            sensor = self._conn.execute(
+                "SELECT * FROM sensors WHERE device_id = ?", (clean_id,)
+            ).fetchone()
+            if sensor is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO discovered_unregistered (
+                        device_id, chip, last_voltage, last_level, last_rssi_dbm,
+                        last_temp_f, last_temp_c, last_temp_ts,
+                        ip_address, node_name, firmware_version, topic, last_seen_ts, message_count
+                    ) VALUES (?, ?, NULL, 'temperature', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(device_id) DO UPDATE SET
+                        chip = excluded.chip,
+                        last_rssi_dbm = COALESCE(excluded.last_rssi_dbm, discovered_unregistered.last_rssi_dbm),
+                        last_temp_f = COALESCE(excluded.last_temp_f, discovered_unregistered.last_temp_f),
+                        last_temp_c = COALESCE(excluded.last_temp_c, discovered_unregistered.last_temp_c),
+                        last_temp_ts = COALESCE(excluded.last_temp_ts, discovered_unregistered.last_temp_ts),
+                        ip_address = COALESCE(excluded.ip_address, discovered_unregistered.ip_address),
+                        node_name = COALESCE(excluded.node_name, discovered_unregistered.node_name),
+                        firmware_version = COALESCE(excluded.firmware_version, discovered_unregistered.firmware_version),
+                        topic = excluded.topic,
+                        last_seen_ts = excluded.last_seen_ts,
+                        message_count = discovered_unregistered.message_count + 1;
+                    """,
+                    (
+                        clean_id, chip, eff_rssi,
+                        eff_temp_f, eff_temp_c, eff_ts if eff_temp_f is not None else None,
+                        eff_ip, eff_nn, eff_fw, topic, eff_ts,
+                    ),
+                )
+                self._conn.commit()
+                return {
+                    "registered": False,
+                    "device_id": clean_id,
+                    "ts": eff_ts,
+                    "temp_f": eff_temp_f,
+                    "temp_c": eff_temp_c,
+                    "rssi_dbm": eff_rssi,
+                    "ip_address": eff_ip,
+                    "node_name": eff_nn,
+                    "firmware_version": eff_fw,
+                    "source": source,
+                    "recorded": False,
+                }
+
+            if eff_temp_f is not None or eff_temp_c is not None:
+                self._conn.execute(
+                    """
+                    INSERT INTO temperature_readings (
+                        device_id, ts, temp_f, temp_c, source, raw_payload
+                    ) VALUES (?, ?, ?, ?, ?, ?);
+                    """,
+                    (clean_id, eff_ts, eff_temp_f, eff_temp_c, source, raw_payload[:1000]),
+                )
+            if eff_rssi is not None:
+                self._conn.execute(
+                    "UPDATE sensors SET last_rssi_dbm = ?, last_rssi_ts = ? WHERE device_id = ?;",
+                    (eff_rssi, eff_ts, clean_id),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO signal_readings (
+                        device_id, ts, rssi_dbm, source, raw_payload
+                    ) VALUES (?, ?, ?, ?, ?);
+                    """,
+                    (clean_id, eff_ts, eff_rssi, source, raw_payload[:1000]),
+                )
+            if eff_ip or eff_nn or eff_fw:
+                self._conn.execute(
+                    """
+                    UPDATE sensors
+                    SET ip_address = COALESCE(?, ip_address),
+                        node_name = COALESCE(?, node_name),
+                        firmware_version = COALESCE(?, firmware_version)
+                    WHERE device_id = ?;
+                    """,
+                    (eff_ip, eff_nn, eff_fw, clean_id),
+                )
+            self._conn.commit()
+            return {
+                "registered": True,
+                "device_id": clean_id,
+                "friendly_name": sensor["friendly_name"],
+                "zone": sensor["zone"],
+                "ts": eff_ts,
+                "temp_f": eff_temp_f,
+                "temp_c": eff_temp_c,
+                "rssi_dbm": eff_rssi if eff_rssi is not None else sensor["last_rssi_dbm"],
                 "ip_address": eff_ip or sensor["ip_address"],
                 "node_name": eff_nn or sensor["node_name"],
                 "firmware_version": eff_fw or sensor["firmware_version"],
@@ -1616,6 +1832,71 @@ class SoilStorage:
                     ]
             return out
 
+    def query_temperature_history(
+        self,
+        *,
+        device_ids: Optional[list[str]] = None,
+        hours: float = 24.0,
+        limit_per_sensor: int = 900,
+        start_ts: Optional[int] = None,
+        end_ts: Optional[int] = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        now_s = int(time.time())
+        eff_end = int(end_ts) if end_ts is not None else now_s
+        if start_ts is not None:
+            eff_start = min(int(start_ts), eff_end - 60)
+        else:
+            eff_start = int(eff_end - max(1.0 / 60.0, float(hours)) * 3600)
+        limit = max(2, int(limit_per_sensor))
+        with self._lock:
+            if device_ids:
+                ids = [str(d).strip() for d in device_ids if str(d).strip()]
+            else:
+                ids = [
+                    r["device_id"]
+                    for r in self._conn.execute("SELECT device_id FROM sensors WHERE active = 1").fetchall()
+                ]
+            out: dict[str, list[dict[str, Any]]] = {}
+            for dev_id in ids:
+                total = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM temperature_readings WHERE device_id = ? AND ts >= ? AND ts <= ?;",
+                        (dev_id, eff_start, eff_end),
+                    ).fetchone()[0]
+                )
+                if total == 0:
+                    out[dev_id] = []
+                    continue
+                if total <= limit:
+                    rows = self._conn.execute(
+                        """
+                        SELECT ts, temp_f, temp_c, source
+                        FROM temperature_readings
+                        WHERE device_id = ? AND ts >= ? AND ts <= ?
+                        ORDER BY ts ASC, id ASC;
+                        """,
+                        (dev_id, eff_start, eff_end),
+                    ).fetchall()
+                else:
+                    step = max(2, math.ceil((total - 1) / (limit - 1)))
+                    rows = self._conn.execute(
+                        """
+                        SELECT ts, temp_f, temp_c, source
+                        FROM (
+                            SELECT
+                                ts, temp_f, temp_c, source, id,
+                                ROW_NUMBER() OVER (ORDER BY ts ASC, id ASC) AS rn
+                            FROM temperature_readings
+                            WHERE device_id = ? AND ts >= ? AND ts <= ?
+                        )
+                        WHERE rn = 1 OR rn = ? OR ((rn - 1) % ?) = 0
+                        ORDER BY ts ASC, id ASC;
+                        """,
+                        (dev_id, eff_start, eff_end, total, step),
+                    ).fetchall()
+                out[dev_id] = [dict(r) for r in rows]
+            return out
+
     def insert_alert_log(
         self,
         *,
@@ -1757,13 +2038,14 @@ class SoilStorage:
             cur1 = self._conn.execute("DELETE FROM readings WHERE ts < ?", (cutoff,))
             cur2 = self._conn.execute("DELETE FROM battery_readings WHERE ts < ?", (cutoff,))
             cur_sig = self._conn.execute("DELETE FROM signal_readings WHERE ts < ?", (cutoff,))
+            cur_temp = self._conn.execute("DELETE FROM temperature_readings WHERE ts < ?", (cutoff,))
             cur3_count = 0
             if alert_log_retention_days is not None:
                 alert_cutoff = int(time.time() - max(1, int(alert_log_retention_days)) * 86400)
                 cur3 = self._conn.execute("DELETE FROM alert_logs WHERE ts < ?", (alert_cutoff,))
                 cur3_count = int(cur3.rowcount or 0)
             self._conn.commit()
-            return int((cur1.rowcount or 0) + (cur2.rowcount or 0) + (cur_sig.rowcount or 0) + cur3_count)
+            return int((cur1.rowcount or 0) + (cur2.rowcount or 0) + (cur_sig.rowcount or 0) + (cur_temp.rowcount or 0) + cur3_count)
 
     def db_stats(self) -> dict[str, Any]:
         with self._lock:
@@ -1771,6 +2053,7 @@ class SoilStorage:
             r_cnt = self._conn.execute("SELECT COUNT(*) FROM readings").fetchone()[0]
             b_cnt = self._conn.execute("SELECT COUNT(*) FROM battery_readings").fetchone()[0]
             sig_cnt = self._conn.execute("SELECT COUNT(*) FROM signal_readings").fetchone()[0]
+            t_cnt = self._conn.execute("SELECT COUNT(*) FROM temperature_readings").fetchone()[0]
             a_cnt = self._conn.execute("SELECT COUNT(*) FROM alert_logs").fetchone()[0]
             u_cnt = self._conn.execute("SELECT COUNT(*) FROM discovered_unregistered").fetchone()[0]
         try:
@@ -1782,6 +2065,7 @@ class SoilStorage:
             "readings_count": int(r_cnt),
             "battery_readings_count": int(b_cnt),
             "signal_readings_count": int(sig_cnt),
+            "temperature_readings_count": int(t_cnt),
             "alert_logs_count": int(a_cnt),
             "unregistered_count": int(u_cnt),
             "db_size_kb": size_kb,

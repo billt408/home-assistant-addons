@@ -122,19 +122,24 @@
     history: {},
     batteryHistory: {},
     wifiHistory: {},
+    tempHistory: {},
     hours: 24,
     batteryHours: 24,
     wifiHours: 24,
+    tempHours: 24,
     metric: 'moisture_pct',
     batteryMetric: 'battery_pct',
+    tempMetric: 'temp_f',
     zoneFilter: 'ALL',
     searchText: '',
     hiddenNodes: {},
     hiddenBatteryNodes: {},
     hiddenWifiNodes: {},
+    hiddenTempNodes: {},
     moistureZoom: null,
     batteryZoom: null,
     wifiZoom: null,
+    tempZoom: null,
     openActionsDeviceId: null,
     loading: true,
     nowMs: Date.now(),
@@ -289,6 +294,11 @@
         if (p.ts > latest) latest = p.ts;
       });
     });
+    Object.keys(appState.tempHistory).forEach(function (k) {
+      (appState.tempHistory[k] || []).forEach(function (p) {
+        if (p.ts > latest) latest = p.ts;
+      });
+    });
     return latest;
   }
 
@@ -384,6 +394,32 @@
     },
   });
 
+  var tempChartCtrl = SoilCharts.createInteractiveChartController({
+    svgId: 'temp-svg',
+    clipId: 'temp-plot-clip',
+    emptyId: 'temp-empty',
+    wrapId: 'temp-chart-wrap',
+    legendId: 'temp-legend',
+    cursorId: 'temp-cursor',
+    panLeftId: 't-pan-left',
+    zoomOutId: 't-zoom-out',
+    zoomLabelId: 't-zoom-label',
+    zoomInId: 't-zoom-in',
+    panRightId: 't-pan-right',
+    zoomResetId: 't-zoom-reset',
+    tempBands: true,
+    showTempBadge: true,
+    onZoomChange: function (nextRange, shouldRefetch) {
+      appState.tempZoom = nextRange;
+      renderTempChart();
+      if (shouldRefetch) scheduleZoomFetch();
+    },
+    onToggleNode: function (deviceId) {
+      appState.hiddenTempNodes[deviceId] = !appState.hiddenTempNodes[deviceId];
+      renderTempChart();
+    },
+  });
+
   function scheduleZoomFetch() {
     if (zoomFetchTimer) global.clearTimeout(zoomFetchTimer);
     zoomFetchTimer = global.setTimeout(fetchAll, 160);
@@ -431,16 +467,28 @@
         wParams.set('end_ts', String(Math.ceil(appState.wifiZoom.endTs + wPad)));
       }
 
+      var tParams = new URLSearchParams({ hours: String(appState.tempHours) });
+      if (appState.tempZoom) {
+        var tPad = Math.min(
+          1800,
+          Math.max(60, Math.round((appState.tempZoom.endTs - appState.tempZoom.startTs) * 0.35))
+        );
+        tParams.set('start_ts', String(Math.floor(appState.tempZoom.startTs - tPad)));
+        tParams.set('end_ts', String(Math.ceil(appState.tempZoom.endTs + tPad)));
+      }
+
       var responses = await Promise.all([
         fetch('api/state'),
         fetch('api/history?' + mParams.toString()),
         fetch('api/battery-history?' + bParams.toString()),
         fetch('api/wifi-history?' + wParams.toString()),
+        fetch('api/temperature-history?' + tParams.toString()),
       ]);
       var stRes = responses[0];
       var hRes = responses[1];
       var bRes = responses[2];
       var wRes = responses[3];
+      var tRes = responses[4];
 
       if (!stRes.ok) throw new Error('HTTP ' + stRes.status);
       appState.data = await stRes.json();
@@ -455,6 +503,10 @@
       if (wRes.ok) {
         var wJson = await wRes.json();
         appState.wifiHistory = wJson.series || {};
+      }
+      if (tRes.ok) {
+        var tJson = await tRes.json();
+        appState.tempHistory = tJson.series || {};
       }
     } catch (err) {
       notify('err', 'Backend sync failed: ' + (err && err.message ? err.message : 'Unknown error'));
@@ -873,14 +925,141 @@
     document.getElementById('kpi-pool').textContent =
       'Pool: ' + (poolMs !== null && poolMs !== undefined ? poolMs + 'ms' : '--');
 
+    // Row 2 Launcher Card summaries
+    var batNodes = sensors.filter(function (s) {
+      return s.last_battery_pct !== null && s.last_battery_pct !== undefined;
+    });
+    var batValEl = document.getElementById('launcher-bat-val');
+    var batSubEl = document.getElementById('launcher-bat-sub');
+    if (batValEl && batSubEl) {
+      if (batNodes.length > 0) {
+        var batAvg =
+          batNodes.reduce(function (acc, s) {
+            return acc + Number(s.last_battery_pct);
+          }, 0) / batNodes.length;
+        var minBatNode = batNodes.reduce(function (best, s) {
+          return Number(s.last_battery_pct) < Number(best.last_battery_pct) ? s : best;
+        }, batNodes[0]);
+        batValEl.textContent = batAvg.toFixed(0) + '%';
+        batValEl.className =
+          'kpi-value font-mono tabular-nums ' +
+          (Number(minBatNode.last_battery_pct) <= 20 ? 'text-rose-700' : 'text-slate-900');
+        batSubEl.textContent =
+          batNodes.length +
+          ' node' +
+          (batNodes.length === 1 ? '' : 's') +
+          ' · Low: ' +
+          Number(minBatNode.last_battery_pct).toFixed(0) +
+          '% (' +
+          minBatNode.friendly_name +
+          ')';
+      } else {
+        batValEl.textContent = '--%';
+        batValEl.className = 'kpi-value font-mono tabular-nums text-slate-900';
+        batSubEl.textContent = 'No battery telemetry yet';
+      }
+    }
+
+    var wifiNodes = sensors.filter(function (s) {
+      return s.last_rssi_dbm !== null && s.last_rssi_dbm !== undefined;
+    });
+    var wifiValEl = document.getElementById('launcher-wifi-val');
+    var wifiSubEl = document.getElementById('launcher-wifi-sub');
+    if (wifiValEl && wifiSubEl) {
+      if (wifiNodes.length > 0) {
+        var wifiAvg = Math.round(
+          wifiNodes.reduce(function (acc, s) {
+            return acc + Number(s.last_rssi_dbm);
+          }, 0) / wifiNodes.length
+        );
+        var weakNode = wifiNodes.reduce(function (best, s) {
+          return Number(s.last_rssi_dbm) < Number(best.last_rssi_dbm) ? s : best;
+        }, wifiNodes[0]);
+        var wifiMeta = getRssiSignalMeta(wifiAvg);
+        wifiValEl.textContent = wifiAvg + ' dBm';
+        wifiValEl.className = 'kpi-value font-mono tabular-nums';
+        wifiSubEl.textContent =
+          wifiNodes.length +
+          ' node' +
+          (wifiNodes.length === 1 ? '' : 's') +
+          ' (' +
+          wifiMeta.label +
+          ') · Min: ' +
+          weakNode.last_rssi_dbm +
+          ' dBm';
+      } else {
+        wifiValEl.textContent = '-- dBm';
+        wifiValEl.className = 'kpi-value font-mono tabular-nums';
+        wifiSubEl.textContent = 'No Wi-Fi signal telemetry yet';
+      }
+    }
+
+    var tempNodes = sensors.filter(function (s) {
+      return s.last_temp_f !== null && s.last_temp_f !== undefined;
+    });
+    var tempValEl = document.getElementById('launcher-temp-val');
+    var tempSubEl = document.getElementById('launcher-temp-sub');
+    if (tempValEl && tempSubEl) {
+      if (tempNodes.length > 0) {
+        var tempFAvg =
+          tempNodes.reduce(function (acc, s) {
+            return acc + Number(s.last_temp_f);
+          }, 0) / tempNodes.length;
+        var tempCAvg = (tempFAvg - 32) * (5 / 9);
+        var minT = Math.min.apply(
+          null,
+          tempNodes.map(function (s) {
+            return Number(s.last_temp_f);
+          })
+        );
+        var maxT = Math.max.apply(
+          null,
+          tempNodes.map(function (s) {
+            return Number(s.last_temp_f);
+          })
+        );
+        tempValEl.textContent = tempFAvg.toFixed(1) + '°F';
+        tempValEl.className =
+          'kpi-value font-mono tabular-nums ' +
+          (minT <= 35 || maxT >= 95 ? 'text-amber-700' : 'text-slate-900');
+        tempSubEl.textContent =
+          tempNodes.length === 1
+            ? tempNodes[0].friendly_name + ' · ' + tempCAvg.toFixed(1) + '°C'
+            : tempNodes.length +
+              ' nodes · ' +
+              minT.toFixed(1) +
+              '–' +
+              maxT.toFixed(1) +
+              '°F (' +
+              tempCAvg.toFixed(1) +
+              '°C avg)';
+      } else {
+        tempValEl.textContent = '--°F';
+        tempValEl.className = 'kpi-value font-mono tabular-nums';
+        tempSubEl.textContent = 'No temperature telemetry yet';
+      }
+    }
+
+    var lWorkersVal = document.getElementById('launcher-workers-val');
+    var lWorkersSub = document.getElementById('launcher-workers-sub');
+    if (lWorkersVal && lWorkersSub) {
+      lWorkersVal.textContent = connectedCount + ' / ' + (workerKeys.length || 6);
+      lWorkersSub.textContent =
+        'Pool: ' + (poolMs !== null && poolMs !== undefined ? poolMs + 'ms' : '--');
+    }
+
     var prefix = (st && st.topic_prefix) || 'tumi';
     document.getElementById('moisture-empty-sub').textContent =
       'Register an ESP32 node publishing to ' + prefix + '/+/moisture or click Test Reading above.';
-    document.getElementById('battery-topic-prefix').textContent = prefix;
-    document.getElementById('battery-empty-sub').innerHTML =
-      'Publish <span class="font-mono">battery_pct</span> / <span class="font-mono">battery_v</span> to <span class="font-mono">' +
-      escapeHtml(prefix) +
-      '/+/battery</span> (or include in moisture JSON) or click Test Reading above.';
+    var batPrefixEl = document.getElementById('battery-topic-prefix');
+    if (batPrefixEl) batPrefixEl.textContent = prefix;
+    var batEmptyEl = document.getElementById('battery-empty-sub');
+    if (batEmptyEl) {
+      batEmptyEl.innerHTML =
+        'Publish <span class="font-mono">battery_pct</span> / <span class="font-mono">battery_v</span> to <span class="font-mono">' +
+        escapeHtml(prefix) +
+        '/+/battery</span> (or include in moisture JSON) or click Test Reading above.';
+    }
     var wifiPrefixEl = document.getElementById('wifi-topic-prefix');
     if (wifiPrefixEl) wifiPrefixEl.textContent = prefix;
     var wifiEmptyEl = document.getElementById('wifi-empty-sub');
@@ -891,6 +1070,17 @@
         '/+/signal</span> or <span class="font-mono">' +
         escapeHtml(prefix) +
         '/+/moisture</span>, or click Check in Sensor Fleet.';
+    }
+    var tempPrefixEl = document.getElementById('temp-topic-prefix');
+    if (tempPrefixEl) tempPrefixEl.textContent = prefix;
+    var tempEmptyEl = document.getElementById('temp-empty-sub');
+    if (tempEmptyEl) {
+      tempEmptyEl.innerHTML =
+        'Publish <span class="font-mono">temp_f</span> / <span class="font-mono">temp_c</span> to <span class="font-mono">' +
+        escapeHtml(prefix) +
+        '/+/temperature</span> or <span class="font-mono">' +
+        escapeHtml(prefix) +
+        '/+/moisture</span>, or click Test Reading above.';
     }
 
     renderClockAndMeta();
@@ -1024,7 +1214,7 @@
       hours: appState.batteryHours,
       zoomRange: appState.batteryZoom,
       sharedMaxTs: computeSharedMaxTs(),
-      height: 250,
+      height: 260,
       yMinPct: 0,
       yMaxPct: 100,
       yMinVolt: 3.2,
@@ -1046,12 +1236,37 @@
       hours: appState.wifiHours,
       zoomRange: appState.wifiZoom,
       sharedMaxTs: computeSharedMaxTs(),
-      height: 250,
+      height: 260,
       padL: 58,
       yMin: -100,
       yMax: -20,
       yTicks: [-100, -80, -60, -40, -20],
       yUnit: ' dBm',
+      yDecimals: 0,
+      timezone: appState.data ? appState.data.timezone : undefined,
+    });
+  }
+
+  function renderTempChart() {
+    var sensors = (appState.data && appState.data.sensors) || [];
+    var isC = appState.tempMetric === 'temp_c';
+    tempChartCtrl.render({
+      sensors: sensors,
+      historyByDevice: appState.tempHistory,
+      hiddenNodes: appState.hiddenTempNodes,
+      sensorStyleMap: buildSensorStyleMap(sensors),
+      metric: appState.tempMetric,
+      fieldKey: appState.tempMetric,
+      isPct: false,
+      hours: appState.tempHours,
+      zoomRange: appState.tempZoom,
+      sharedMaxTs: computeSharedMaxTs(),
+      height: 260,
+      padL: 52,
+      yMin: isC ? -5 : 20,
+      yMax: isC ? 45 : 115,
+      yTicks: isC ? [0, 10, 20, 30, 40] : [20, 40, 60, 80, 100],
+      yUnit: isC ? '°C' : '°F',
       yDecimals: 0,
       timezone: appState.data ? appState.data.timezone : undefined,
     });
@@ -1156,6 +1371,17 @@
             : batPct <= batThresh + 15
             ? 'text-amber-700 font-semibold'
             : 'text-emerald-700 font-semibold';
+
+        var tempF = s.last_temp_f;
+        var tempC = s.last_temp_c;
+        var tempTone =
+          tempF === null || tempF === undefined
+            ? 'text-slate-400'
+            : tempF <= 39 || tempF >= 92
+            ? 'text-amber-700 font-semibold'
+            : tempF >= 55 && tempF <= 85
+            ? 'text-emerald-700 font-semibold'
+            : 'text-slate-800 font-semibold';
 
         var rssiTs =
           s.last_rssi_ts || (s.last_rssi_dbm !== null && s.last_rssi_dbm !== undefined ? s.last_ts : null);
@@ -1262,6 +1488,16 @@
           '</div>' +
           (s.last_battery_v !== null && s.last_battery_v !== undefined
             ? '<div class="bat-volt-sub">' + s.last_battery_v.toFixed(2) + 'V</div>'
+            : '') +
+          '  </td>' +
+          '  <td class="text-right font-mono tabular-nums whitespace-nowrap">' +
+          '    <div class="' +
+          tempTone +
+          '">' +
+          (tempF !== null && tempF !== undefined ? Number(tempF).toFixed(1) + '°F' : '--') +
+          '</div>' +
+          (tempC !== null && tempC !== undefined
+            ? '<div class="temp-val-sub">' + Number(tempC).toFixed(1) + '°C</div>'
             : '') +
           '  </td>' +
           '  <td class="state-cell ' +
@@ -1371,6 +1607,7 @@
       '        <th class="text-right">Moisture</th>' +
       '        <th class="text-right">Voltage</th>' +
       '        <th class="text-right">Battery</th>' +
+      '        <th class="text-right">Temp</th>' +
       '        <th>State</th>' +
       '        <th class="text-right">Dry Rate</th>' +
       '        <th>Wi-Fi RSSI</th>' +
@@ -1647,6 +1884,7 @@
     renderMoistureChart();
     renderBatteryChart();
     renderWifiChart();
+    renderTempChart();
     renderFleetTable();
     renderWorkersGrid();
   }
@@ -1769,6 +2007,81 @@
       });
     }
 
+    var tHoursSel = document.getElementById('t-hours-select');
+    if (tHoursSel) {
+      tHoursSel.value = String(appState.tempHours);
+      tHoursSel.addEventListener('change', function (e) {
+        appState.tempZoom = null;
+        appState.tempHours = Number(e.target.value) || 24;
+        renderTempChart();
+        fetchAll();
+      });
+    }
+
+    var tMetricGrp = document.getElementById('t-metric-group');
+    if (tMetricGrp) {
+      tMetricGrp.querySelectorAll('button[data-metric]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          tMetricGrp.querySelectorAll('button[data-metric]').forEach(function (b) {
+            b.classList.remove('active');
+          });
+          btn.classList.add('active');
+          appState.tempMetric = btn.getAttribute('data-metric');
+          renderTempChart();
+        });
+      });
+    }
+
+    var launcherMap = {
+      'launcher-battery': { modalId: 'battery-chart-modal-backdrop', onOpen: renderBatteryChart },
+      'launcher-wifi': { modalId: 'wifi-chart-modal-backdrop', onOpen: renderWifiChart },
+      'launcher-temp': { modalId: 'temp-chart-modal-backdrop', onOpen: renderTempChart },
+      'launcher-workers': { modalId: 'workers-modal-backdrop', onOpen: renderWorkersGrid },
+    };
+
+    function openTelemetryModal(modalId, onOpenCb) {
+      var el = document.getElementById(modalId);
+      if (!el) return;
+      el.classList.remove('hidden');
+      if (typeof onOpenCb === 'function') {
+        onOpenCb();
+      }
+    }
+
+    function closeAllTelemetryModals() {
+      Object.keys(launcherMap).forEach(function (btnId) {
+        var el = document.getElementById(launcherMap[btnId].modalId);
+        if (el) el.classList.add('hidden');
+      });
+    }
+
+    Object.keys(launcherMap).forEach(function (btnId) {
+      var btn = document.getElementById(btnId);
+      var cfg = launcherMap[btnId];
+      if (btn) {
+        btn.addEventListener('click', function () {
+          closeAllTelemetryModals();
+          openTelemetryModal(cfg.modalId, cfg.onOpen);
+        });
+      }
+      var backdropEl = document.getElementById(cfg.modalId);
+      if (backdropEl) {
+        backdropEl.addEventListener('click', function (e) {
+          if (e.target === backdropEl) {
+            backdropEl.classList.add('hidden');
+          }
+        });
+      }
+    });
+
+    document.querySelectorAll('button[data-close-modal]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var id = btn.getAttribute('data-close-modal');
+        var el = id ? document.getElementById(id) : null;
+        if (el) el.classList.add('hidden');
+      });
+    });
+
     var zoneSel = document.getElementById('zone-filter-select');
     if (zoneSel) {
       zoneSel.addEventListener('change', function (e) {
@@ -1798,6 +2111,7 @@
     document.addEventListener('keydown', function (e) {
       if (e.key === 'Escape') {
         closeTopActionMenu();
+        closeAllTelemetryModals();
         if (appState.openActionsDeviceId) closeActionsMenu();
       }
     });

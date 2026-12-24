@@ -362,6 +362,50 @@ code, pre, .font-mono {
   color: #64748b;
 }
 
+/* Row 2 Interactive Telemetry & Chart Launcher Cards */
+.launcher-card {
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  transition: border-color 0.15s, background-color 0.15s, box-shadow 0.15s;
+}
+
+.launcher-card:hover {
+  border-color: #0891b2;
+  background-color: #f8fafc;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.06);
+}
+
+.launcher-card:focus-visible {
+  outline: none;
+  border-color: #0891b2;
+  box-shadow: 0 0 0 2px rgba(8, 145, 178, 0.25);
+}
+
+.launcher-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.launcher-action {
+  font-size: 11px;
+  font-weight: 500;
+  color: #0e7490;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.launcher-card:hover .launcher-action {
+  color: #155e75;
+}
+
 /* Unregistered Discovery Card */
 .unregistered-card {
   background-color: rgba(236, 254, 255, 0.7);
@@ -620,8 +664,9 @@ code, pre, .font-mono {
 }
 
 .chart-svg-battery,
-.chart-svg-wifi {
-  height: 250px;
+.chart-svg-wifi,
+.chart-svg-temp {
+  height: 260px;
 }
 
 .cursor-crosshair { cursor: crosshair; }
@@ -814,7 +859,8 @@ code, pre, .font-mono {
   color: #64748b;
 }
 
-.bat-volt-sub {
+.bat-volt-sub,
+.temp-val-sub {
   font-size: 10px;
   color: #64748b;
 }
@@ -1187,8 +1233,8 @@ code, pre, .font-mono {
 
 .modal-lg { max-width: 512px; }
 .modal-2xl { max-width: 672px; max-height: 92vh; overflow-y: auto; }
-.modal-3xl { max-width: 768px; }
-.modal-5xl { max-width: 1024px; max-height: 92vh; display: flex; flex-direction: column; }
+.modal-3xl { max-width: 768px; max-height: 92vh; overflow-y: auto; }
+.modal-5xl { max-width: 1024px; max-height: 92vh; display: flex; flex-direction: column; overflow-y: auto; }
 
 .modal-header {
   display: flex;

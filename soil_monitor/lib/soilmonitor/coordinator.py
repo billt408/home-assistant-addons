@@ -185,6 +185,9 @@ class SoilCoordinator:
                         elif kind == "signal":
                             res = self.storage.ingest_signal_reading(**payload)
                             res["kind"] = "signal"
+                        elif kind == "temperature":
+                            res = self.storage.ingest_temperature_reading(**payload)
+                            res["kind"] = "temperature"
                         else:
                             res = self.storage.ingest_reading(**payload)
                             res["kind"] = "moisture"
@@ -214,14 +217,14 @@ class SoilCoordinator:
                             for fut in waiters:
                                 if not fut.done():
                                     fut.set_result(reply)
-                    if dev_id and res.get("kind") in ("moisture", "battery"):
+                    if dev_id and res.get("kind") in ("moisture", "battery", "temperature"):
                         r_waiters = self._reading_waiters.get(dev_id)
                         if r_waiters:
                             for fut in r_waiters:
                                 if not fut.done():
                                     fut.set_result(dict(res))
                     if self.sms_worker is not None:
-                        if res.get("kind") not in ("battery", "signal"):
+                        if res.get("kind") not in ("battery", "signal", "temperature"):
                             try:
                                 await self.sms_worker.evaluate_reading(res)
                             except Exception as sms_exc:
@@ -442,9 +445,12 @@ class SoilCoordinator:
                 row["state_label"] = eff_lvl.upper()
             else:
                 row["state_label"] = "WAIT"
+            last_temp_ts = s.get("last_temp_ts")
             row["age_seconds"] = (now_ts - int(last_ts)) if last_ts else None
             row["last_rssi_ts"] = int(last_rssi_ts) if last_rssi_ts else None
             row["last_rssi_age_seconds"] = (now_ts - int(last_rssi_ts)) if last_rssi_ts else None
+            row["last_temp_ts"] = int(last_temp_ts) if last_temp_ts else None
+            row["last_temp_age_seconds"] = (now_ts - int(last_temp_ts)) if last_temp_ts else None
             row["last_dry_sms_ts"] = last_sms_ts if last_sms_ts > 0 else None
             row["sms_cooldown_ts"] = cooldown_ts if cooldown_ts > 0 else None
             row["sms_armed"] = sms_armed

@@ -564,6 +564,31 @@
             fill: '#ecfdf5',
           })
         );
+      } else if (opts.tempBands) {
+        var freezeThresh = params.metric === 'temp_c' ? 0 : 32;
+        var heatThresh = params.metric === 'temp_c' ? 35 : 95;
+        var freezeTop = model.toY(freezeThresh);
+        var freezeBot = model.toY(model.yMin);
+        svg.appendChild(
+          svgEl('rect', {
+            x: model.padL,
+            y: freezeTop,
+            width: model.plotW,
+            height: Math.max(0, freezeBot - freezeTop),
+            fill: '#eff6ff',
+          })
+        );
+        var heatTop = model.toY(model.yMax);
+        var heatBot = model.toY(heatThresh);
+        svg.appendChild(
+          svgEl('rect', {
+            x: model.padL,
+            y: heatTop,
+            width: model.plotW,
+            height: Math.max(0, heatBot - heatTop),
+            fill: '#fef2f2',
+          })
+        );
       }
 
       // Horizontal gridlines & Y-axis labels
@@ -708,10 +733,23 @@
                   ? s.last_rssi_dbm + ' dBm'
                   : '--') +
                 '</span>'
+              : opts.showTempBadge
+              ? (function () {
+                  var isC = params.metric === 'temp_c';
+                  var tv = isC ? s.last_temp_c : s.last_temp_f;
+                  return (
+                    '<span class="font-mono text-slate-500">' +
+                    (tv !== null && tv !== undefined
+                      ? Number(tv).toFixed(1) + (isC ? '°C' : '°F')
+                      : '--') +
+                    '</span>'
+                  );
+                })()
               : '';
             var noSensorTag =
               !opts.showBatteryBadge &&
               !opts.showRssiBadge &&
+              !opts.showTempBadge &&
               (s.sensor_mode === 'none' ||
                 s.moisture_sensor_present === false ||
                 s.last_level === 'no_sensor')
