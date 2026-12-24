@@ -140,6 +140,10 @@
     batteryZoom: null,
     wifiZoom: null,
     tempZoom: null,
+    moistureYAuto: false,
+    batteryYAuto: false,
+    wifiYAuto: false,
+    tempYAuto: false,
     openActionsDeviceId: null,
     loading: true,
     nowMs: Date.now(),
@@ -321,6 +325,7 @@
     wrapId: 'moisture-chart-wrap',
     legendId: 'moisture-legend',
     cursorId: 'moisture-cursor',
+    statsId: 'm-stats',
     panLeftId: 'm-pan-left',
     zoomOutId: 'm-zoom-out',
     zoomLabelId: 'm-zoom-label',
@@ -348,6 +353,7 @@
     wrapId: 'battery-chart-wrap',
     legendId: 'battery-legend',
     cursorId: 'battery-cursor',
+    statsId: 'b-stats',
     panLeftId: 'b-pan-left',
     zoomOutId: 'b-zoom-out',
     zoomLabelId: 'b-zoom-label',
@@ -375,6 +381,7 @@
     wrapId: 'wifi-chart-wrap',
     legendId: 'wifi-legend',
     cursorId: 'wifi-cursor',
+    statsId: 'w-stats',
     panLeftId: 'w-pan-left',
     zoomOutId: 'w-zoom-out',
     zoomLabelId: 'w-zoom-label',
@@ -401,6 +408,7 @@
     wrapId: 'temp-chart-wrap',
     legendId: 'temp-legend',
     cursorId: 'temp-cursor',
+    statsId: 't-stats',
     panLeftId: 't-pan-left',
     zoomOutId: 't-zoom-out',
     zoomLabelId: 't-zoom-label',
@@ -1190,7 +1198,8 @@
       hours: appState.hours,
       zoomRange: appState.moistureZoom,
       sharedMaxTs: computeSharedMaxTs(),
-      height: 280,
+      height: 440,
+      yAutoScale: appState.moistureYAuto,
       yMinPct: 0,
       yMaxPct: 100,
       yMinVolt: 0.6,
@@ -1214,7 +1223,8 @@
       hours: appState.batteryHours,
       zoomRange: appState.batteryZoom,
       sharedMaxTs: computeSharedMaxTs(),
-      height: 260,
+      height: 410,
+      yAutoScale: appState.batteryYAuto,
       yMinPct: 0,
       yMaxPct: 100,
       yMinVolt: 3.2,
@@ -1236,8 +1246,9 @@
       hours: appState.wifiHours,
       zoomRange: appState.wifiZoom,
       sharedMaxTs: computeSharedMaxTs(),
-      height: 260,
-      padL: 58,
+      height: 410,
+      padL: 62,
+      yAutoScale: appState.wifiYAuto,
       yMin: -100,
       yMax: -20,
       yTicks: [-100, -80, -60, -40, -20],
@@ -1261,8 +1272,9 @@
       hours: appState.tempHours,
       zoomRange: appState.tempZoom,
       sharedMaxTs: computeSharedMaxTs(),
-      height: 260,
-      padL: 52,
+      height: 410,
+      padL: 56,
+      yAutoScale: appState.tempYAuto,
       yMin: isC ? -5 : 20,
       yMax: isC ? 45 : 115,
       yTicks: isC ? [0, 10, 20, 30, 40] : [20, 40, 60, 80, 100],
@@ -2032,6 +2044,22 @@
       });
     }
 
+    function bindYScaleToggle(btnId, stateKey, renderFn) {
+      var btn = document.getElementById(btnId);
+      if (!btn) return;
+      btn.addEventListener('click', function () {
+        appState[stateKey] = !appState[stateKey];
+        btn.classList.toggle('active', !!appState[stateKey]);
+        btn.setAttribute('aria-pressed', appState[stateKey] ? 'true' : 'false');
+        renderFn();
+      });
+    }
+
+    bindYScaleToggle('m-yscale-btn', 'moistureYAuto', renderMoistureChart);
+    bindYScaleToggle('b-yscale-btn', 'batteryYAuto', renderBatteryChart);
+    bindYScaleToggle('w-yscale-btn', 'wifiYAuto', renderWifiChart);
+    bindYScaleToggle('t-yscale-btn', 'tempYAuto', renderTempChart);
+
     var launcherMap = {
       'launcher-battery': { modalId: 'battery-chart-modal-backdrop', onOpen: renderBatteryChart },
       'launcher-wifi': { modalId: 'wifi-chart-modal-backdrop', onOpen: renderWifiChart },
@@ -2045,6 +2073,9 @@
       el.classList.remove('hidden');
       if (typeof onOpenCb === 'function') {
         onOpenCb();
+        if (typeof global.requestAnimationFrame === 'function') {
+          global.requestAnimationFrame(onOpenCb);
+        }
       }
     }
 

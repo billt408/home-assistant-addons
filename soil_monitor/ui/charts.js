@@ -112,7 +112,104 @@
     );
   }
 
-  function buildChartModel(cfg) {
+  function computeAutoYBounds(seriesList, fieldKey, isPct, yUnit, fallbackMin, fallbackMax) {
+    var vals = [];
+    seriesList.forEach(function (entry) {
+      entry.points.forEach(function (p) {
+        var v = Number(p[fieldKey]);
+        if (Number.isFinite(v)) vals.push(v);
+      });
+    });
+    if (!vals.length) {
+      return { yMin: fallbackMin, yMax: fallbackMax, yTicks: null };
+    }
+    var dataMin = Math.min.apply(null, vals);
+    var dataMax = Math.max.apply(null, vals);
+    var isVolt = String(yUnit || '').trim() === 'V';
+    var rawSpan = dataMax - dataMin;
+
+    var minPad = isVolt ? 0.12 : 2.5;
+    var pad = Math.max(minPad, rawSpan * 0.18);
+    var lo = dataMin - pad;
+    var hi = dataMax + pad;
+
+    if (rawSpan < 1e-6) {
+      var half = isVolt ? 0.15 : 4;
+      lo = dataMin - half;
+      hi = dataMax + half;
+    }
+    if (isPct) {
+      if (dataMin >= 0) lo = Math.max(0, lo);
+      if (dataMax <= 100) hi = Math.min(100, hi);
+      if (hi - lo < 4) {
+        if (lo === 0) hi = Math.min(100, 8);
+        else if (hi === 100) lo = Math.max(0, 92);
+      }
+    }
+
+    var steps = isVolt
+      ? [0.05, 0.1, 0.2, 0.25, 0.5, 1]
+      : [0.5, 1, 2, 5, 10, 20, 25];
+    var targetStep = Math.max(1e-4, (hi - lo) / 4);
+    var step = steps[steps.length - 1];
+    for (var i = 0; i < steps.length; i++) {
+      if (steps[i] >= targetStep * 0.85) {
+        step = steps[i];
+        break;
+      }
+    }
+
+    var niceMin = Math.floor(lo / step) * step;
+    var niceMax = Math.ceil(hi / step) * step;
+    if (isPct) {
+      if (niceMin < 0 && dataMin >= 0) niceMin = 0;
+      if (niceMax > 100 && dataMax <= 100) niceMax = 100;
+    }
+    if (niceMax <= niceMin) {
+      niceMax = niceMin + step * 4;
+    }
+
+    // Keep at most ~7 ticks for clarity
+    while ((niceMax - niceMin) / step > 6.5) {
+      var idx = steps.indexOf(step);
+      if (idx === -1 || idx >= steps.length - 1) break;
+      step = steps[idx + 1];
+      niceMin = Math.floor(lo / step) * step;
+      niceMax = Math.ceil(hi / step) * step;
+      if (isPct) {
+        if (niceMin < 0 && dataMin >= 0) niceMin = 0;
+        if (niceMax > 100 && dataMax <= 100) niceMax = 100;
+      }
+    }
+
+    var ticks = [];
+    for (var vTick = niceMin; vTick <= niceMax + step * 0.001; vTick += step) {
+      ticks.push(Math.round(vTick * 1000) / 1000);
+    }
+    return {
+      yMin: Math.round(niceMin * 1000) / 1000,
+      yMax: Math.round(niceMax * 1000) / 1000,
+      yTicks: ticks,
+    };
+  }
+
+  function formatReadoutValue(val, yUnit, isPct, fieldKey) {
+    if (val === null || val === undefined || !Number.isFinite(Number(val))) return '--';
+    var num = Number(val);
+    var unit = String(yUnit || '');
+    if (fieldKey === 'voltage' || fieldKey === 'battery_v' || unit.trim() === 'V') {
+      return num.toFixed(fieldKey === 'battery_v' ? 2 : 3) + ' V';
+    }
+    if (fieldKey === 'rssi_dbm' || unit.indexOf('dBm') >= 0) {
+      return Math.round(num) + ' dBm';
+    }
+    if (isPct || unit === '%') {
+      return num.toFixed(1) + '%';
+    }
+    return num.toFixed(1) + unit;
+  }
+
+  function buildChartModel(cfg, measuredWidth) {
     var sensors = cfg.sensors || [];
     var hiddenNodes = cfg.hiddenNodes || {};
     var visibleSensors = sensors.filter(function (s) {
@@ -172,10 +269,13 @@
       });
 
     var tsSet = new Set();
+    var windowVals = [];
     seriesList.forEach(function (entry) {
       entry.points.forEach(function (p) {
         if (p.ts >= minTs && p.ts <= maxTs) {
           tsSet.add(p.ts);
+          var num = Number(p[fieldKey]);
+          if (Number.isFinite(num)) windowVals.push(num);
         }
       });
     });
@@ -184,16 +284,35 @@
     });
 
     var isPct = cfg.isPct !== undefined ? !!cfg.isPct : cfg.metric === cfg.pctMetric;
-    var yMin = cfg.yMin !== undefined ? cfg.yMin : isPct ? cfg.yMinPct : cfg.yMinVolt;
-    var yMax = cfg.yMax !== undefined ? cfg.yMax : isPct ? cfg.yMaxPct : cfg.yMaxVolt;
+    var baseYMin = cfg.yMin !== undefined ? cfg.yMin : isPct ? cfg.yMinPct : cfg.yMinVolt;
+    var baseYMax = cfg.yMax !== undefined ? cfg.yMax : isPct ? cfg.yMaxPct : cfg.yMaxVolt;
     var yUnit = cfg.yUnit !== undefined ? cfg.yUnit : isPct ? '%' : 'V';
     var yDecimals = cfg.yDecimals !== undefined ? cfg.yDecimals : isPct ? 0 : 1;
-    var width = 920;
+
+    var yMin = baseYMin;
+    var yMax = baseYMax;
+    var yTicks = cfg.yTicks || null;
+
+    if (cfg.yAutoScale) {
+      var autoBounds = computeAutoYBounds(seriesList, fieldKey, isPct, yUnit, baseYMin, baseYMax);
+      yMin = autoBounds.yMin;
+      yMax = autoBounds.yMax;
+      yTicks = autoBounds.yTicks;
+    }
+
+    var ySpan = Math.max(1e-6, yMax - yMin);
+    if (yUnit.trim() === 'V' && ySpan < 1.0 && yDecimals < 2) {
+      yDecimals = 2;
+    } else if (yUnit === '%' && ySpan <= 12 && yTicks && yTicks.some(function (t) { return !Number.isInteger(t); })) {
+      yDecimals = 1;
+    }
+
+    var width = Math.max(760, Math.round(measuredWidth || 1240));
     var height = cfg.height;
-    var padL = cfg.padL !== undefined ? cfg.padL : 46;
-    var padR = 16;
-    var padT = 18;
-    var padB = 34;
+    var padL = cfg.padL !== undefined ? cfg.padL : 56;
+    var padR = 24;
+    var padT = 22;
+    var padB = 38;
     var plotW = width - padL - padR;
     var plotH = height - padT - padB;
 
@@ -202,8 +321,27 @@
     };
     var toY = function (val) {
       var clamped = Math.max(yMin, Math.min(yMax, val));
-      return padT + plotH - ((clamped - yMin) / (yMax - yMin)) * plotH;
+      return padT + plotH - ((clamped - yMin) / ySpan) * plotH;
     };
+
+    var stats = null;
+    if (windowVals.length) {
+      var sum = 0;
+      var vMin = Infinity;
+      var vMax = -Infinity;
+      for (var vi = 0; vi < windowVals.length; vi++) {
+        var v = windowVals[vi];
+        sum += v;
+        if (v < vMin) vMin = v;
+        if (v > vMax) vMax = v;
+      }
+      stats = {
+        count: windowVals.length,
+        min: vMin,
+        avg: sum / windowVals.length,
+        max: vMax,
+      };
+    }
 
     return {
       width: width,
@@ -222,14 +360,16 @@
       isZoomed: activeRange !== null,
       hasData: rawSeriesList.length > 0,
       isPct: isPct,
+      yAutoScale: !!cfg.yAutoScale,
       fieldKey: fieldKey,
       yMin: yMin,
       yMax: yMax,
-      yTicks: cfg.yTicks || null,
+      yTicks: yTicks,
       yUnit: yUnit,
       yDecimals: yDecimals,
       seriesList: seriesList,
       uniqueSortedTs: uniqueSortedTs,
+      stats: stats,
       toX: toX,
       toY: toY,
     };
@@ -247,12 +387,28 @@
     return el;
   }
 
+  function findNearestPointAtTs(points, targetTs, maxDiffSec) {
+    if (!points || !points.length) return null;
+    var best = null;
+    var bestDiff = Infinity;
+    for (var i = 0; i < points.length; i++) {
+      var d = Math.abs(points[i].ts - targetTs);
+      if (d < bestDiff) {
+        bestDiff = d;
+        best = points[i];
+      }
+    }
+    if (best && maxDiffSec != null && bestDiff > maxDiffSec) return null;
+    return best;
+  }
+
   function createInteractiveChartController(opts) {
     var svg = document.getElementById(opts.svgId);
     var emptyEl = document.getElementById(opts.emptyId);
     var wrapEl = document.getElementById(opts.wrapId);
     var legendEl = document.getElementById(opts.legendId);
     var cursorEl = document.getElementById(opts.cursorId);
+    var statsEl = opts.statsId ? document.getElementById(opts.statsId) : null;
     var panLeftBtn = document.getElementById(opts.panLeftId);
     var zoomOutBtn = document.getElementById(opts.zoomOutId);
     var zoomLabelEl = document.getElementById(opts.zoomLabelId);
@@ -263,9 +419,27 @@
     var dragState = null;
     var hoverIdx = null;
     var lastModel = null;
+    var lastParams = null;
     var lastTimezone = undefined;
+    var lastRenderedWidth = 0;
+    var resizeRafId = null;
     var selectRectNode = null;
     var crosshairNode = null;
+    var hoverGroupNode = null;
+
+    function measurePlotContainerWidth() {
+      var candidates = [
+        wrapEl && wrapEl.clientWidth,
+        svg && svg.parentElement && svg.parentElement.clientWidth,
+        svg && svg.clientWidth,
+      ];
+      for (var i = 0; i < candidates.length; i++) {
+        if (candidates[i] && candidates[i] >= 320) {
+          return Math.round(candidates[i]);
+        }
+      }
+      return 1240;
+    }
 
     function updateCursorClass() {
       svg.classList.remove('cursor-grabbing', 'cursor-grab', 'cursor-crosshair');
@@ -275,6 +449,12 @@
         svg.classList.add('cursor-grab');
       } else {
         svg.classList.add('cursor-crosshair');
+      }
+    }
+
+    function clearNodeChildren(node) {
+      while (node && node.firstChild) {
+        node.removeChild(node.firstChild);
       }
     }
 
@@ -305,6 +485,133 @@
           crosshairNode.setAttribute('visibility', 'visible');
         } else {
           crosshairNode.setAttribute('visibility', 'hidden');
+        }
+      }
+
+      if (hoverGroupNode) {
+        clearNodeChildren(hoverGroupNode);
+        if (hoverTs !== null && !dragState && lastModel.seriesList.length > 0) {
+          var maxGap = Math.max(900, Math.round(lastModel.tsSpan * 0.15));
+          var items = [];
+          lastModel.seriesList.forEach(function (entry) {
+            var pt = findNearestPointAtTs(entry.points, hoverTs, maxGap);
+            if (!pt || pt[lastModel.fieldKey] === null || pt[lastModel.fieldKey] === undefined) return;
+            var px = lastModel.toX(pt.ts);
+            var py = lastModel.toY(pt[lastModel.fieldKey]);
+            hoverGroupNode.appendChild(
+              svgEl('circle', {
+                cx: px.toFixed(1),
+                cy: py.toFixed(1),
+                r: '4.5',
+                fill: entry.style.color,
+                stroke: '#ffffff',
+                'stroke-width': '2',
+              })
+            );
+            items.push({
+              name: entry.sensor.friendly_name || entry.sensor.device_id,
+              color: entry.style.color,
+              valStr: formatReadoutValue(pt[lastModel.fieldKey], lastModel.yUnit, lastModel.isPct, lastModel.fieldKey),
+              py: py,
+            });
+          });
+
+          if (items.length > 0) {
+            var tsHeader = formatClock(hoverTs, lastTimezone, lastModel.tsSpan <= 3600);
+            var lineH = 17;
+            var headerH = 22;
+            var padBox = 10;
+            var longestRowChars = Math.max(
+              tsHeader.length,
+              items.reduce(function (m, it) {
+                return Math.max(m, (it.name + ': ' + it.valStr).length + 3);
+              }, 0)
+            );
+            var boxW = Math.min(280, Math.max(176, longestRowChars * 6.8 + padBox * 2));
+            var boxH = padBox * 2 + headerH + items.length * lineH;
+            var cursorX = lastModel.toX(hoverTs);
+            var placeLeft = cursorX + 14 + boxW > lastModel.width - lastModel.padR;
+            var boxX = placeLeft
+              ? Math.max(lastModel.padL + 4, cursorX - 12 - boxW)
+              : Math.min(lastModel.width - lastModel.padR - boxW - 4, cursorX + 12);
+            var avgY =
+              items.reduce(function (sum, it) {
+                return sum + it.py;
+              }, 0) / items.length;
+            var boxY = Math.max(
+              lastModel.padT + 4,
+              Math.min(lastModel.padT + lastModel.plotH - boxH - 4, avgY - boxH / 2)
+            );
+
+            hoverGroupNode.appendChild(
+              svgEl('rect', {
+                x: boxX.toFixed(1),
+                y: boxY.toFixed(1),
+                width: boxW.toFixed(1),
+                height: boxH.toFixed(1),
+                rx: '6',
+                fill: '#0f172a',
+                'fill-opacity': '0.94',
+                stroke: '#334155',
+                'stroke-width': '1',
+              })
+            );
+
+            var hdrTxt = svgEl('text', {
+              x: (boxX + padBox).toFixed(1),
+              y: (boxY + padBox + 12).toFixed(1),
+              fill: '#94a3b8',
+              'font-size': '10.5',
+              'font-family': 'var(--font-mono)',
+            });
+            hdrTxt.textContent = tsHeader;
+            hoverGroupNode.appendChild(hdrTxt);
+
+            hoverGroupNode.appendChild(
+              svgEl('line', {
+                x1: (boxX + padBox).toFixed(1),
+                x2: (boxX + boxW - padBox).toFixed(1),
+                y1: (boxY + padBox + 17).toFixed(1),
+                y2: (boxY + padBox + 17).toFixed(1),
+                stroke: '#334155',
+                'stroke-width': '1',
+              })
+            );
+
+            items.forEach(function (it, idx) {
+              var rowY = boxY + padBox + headerH + idx * lineH + 11;
+              hoverGroupNode.appendChild(
+                svgEl('circle', {
+                  cx: (boxX + padBox + 4).toFixed(1),
+                  cy: (rowY - 3.5).toFixed(1),
+                  r: '3.5',
+                  fill: it.color,
+                })
+              );
+              var nameTxt = svgEl('text', {
+                x: (boxX + padBox + 13).toFixed(1),
+                y: rowY.toFixed(1),
+                fill: '#e2e8f0',
+                'font-size': '11',
+                'font-family': 'var(--font-sans)',
+              });
+              var truncatedName = it.name.length > 18 ? it.name.slice(0, 17) + '…' : it.name;
+              nameTxt.textContent = truncatedName;
+              hoverGroupNode.appendChild(nameTxt);
+
+              var valTxt = svgEl('text', {
+                x: (boxX + boxW - padBox).toFixed(1),
+                y: rowY.toFixed(1),
+                'text-anchor': 'end',
+                fill: '#ffffff',
+                'font-size': '11',
+                'font-weight': '600',
+                'font-family': 'var(--font-mono)',
+              });
+              valTxt.textContent = it.valStr;
+              hoverGroupNode.appendChild(valTxt);
+            });
+          }
         }
       }
 
@@ -468,10 +775,42 @@
       { passive: false }
     );
 
+    function drawThresholdLine(yVal, labelText, strokeColor, textColor) {
+      if (!lastModel || yVal <= lastModel.yMin || yVal >= lastModel.yMax) return;
+      var y = lastModel.toY(yVal);
+      svg.appendChild(
+        svgEl('line', {
+          x1: lastModel.padL,
+          x2: lastModel.width - lastModel.padR,
+          y1: y,
+          y2: y,
+          stroke: strokeColor,
+          'stroke-width': '1',
+          'stroke-dasharray': '5 4',
+          'stroke-opacity': '0.65',
+        })
+      );
+      if (labelText) {
+        var lbl = svgEl('text', {
+          x: lastModel.width - lastModel.padR - 4,
+          y: y - 4,
+          'text-anchor': 'end',
+          fill: textColor,
+          'font-size': '10',
+          'font-family': 'var(--font-mono)',
+        });
+        lbl.textContent = labelText;
+        svg.appendChild(lbl);
+      }
+    }
+
     function render(params) {
-      var model = buildChartModel(params);
+      lastParams = params;
+      var measuredW = measurePlotContainerWidth();
+      var model = buildChartModel(params, measuredW);
       lastModel = model;
       lastTimezone = params.timezone;
+      lastRenderedWidth = model.width;
 
       if (panLeftBtn) panLeftBtn.disabled = !model.isZoomed || model.minTs <= model.outerMinTs + 1;
       if (zoomOutBtn) zoomOutBtn.disabled = !model.isZoomed;
@@ -484,6 +823,23 @@
       }
       if (zoomResetBtn) {
         zoomResetBtn.classList.toggle('hidden', !model.isZoomed);
+      }
+
+      if (statsEl) {
+        if (model.stats) {
+          statsEl.textContent =
+            model.stats.count +
+            ' samples · Min ' +
+            formatReadoutValue(model.stats.min, model.yUnit, model.isPct, model.fieldKey) +
+            ' · Avg ' +
+            formatReadoutValue(model.stats.avg, model.yUnit, model.isPct, model.fieldKey) +
+            ' · Max ' +
+            formatReadoutValue(model.stats.max, model.yUnit, model.isPct, model.fieldKey);
+          statsEl.classList.remove('hidden');
+        } else {
+          statsEl.textContent = '';
+          statsEl.classList.add('hidden');
+        }
       }
 
       if (!model.hasData && !model.isZoomed) {
@@ -499,9 +855,7 @@
       updateCursorClass();
 
       // Clear previous SVG children cleanly
-      while (svg.firstChild) {
-        svg.removeChild(svg.firstChild);
-      }
+      clearNodeChildren(svg);
 
       // Clip path
       var defs = svgEl('defs');
@@ -509,87 +863,130 @@
       clipPath.appendChild(
         svgEl('rect', {
           x: model.padL,
-          y: model.padT - 6,
+          y: model.padT - 8,
           width: model.plotW,
-          height: model.plotH + 12,
+          height: model.plotH + 16,
         })
       );
       defs.appendChild(clipPath);
       svg.appendChild(defs);
 
-      // Threshold shaded bands (for % metrics or RSSI dBm bands)
+      // Threshold shaded bands (for % metrics, RSSI dBm, or Temperature)
       if (model.isPct && opts.lowBandTop != null && opts.highBandBottom != null) {
         var lowTop = model.toY(opts.lowBandTop);
-        var lowBot = model.toY(0);
-        svg.appendChild(
-          svgEl('rect', {
-            x: model.padL,
-            y: lowTop,
-            width: model.plotW,
-            height: Math.max(0, lowBot - lowTop),
-            fill: '#fef2f2',
-          })
-        );
-        var highTop = model.toY(100);
+        var lowBot = model.toY(model.yMin);
+        if (lowBot > lowTop) {
+          svg.appendChild(
+            svgEl('rect', {
+              x: model.padL,
+              y: lowTop,
+              width: model.plotW,
+              height: lowBot - lowTop,
+              fill: '#fef2f2',
+            })
+          );
+        }
+        var highTop = model.toY(model.yMax);
         var highBot = model.toY(opts.highBandBottom);
-        svg.appendChild(
-          svgEl('rect', {
-            x: model.padL,
-            y: highTop,
-            width: model.plotW,
-            height: Math.max(0, highBot - highTop),
-            fill: '#ecfeff',
-          })
+        if (highBot > highTop) {
+          svg.appendChild(
+            svgEl('rect', {
+              x: model.padL,
+              y: highTop,
+              width: model.plotW,
+              height: highBot - highTop,
+              fill: '#ecfeff',
+            })
+          );
+        }
+        drawThresholdLine(
+          opts.lowBandTop,
+          opts.showBatteryBadge ? 'Low <= ' + opts.lowBandTop + '%' : 'Dry alert <= ' + opts.lowBandTop + '%',
+          '#fda4af',
+          '#be123c'
+        );
+        drawThresholdLine(
+          opts.highBandBottom,
+          opts.showBatteryBadge ? 'High >= ' + opts.highBandBottom + '%' : 'Wet >= ' + opts.highBandBottom + '%',
+          '#67e8f9',
+          '#0e7490'
         );
       } else if (opts.rssiBands) {
         var weakTop = model.toY(-85);
         var weakBot = model.toY(model.yMin);
-        svg.appendChild(
-          svgEl('rect', {
-            x: model.padL,
-            y: weakTop,
-            width: model.plotW,
-            height: Math.max(0, weakBot - weakTop),
-            fill: '#fef2f2',
-          })
-        );
+        if (weakBot > weakTop) {
+          svg.appendChild(
+            svgEl('rect', {
+              x: model.padL,
+              y: weakTop,
+              width: model.plotW,
+              height: weakBot - weakTop,
+              fill: '#fef2f2',
+            })
+          );
+        }
         var goodTop = model.toY(model.yMax);
         var goodBot = model.toY(-67);
-        svg.appendChild(
-          svgEl('rect', {
-            x: model.padL,
-            y: goodTop,
-            width: model.plotW,
-            height: Math.max(0, goodBot - goodTop),
-            fill: '#ecfdf5',
-          })
-        );
+        if (goodBot > goodTop) {
+          svg.appendChild(
+            svgEl('rect', {
+              x: model.padL,
+              y: goodTop,
+              width: model.plotW,
+              height: goodBot - goodTop,
+              fill: '#ecfdf5',
+            })
+          );
+        }
+        drawThresholdLine(-67, 'VGood >= -67 dBm', '#6ee7b7', '#047857');
+        drawThresholdLine(-85, 'Weak <= -85 dBm', '#fda4af', '#be123c');
       } else if (opts.tempBands) {
         var freezeThresh = params.metric === 'temp_c' ? 0 : 32;
         var heatThresh = params.metric === 'temp_c' ? 35 : 95;
         var freezeTop = model.toY(freezeThresh);
         var freezeBot = model.toY(model.yMin);
-        svg.appendChild(
-          svgEl('rect', {
-            x: model.padL,
-            y: freezeTop,
-            width: model.plotW,
-            height: Math.max(0, freezeBot - freezeTop),
-            fill: '#eff6ff',
-          })
-        );
+        if (freezeBot > freezeTop) {
+          svg.appendChild(
+            svgEl('rect', {
+              x: model.padL,
+              y: freezeTop,
+              width: model.plotW,
+              height: freezeBot - freezeTop,
+              fill: '#eff6ff',
+            })
+          );
+        }
         var heatTop = model.toY(model.yMax);
         var heatBot = model.toY(heatThresh);
+        if (heatBot > heatTop) {
+          svg.appendChild(
+            svgEl('rect', {
+              x: model.padL,
+              y: heatTop,
+              width: model.plotW,
+              height: heatBot - heatTop,
+              fill: '#fef2f2',
+            })
+          );
+        }
+        drawThresholdLine(freezeThresh, 'Freeze <= ' + freezeThresh + (params.metric === 'temp_c' ? '°C' : '°F'), '#93c5fd', '#1d4ed8');
+        drawThresholdLine(heatThresh, 'Heat >= ' + heatThresh + (params.metric === 'temp_c' ? '°C' : '°F'), '#fda4af', '#be123c');
+      }
+
+      // Vertical time gridlines (25%, 50%, 75%)
+      [0.25, 0.5, 0.75].forEach(function (frac) {
+        var vx = model.padL + frac * model.plotW;
         svg.appendChild(
-          svgEl('rect', {
-            x: model.padL,
-            y: heatTop,
-            width: model.plotW,
-            height: Math.max(0, heatBot - heatTop),
-            fill: '#fef2f2',
+          svgEl('line', {
+            x1: vx,
+            x2: vx,
+            y1: model.padT,
+            y2: model.height - model.padB,
+            stroke: '#f1f5f9',
+            'stroke-dasharray': '3 3',
           })
         );
-      }
+      });
 
       // Horizontal gridlines & Y-axis labels
       var tickVals = model.yTicks
@@ -620,7 +1017,19 @@
         svg.appendChild(txt);
       });
 
-      // Series paths + latest point markers
+      // Outer plot frame baseline for visual grounding
+      svg.appendChild(
+        svgEl('line', {
+          x1: model.padL,
+          x2: model.width - model.padR,
+          y1: model.height - model.padB,
+          y2: model.height - model.padB,
+          stroke: '#cbd5e1',
+          'stroke-width': '1',
+        })
+      );
+
+      // Series paths + sample markers
       var clipGroup = svgEl('g', { 'clip-path': 'url(#' + opts.clipId + ')' });
       model.seriesList.forEach(function (entry) {
         var pathParts = [];
@@ -636,22 +1045,41 @@
             d: pathParts.join(' '),
             fill: 'none',
             stroke: entry.style.color,
-            'stroke-width': '2.25',
+            'stroke-width': '2.4',
             'stroke-linecap': 'round',
             'stroke-linejoin': 'round',
             'stroke-dasharray': entry.style.dashArray || null,
           })
         );
+
+        // Show visible telemetry sample points when series is reasonably sparse
+        if (entry.points.length <= 90) {
+          for (var j = 0; j < entry.points.length - 1; j++) {
+            var sp = entry.points[j];
+            if (sp[model.fieldKey] === null || sp[model.fieldKey] === undefined) continue;
+            clipGroup.appendChild(
+              svgEl('circle', {
+                cx: model.toX(sp.ts).toFixed(1),
+                cy: model.toY(sp[model.fieldKey]).toFixed(1),
+                r: '2.4',
+                fill: '#ffffff',
+                stroke: entry.style.color,
+                'stroke-width': '1.6',
+              })
+            );
+          }
+        }
+
         var lastPt = entry.points[entry.points.length - 1];
         if (lastPt && lastPt[model.fieldKey] !== null && lastPt[model.fieldKey] !== undefined) {
           clipGroup.appendChild(
             svgEl('circle', {
               cx: model.toX(lastPt.ts),
               cy: model.toY(lastPt[model.fieldKey]),
-              r: '3',
+              r: '3.6',
               fill: entry.style.color,
               stroke: '#ffffff',
-              'stroke-width': '1.2',
+              'stroke-width': '1.5',
             })
           );
         }
@@ -679,38 +1107,37 @@
         x2: model.padL,
         y1: model.padT,
         y2: model.height - model.padB,
-        stroke: '#64748b',
+        stroke: '#475569',
+        'stroke-width': '1.2',
         'stroke-dasharray': '4 4',
         visibility: 'hidden',
       });
       svg.appendChild(crosshairNode);
 
-      // X-axis labels (start / mid / end)
-      var xLeft = svgEl('text', {
-        x: model.padL,
-        y: model.height - 8,
-        class: 'svg-axis-label',
-      });
-      xLeft.textContent = formatClock(model.minTs, params.timezone, model.tsSpan <= 900);
-      svg.appendChild(xLeft);
+      // Interactive hover point rings + SVG tooltip box
+      hoverGroupNode = svgEl('g');
+      svg.appendChild(hoverGroupNode);
 
-      var xMid = svgEl('text', {
-        x: model.padL + model.plotW / 2,
-        y: model.height - 8,
-        'text-anchor': 'middle',
-        class: 'svg-axis-label-mid',
+      // X-axis labels (5 evenly distributed timestamps across width)
+      var withSec = model.tsSpan <= 900;
+      var xStops = [
+        { frac: 0, anchor: 'start', cls: 'svg-axis-label' },
+        { frac: 0.25, anchor: 'middle', cls: 'svg-axis-label-mid' },
+        { frac: 0.5, anchor: 'middle', cls: 'svg-axis-label' },
+        { frac: 0.75, anchor: 'middle', cls: 'svg-axis-label-mid' },
+        { frac: 1, anchor: 'end', cls: 'svg-axis-label' },
+      ];
+      xStops.forEach(function (st) {
+        var tsVal = model.minTs + st.frac * model.tsSpan;
+        var lblEl = svgEl('text', {
+          x: (model.padL + st.frac * model.plotW).toFixed(1),
+          y: model.height - 10,
+          'text-anchor': st.anchor,
+          class: st.cls,
+        });
+        lblEl.textContent = formatClock(tsVal, params.timezone, withSec);
+        svg.appendChild(lblEl);
       });
-      xMid.textContent = formatClock((model.minTs + model.maxTs) / 2, params.timezone, model.tsSpan <= 900);
-      svg.appendChild(xMid);
-
-      var xRight = svgEl('text', {
-        x: model.width - model.padR,
-        y: model.height - 8,
-        'text-anchor': 'end',
-        class: 'svg-axis-label',
-      });
-      xRight.textContent = formatClock(model.maxTs, params.timezone, model.tsSpan <= 900);
-      svg.appendChild(xRight);
 
       updateOverlayElements();
 
@@ -781,6 +1208,26 @@
           });
         });
       }
+    }
+
+    function scheduleResizeRedraw() {
+      if (!lastParams) return;
+      if (resizeRafId) global.cancelAnimationFrame(resizeRafId);
+      resizeRafId = global.requestAnimationFrame(function () {
+        resizeRafId = null;
+        if (!lastParams) return;
+        var nextW = measurePlotContainerWidth();
+        if (Math.abs(nextW - lastRenderedWidth) >= 8) {
+          render(lastParams);
+        }
+      });
+    }
+
+    if (typeof global.ResizeObserver === 'function' && (wrapEl || (svg && svg.parentElement))) {
+      var ro = new global.ResizeObserver(scheduleResizeRedraw);
+      ro.observe(wrapEl || svg.parentElement);
+    } else {
+      global.addEventListener('resize', scheduleResizeRedraw);
     }
 
     return {
