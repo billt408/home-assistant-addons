@@ -1247,7 +1247,7 @@
             ? s.last_moisture_pct.toFixed(1) + '%'
             : '--') +
           '</td>' +
-          '  <td class="text-right font-mono tabular-nums text-slate-700">' +
+          '  <td class="text-right font-mono tabular-nums text-slate-700 whitespace-nowrap">' +
           (s.last_voltage !== null && s.last_voltage !== undefined
             ? s.last_voltage.toFixed(3) + ' V'
             : '--') +
@@ -1366,16 +1366,16 @@
       '    <thead>' +
       '      <tr>' +
       '        <th>Node / Zone</th>' +
-      '        <th>IP / Node Name</th>' +
+      '        <th>IP / Node</th>' +
       '        <th>Firmware</th>' +
       '        <th class="text-right">Moisture</th>' +
       '        <th class="text-right">Voltage</th>' +
       '        <th class="text-right">Battery</th>' +
       '        <th>State</th>' +
-      '        <th class="text-right">Drying Rate</th>' +
+      '        <th class="text-right">Dry Rate</th>' +
       '        <th>Wi-Fi RSSI</th>' +
-      '        <th class="text-right">Last Seen</th>' +
-      '        <th>Last SMS / Cooldown</th>' +
+      '        <th class="text-right">Seen</th>' +
+      '        <th>SMS / Cooldown</th>' +
       '        <th class="text-right">Actions</th>' +
       '      </tr>' +
       '    </thead>' +

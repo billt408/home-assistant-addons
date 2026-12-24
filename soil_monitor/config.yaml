@@ -1,5 +1,5 @@
 name: Sensor Monitor
-version: "0.1.101"
+version: "0.1.102"
 slug: soil_monitor
 description: "Multi-sensor ESP32 soil moisture monitor with SQLite storage, ProcessPool analytics, ESPHome USB flasher, and plain HTML/JS UI"
 url: "https://github.com/billt408/home-assistant-addons"
