@@ -3307,7 +3307,7 @@
         );
       }
       var st = deps.getState ? deps.getState() : null;
-      var baseVer = (st && st.app_version ? String(st.app_version) : '0.1.111') + '-r1';
+      var baseVer = (st && st.app_version ? String(st.app_version) : '0.1.112') + '-r1';
       if (/^substitutions:[ \t]*$/m.test(text)) {
         return text.replace(/^substitutions:[ \t]*$/m, 'substitutions:\n  firmware_version: "' + baseVer + '"');
       }
@@ -3638,7 +3638,7 @@
           '><span>Remote cleanup actions</span>' +
           FLASH_CHEVRON_SVG +
           '</button>' +
-          '      <div class="actions-menu flash-action-menu hidden" role="menu" aria-label="Remote cleanup actions">' +
+          '      <div class="actions-menu flash-action-menu flash-action-menu-up hidden" role="menu" aria-label="Remote cleanup actions">' +
           '        <button type="button" data-remote-clean="builds" class="actions-menu-item" role="menuitem"' +
           (busy || rBuildsB === 0 ? ' disabled' : '') +
           '><span>Clean Remote Builds (' + escapeHtml(probe.builds_human || '0 B') + ')</span></button>' +
@@ -3754,6 +3754,8 @@
       var scope = root || flashBackdrop;
       if (!scope) return;
       scope.querySelectorAll('button[data-flash-dd-toggle]').forEach(function (btn) {
+        if (btn.getAttribute('data-flash-dd-bound') === '1') return;
+        btn.setAttribute('data-flash-dd-bound', '1');
         btn.addEventListener('click', function (e) {
           e.stopPropagation();
           var wrap = btn.closest('.flash-action-dropdown');
@@ -3762,6 +3764,14 @@
           var wasOpen = !menu.classList.contains('hidden');
           closeAllFlashDropdowns();
           if (!wasOpen) {
+            if (btn.getAttribute('data-flash-dd-toggle') === 'yaml') {
+              var lbl = document.getElementById('flash-save-yaml-label');
+              var fnEl = document.getElementById('flash-filename-input');
+              var curFn = String((fnEl ? fnEl.value : flashState.filename) || '').trim() || 'device.yaml';
+              if (lbl && !flashState.saveBusy) {
+                lbl.textContent = 'Save ' + curFn;
+              }
+            }
             menu.classList.remove('hidden');
             btn.classList.add('is-open');
             btn.setAttribute('aria-expanded', 'true');
@@ -4028,6 +4038,7 @@
       if (step === 1) {
         var yamlActionBusy = running || flashState.busy || flashState.saveBusy || flashState.mergeBusy;
         var secretsActionBusy = flashState.busy || flashState.saveBusy;
+        var activeYamlLabelName = String(flashState.filename || '').trim() || 'device.yaml';
         stepContentHtml =
           wifiWarnHtml +
           '<div class="flash-grid-2">' +
@@ -4052,8 +4063,8 @@
           '><span>Upload .yaml</span></button>' +
           '            <button type="button" id="flash-save-yaml-btn" class="actions-menu-item" role="menuitem"' +
           (yamlActionBusy ? ' disabled' : '') +
-          '><span>' +
-          (flashState.saveBusy ? 'Saving...' : 'Save YAML') +
+          '><span id="flash-save-yaml-label">' +
+          (flashState.saveBusy ? 'Saving...' : 'Save ' + escapeHtml(activeYamlLabelName)) +
           '</span></button>' +
           '          </div>' +
           '          <input id="flash-device-file" type="file" accept=".yaml,.yml,text/yaml" style="display:none;" />' +
@@ -4386,6 +4397,10 @@
         fnInput.addEventListener('input', function () {
           flashState.filename = fnInput.value;
           flashState.pendingRenameConfirm = null;
+          var saveYamlLbl = document.getElementById('flash-save-yaml-label');
+          if (saveYamlLbl && !flashState.saveBusy) {
+            saveYamlLbl.textContent = 'Save ' + (String(fnInput.value || '').trim() || 'device.yaml');
+          }
           updateFlashMismatchBannerOnly();
           updateFlashContextBarOnly();
         });
