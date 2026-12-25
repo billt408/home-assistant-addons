@@ -3387,17 +3387,19 @@ sensor:
 """
 
     esphome_camera_yaml = """# esphome-camera — Seeed Studio XIAO ESP32-S3 Sense Camera + SSD1306 OLED + PIR + Button
+substitutions:
+  device_name: esphome-camera
+  firmware_version: "__DEFAULT_FW__"
+
 esphome:
-  name: esphome-camera
-  friendly_name: esphome-camera
+  name: "${device_name}"
+  friendly_name: "${device_name}"
   min_version: 2025.5.0
   name_add_mac_suffix: false
   platformio_options:
     build_flags: -DBOARD_HAS_PSRAM
     board_build.arduino.memory_type: qio_opi
     board_build.flash_size: 8MB
-  libraries:
-    - EloquentEsp32cam
   on_boot:
     priority: -100
     then:
@@ -3431,9 +3433,9 @@ psram:
 #  run_duration: 60s      # time awake after each boot
 #  sleep_duration: 15min  # deep sleep duration between boots
 
-# Enable logging
+# Enable logging (INFO keeps mqtt log_topic responsive without camera debug flooding)
 logger:
-  level: DEBUG
+  level: INFO
 
 # Enable Home Assistant API
 api:
@@ -3720,17 +3722,17 @@ text:
 
 button:
   - platform: restart
-    name: "esphome-camera Restart"
+    name: "${device_name} Restart"
     id: node_restart_btn
     icon: "mdi:restart"
 
   - platform: template
-    name: "esphome-camera Refresh WiFi Signal"
+    name: "${device_name} Refresh WiFi Signal"
     id: refresh_wifi_signal_btn
     icon: "mdi:wifi-sync"
     on_press:
       - component.update: wifi_rssi_dbm
-      - delay: 50ms
+      - delay: 100ms
       - if:
           condition:
             and:
@@ -3738,10 +3740,11 @@ button:
               - lambda: 'return !isnan(id(wifi_rssi_dbm).state);'
           then:
             - mqtt.publish_json:
-                topic: "__MQTT_PREFIX__/esphome-camera/signal"
+                topic: "__MQTT_PREFIX__/${device_name}/signal"
                 payload: |-
-                  root["device_id"] = App.get_name().c_str();
+                  root["device_id"] = "${device_name}";
                   root["node_name"] = App.get_name().c_str();
+                  root["firmware_version"] = "${firmware_version}";
                   root["chip"] = "XIAO ESP32-S3";
                   root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
                   if (id(wifi_ip_addr).has_state()) {
@@ -3755,30 +3758,34 @@ mqtt:
   port: !secret mqtt_port
   username: !secret mqtt_username
   password: !secret mqtt_password
-  log_topic: "__MQTT_PREFIX__/esphome-camera/debug"
+  log_topic: "__MQTT_PREFIX__/${device_name}/debug"
   discovery: false   # optional, keep HA API as your main integration
+  on_connect:
+    - delay: 200ms
+    - component.update: wifi_rssi_dbm
   on_message:
-    - topic: "__MQTT_PREFIX__/esphome-camera/read_now"
+    - topic: "__MQTT_PREFIX__/${device_name}/read_now"
       then:
         - component.update: wifi_rssi_dbm
-    - topic: "__MQTT_PREFIX__/esphome-camera/restart"
+    - topic: "__MQTT_PREFIX__/${device_name}/restart"
       then:
-        - logger.log: "MQTT: restart command received on esphome-camera"
+        - logger.log: "MQTT: restart command received on ${device_name}"
         - delay: 250ms
         - button.press: node_restart_btn
-    - topic: "__MQTT_PREFIX__/esphome-camera/rssi_request"
+    - topic: "__MQTT_PREFIX__/${device_name}/rssi_request"
       then:
         - component.update: wifi_rssi_dbm
-        - delay: 50ms
+        - delay: 100ms
         - if:
             condition:
               lambda: 'return !isnan(id(wifi_rssi_dbm).state);'
             then:
               - mqtt.publish_json:
-                  topic: "__MQTT_PREFIX__/esphome-camera/signal"
+                  topic: "__MQTT_PREFIX__/${device_name}/signal"
                   payload: |-
-                    root["device_id"] = App.get_name().c_str();
+                    root["device_id"] = "${device_name}";
                     root["node_name"] = App.get_name().c_str();
+                    root["firmware_version"] = "${firmware_version}";
                     root["chip"] = "XIAO ESP32-S3";
                     root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
                     if (id(wifi_ip_addr).has_state()) {
@@ -3789,7 +3796,7 @@ mqtt:
 text_sensor:
   - platform: wifi_info
     ip_address:
-      name: "esphome-camera IP Address"
+      name: "${device_name} IP Address"
       id: wifi_ip_addr
 
   - platform: mqtt_subscribe
@@ -3813,7 +3820,7 @@ sensor:
   - platform: wifi_signal
     name: "WiFi Signal"
     id: wifi_rssi_dbm
-    update_interval: 30s
+    update_interval: 15s
     on_value:
       - if:
           condition:
@@ -3822,10 +3829,11 @@ sensor:
               - lambda: 'return !isnan(x);'
           then:
             - mqtt.publish_json:
-                topic: "__MQTT_PREFIX__/esphome-camera/moisture"
+                topic: "__MQTT_PREFIX__/${device_name}/moisture"
                 payload: |-
-                  root["device_id"] = App.get_name().c_str();
+                  root["device_id"] = "${device_name}";
                   root["node_name"] = App.get_name().c_str();
+                  root["firmware_version"] = "${firmware_version}";
                   root["chip"] = "XIAO ESP32-S3";
                   root["sensor_present"] = false;
                   root["diag_reason"] = "camera_node";
@@ -3835,7 +3843,7 @@ sensor:
                   if (id(wifi_ip_addr).has_state()) {
                     root["ip_address"] = id(wifi_ip_addr).state;
                   }
-""".replace("__MQTT_PREFIX__", prefix)
+""".replace("__MQTT_PREFIX__", prefix).replace("__DEFAULT_FW__", default_fw)
 
     return [
         {

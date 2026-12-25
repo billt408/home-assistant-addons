@@ -584,7 +584,7 @@
         });
         return;
       }
-      if (res && res.status === 'error') {
+      if (res && (res.status === 'error' || res.status === 'http_online_no_mqtt' || res.status === 'http_online_no_signal')) {
         throw new Error(res.message || actionLabel + ' failed');
       }
       if (typeof onSuccessFn === 'function') {
@@ -658,9 +658,15 @@
       },
       function (j) {
         var rd = (j && j.reading) || {};
-        var vStr = rd.voltage != null ? Number(rd.voltage).toFixed(3) + 'V' : '--';
-        var pStr = rd.moisture_pct != null ? Number(rd.moisture_pct).toFixed(1) + '%' : '--';
-        notify('ok', row.device_id + ' live sample: ' + vStr + ' (' + pStr + ')');
+        if (rd.level === 'no_sensor' || rd.moisture_sensor_present === false) {
+          var rssiTxt = rd.rssi_dbm != null ? rd.rssi_dbm + ' dBm' : 'no moisture sensor';
+          var viaTxt = j && j.source === 'http_web' ? ' via HTTP :80' : '';
+          notify('ok', row.device_id + ' heartbeat OK (' + rssiTxt + viaTxt + ')');
+        } else {
+          var vStr = rd.voltage != null ? Number(rd.voltage).toFixed(3) + 'V' : '--';
+          var pStr = rd.moisture_pct != null ? Number(rd.moisture_pct).toFixed(1) + '%' : '--';
+          notify('ok', row.device_id + ' live sample: ' + vStr + ' (' + pStr + ')');
+        }
         fetchAll();
         if (typeof onCapturedCb === 'function') onCapturedCb(rd);
       }
@@ -735,7 +741,7 @@
         method: 'POST',
       });
       var json = await res.json();
-      if (!res.ok || json.status === 'error') {
+      if (!res.ok || json.status === 'error' || json.status === 'http_online_no_signal') {
         throw new Error(json.message || 'Wi-Fi signal request failed');
       }
       if (json.status === 'ok') {
@@ -746,10 +752,12 @@
               last_rssi_dbm: json.rssi_dbm,
               last_rssi_ts: json.ts,
               last_rssi_age_seconds: 0,
+              ip_address: json.ip_address || row.ip_address,
             });
           });
         }
-        notify('ok', deviceId + ' Wi-Fi signal: ' + json.rssi_dbm + ' dBm');
+        var viaSuffix = json.source === 'http_web' ? ' (HTTP :80)' : '';
+        notify('ok', deviceId + ' Wi-Fi signal: ' + json.rssi_dbm + ' dBm' + viaSuffix);
         fetchAll();
       } else if (allowWakeWait) {
         timedOutMeta = json;
@@ -1533,7 +1541,7 @@
           escapeHtml(s.device_id) +
           '"' +
           (isChecking || !s.active ? ' disabled' : '') +
-          ' title="Request current Wi-Fi RSSI from node over MQTT" class="btn-check-rssi">' +
+          ' title="Request current Wi-Fi RSSI (MQTT /rssi_request with HTTP :80 fallback)" class="btn-check-rssi">' +
           '<span style="display:inline-flex;' +
           (isChecking ? 'animation:spin 1s linear infinite;' : '') +
           '">' +

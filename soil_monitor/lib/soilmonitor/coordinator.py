@@ -14,6 +14,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import posixpath
 import re
@@ -29,7 +30,7 @@ import aiohttp
 from lib.soilmonitor import config as _cfg
 from lib.soilmonitor.analytics import compute_sensor_analytics_batch
 from lib.soilmonitor.esphome_flasher import get_webserver_credentials
-from lib.soilmonitor.storage import SoilStorage
+from lib.soilmonitor.storage import SoilStorage, normalize_sensor_mode
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
 
@@ -509,18 +510,174 @@ class SoilCoordinator:
         resolved = await asyncio.to_thread(self.storage.resolve_registered_device_id, clean)
         return resolved or clean
 
+    @staticmethod
+    def _parse_http_rssi_json(raw_bytes: bytes) -> Optional[int]:
+        text = raw_bytes.decode("utf-8", errors="replace").strip()
+        if not text:
+            return None
+        try:
+            data = json.loads(text)
+        except Exception:
+            data = None
+        candidates: list[object] = []
+        if isinstance(data, dict):
+            candidates.extend([data.get("value"), data.get("state")])
+        elif isinstance(data, (int, float)):
+            candidates.append(data)
+        candidates.append(text)
+        for cand in candidates:
+            if cand is None or isinstance(cand, bool):
+                continue
+            if isinstance(cand, (int, float)):
+                val = float(cand)
+                if math.isfinite(val) and -125.0 <= val <= 0.0:
+                    return int(round(val))
+                continue
+            m = re.search(r"(-?\d{2,3}(?:\.\d+)?)\s*(?:dBm)?", str(cand), re.IGNORECASE)
+            if m:
+                try:
+                    val = float(m.group(1))
+                    if math.isfinite(val) and -125.0 <= val <= 0.0:
+                        return int(round(val))
+                except ValueError:
+                    continue
+        return None
+
+    async def _fetch_node_http_rssi(
+        self,
+        sensor: dict[str, Any],
+        *,
+        record_no_sensor_heartbeat: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        clean_id = str(sensor.get("device_id") or "").strip()
+        if not clean_id:
+            return None
+        ip = await self.resolve_safe_node_ip(sensor)
+        if not ip or not await self._tcp_port80_open(ip, timeout_s=1.2):
+            return None
+
+        rssi_val: Optional[int] = None
+        matched_path: Optional[str] = None
+        for subpath in (
+            "/sensor/wifi_signal",
+            "/sensor/wifi_rssi_dbm",
+            "/sensor/wi-fi_signal",
+            "/sensor/rssi",
+        ):
+            try:
+                status, _headers, raw, _used_ip = await self.request_node_http(
+                    sensor, subpath=subpath, method="GET", timeout_s=2.2
+                )
+            except Exception:
+                continue
+            if 200 <= status < 300:
+                parsed = self._parse_http_rssi_json(raw)
+                if parsed is not None:
+                    rssi_val = parsed
+                    matched_path = subpath
+                    break
+
+        now_ts = int(time.time())
+        if rssi_val is None:
+            self.notify_device_activity(clean_id, kind="http_probe", meta={"ip_address": ip})
+            return {
+                "online": True,
+                "rssi_dbm": None,
+                "ts": now_ts,
+                "ip_address": ip,
+                "source": "http_probe",
+            }
+
+        chip = str(sensor.get("chip") or "XIAO ESP32-S3")
+        nn = str(sensor.get("node_name") or "").strip() or None
+        fw = str(sensor.get("firmware_version") or "").strip() or None
+        mode = normalize_sensor_mode(sensor.get("sensor_mode"))
+
+        if record_no_sensor_heartbeat and mode == "none":
+            hb = await asyncio.to_thread(
+                self.storage.ingest_reading,
+                device_id=clean_id,
+                chip=chip,
+                voltage=None,
+                level="no_sensor",
+                source="http_web",
+                rssi_dbm=rssi_val,
+                ts=now_ts,
+                sensor_present=False,
+                diag_reason="http_web_check",
+                ip_address=ip,
+                node_name=nn,
+                firmware_version=fw,
+            )
+            self.notify_device_activity(clean_id, kind="http_web", meta=hb)
+            return {
+                "online": True,
+                "rssi_dbm": rssi_val,
+                "ts": int(hb.get("ts") or now_ts),
+                "ip_address": ip,
+                "source": "http_web",
+                "path": matched_path,
+                "reading": hb,
+            }
+
+        sig = await asyncio.to_thread(
+            self.storage.ingest_signal_reading,
+            device_id=clean_id,
+            rssi_dbm=rssi_val,
+            chip=chip,
+            source="http_web",
+            ip_address=ip,
+            node_name=nn,
+            firmware_version=fw,
+            ts=now_ts,
+        )
+        self.notify_device_activity(clean_id, kind="http_rssi", meta=sig)
+        return {
+            "online": True,
+            "rssi_dbm": rssi_val,
+            "ts": int(sig.get("ts") or now_ts),
+            "ip_address": ip,
+            "source": "http_web",
+            "path": matched_path,
+        }
+
     async def request_sensor_rssi(self, device_id: str, timeout_s: float = 4.5) -> dict[str, Any]:
         clean_id = str(device_id or "").strip()
         sensor = await asyncio.to_thread(self.storage.get_sensor, clean_id)
         if sensor is None:
             raise KeyError("Sensor not found.")
 
-        if self.mqtt_worker is None or not self.connected.get("MQTT_INGESTOR"):
+        mqtt_ready = self.mqtt_worker is not None and bool(self.connected.get("MQTT_INGESTOR"))
+        if not mqtt_ready:
+            http_res = await self._fetch_node_http_rssi(sensor, record_no_sensor_heartbeat=True)
+            if http_res and http_res.get("rssi_dbm") is not None:
+                return {
+                    "status": "ok",
+                    "immediate": True,
+                    "device_id": clean_id,
+                    "rssi_dbm": http_res["rssi_dbm"],
+                    "ts": http_res["ts"],
+                    "ip_address": http_res.get("ip_address"),
+                    "source": "http_web",
+                }
+            if http_res and http_res.get("online"):
+                ip = http_res.get("ip_address") or sensor.get("ip_address") or clean_id
+                return {
+                    "status": "http_online_no_signal",
+                    "immediate": False,
+                    "online": True,
+                    "device_id": clean_id,
+                    "ip_address": ip,
+                    "message": (
+                        f"{clean_id} is reachable on http://{ip}:80, but MQTT is disconnected and no HTTP "
+                        "/sensor/wifi_signal endpoint responded."
+                    ),
+                }
             return {
                 "status": "error",
                 "immediate": False,
                 "device_id": clean_id,
-                "message": "MQTT broker is disconnected; cannot send Wi-Fi signal request.",
+                "message": "MQTT broker is disconnected and node HTTP port 80 is unreachable.",
             }
 
         loop = asyncio.get_running_loop()
@@ -538,6 +695,17 @@ class SoilCoordinator:
                 if await self.mqtt_worker.publish_message(t_topic, t_payload, retain=False):
                     any_published = True
             if not any_published:
+                http_res = await self._fetch_node_http_rssi(sensor, record_no_sensor_heartbeat=True)
+                if http_res and http_res.get("rssi_dbm") is not None:
+                    return {
+                        "status": "ok",
+                        "immediate": True,
+                        "device_id": clean_id,
+                        "rssi_dbm": http_res["rssi_dbm"],
+                        "ts": http_res["ts"],
+                        "ip_address": http_res.get("ip_address"),
+                        "source": "http_web",
+                    }
                 return {
                     "status": "error",
                     "immediate": False,
@@ -560,6 +728,38 @@ class SoilCoordinator:
                 "source": reply.get("source", "on_demand"),
             }
         except asyncio.TimeoutError:
+            http_res = await self._fetch_node_http_rssi(sensor, record_no_sensor_heartbeat=True)
+            if http_res and http_res.get("rssi_dbm") is not None:
+                logging.info(
+                    "HTTP_FALLBACK_RSSI_REPLY device=%s ip=%s rssi_dbm=%s path=%s",
+                    clean_id,
+                    http_res.get("ip_address"),
+                    http_res["rssi_dbm"],
+                    http_res.get("path"),
+                )
+                return {
+                    "status": "ok",
+                    "immediate": True,
+                    "device_id": clean_id,
+                    "rssi_dbm": http_res["rssi_dbm"],
+                    "ts": http_res["ts"],
+                    "ip_address": http_res.get("ip_address"),
+                    "source": "http_web",
+                }
+            if http_res and http_res.get("online"):
+                ip = http_res.get("ip_address") or sensor.get("ip_address") or clean_id
+                return {
+                    "status": "http_online_no_signal",
+                    "immediate": False,
+                    "online": True,
+                    "device_id": clean_id,
+                    "ip_address": ip,
+                    "message": (
+                        f"{clean_id} is online at http://{ip}:80 (not sleeping), but did not answer "
+                        f"MQTT {req_topic} and has no HTTP /sensor/wifi_signal endpoint yet. "
+                        "Merge & flash the latest firmware template and verify MQTT secrets in secrets.yaml."
+                    ),
+                }
             sensors = await asyncio.to_thread(self.storage.list_sensors, True)
             matched = next((x for x in sensors if x["device_id"] == clean_id), None)
             last_contact = (
@@ -931,7 +1131,29 @@ class SoilCoordinator:
             raise KeyError("Sensor not found.")
         meta = self._build_sleep_meta(sensor, clean_id)
 
-        if self.mqtt_worker is None or not self.connected.get("MQTT_INGESTOR"):
+        mqtt_ready = self.mqtt_worker is not None and bool(self.connected.get("MQTT_INGESTOR"))
+        if not mqtt_ready:
+            http_res = await self._fetch_node_http_rssi(sensor, record_no_sensor_heartbeat=True)
+            if http_res and http_res.get("reading"):
+                return {
+                    "status": "ok",
+                    "immediate": True,
+                    "device_id": clean_id,
+                    "reading": http_res["reading"],
+                    "source": "http_web",
+                }
+            if http_res and http_res.get("online"):
+                ip = http_res.get("ip_address") or sensor.get("ip_address") or clean_id
+                return {
+                    "status": "http_online_no_mqtt",
+                    "immediate": False,
+                    "online": True,
+                    "device_id": clean_id,
+                    "ip_address": ip,
+                    "message": (
+                        f"{clean_id} is online at http://{ip}:80, but MQTT is disconnected so Read Now cannot stream a soil sample."
+                    ),
+                }
             return {
                 "status": "error",
                 "device_id": clean_id,
@@ -972,6 +1194,28 @@ class SoilCoordinator:
                 "reading": reply,
             }
         except asyncio.TimeoutError:
+            http_res = await self._fetch_node_http_rssi(sensor, record_no_sensor_heartbeat=True)
+            if http_res and http_res.get("reading"):
+                return {
+                    "status": "ok",
+                    "immediate": True,
+                    "device_id": clean_id,
+                    "reading": http_res["reading"],
+                    "source": "http_web",
+                }
+            if http_res and http_res.get("online"):
+                ip = http_res.get("ip_address") or sensor.get("ip_address") or clean_id
+                return {
+                    "status": "http_online_no_mqtt",
+                    "immediate": False,
+                    "online": True,
+                    "device_id": clean_id,
+                    "ip_address": ip,
+                    "message": (
+                        f"{clean_id} is online at http://{ip}:80 (not sleeping), but did not answer MQTT {req_topic}. "
+                        "Verify MQTT broker credentials in secrets.yaml and latest firmware flash."
+                    ),
+                }
             return {
                 "status": "sleeping",
                 "immediate": False,
