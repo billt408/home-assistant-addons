@@ -2054,6 +2054,7 @@
       var preEl = document.getElementById('flash-log-pre');
       var cancelBtn = document.getElementById('flash-cancel-job-btn');
       var buildBtn = document.getElementById('flash-build-flash-btn');
+      var step3BuildDdBtn = document.getElementById('flash-step3-build-dd-btn');
       var compileLocalBtn = document.getElementById('flash-compile-local-btn');
       var compileRemoteBtn = document.getElementById('flash-compile-remote-btn');
       var uploadBtn = document.getElementById('flash-upload-only-btn');
@@ -2066,12 +2067,13 @@
         var lines = job && Array.isArray(job.logs) ? job.logs : [];
         preEl.textContent = lines.length
           ? lines.join('\n')
-          : 'Ready. Review your target settings above, then choose Local Compile Only, Remote Compile Only, Upload Only, or Build & Flash.';
+          : 'Ready. Review your target settings above, then choose Build actions (Local/Remote Compile Only, Upload Only) or Build & Flash.';
         preEl.scrollTop = preEl.scrollHeight;
       }
       if (cancelBtn) cancelBtn.disabled = !running;
       var actionDisabled = running || flashState.busy || flashState.saveBusy || flashState.mergeBusy || flashState.cleanBusy || flashState.probeBusy || !flashState.esphomeAvailable;
       if (buildBtn) buildBtn.disabled = actionDisabled;
+      if (step3BuildDdBtn) step3BuildDdBtn.disabled = actionDisabled;
       if (compileLocalBtn) compileLocalBtn.disabled = actionDisabled;
       if (compileRemoteBtn) compileRemoteBtn.disabled = actionDisabled;
       if (uploadBtn) uploadBtn.disabled = actionDisabled;
@@ -4446,20 +4448,42 @@
           flashState.probeBusy ||
           !flashState.esphomeAvailable;
 
+        var hostSummaryText =
+          flashState.buildHost === 'remote'
+            ? String((flashState.remoteConfig && flashState.remoteConfig.host) || '').trim()
+              ? 'Remote SSH (' +
+                escapeHtml(
+                  (String(flashState.remoteConfig.username || '').trim() || 'ubuntu') +
+                    '@' +
+                    String(flashState.remoteConfig.host || '').trim() +
+                    ':' +
+                    (flashState.remoteConfig.port || 22)
+                ) +
+                ') · Multi-core compile, local flash'
+              : 'Remote Host (SSH) · Configure host/credentials in Step 2'
+            : 'Pi 4B (Local' +
+              (flashState.esphomeVersion ? ' · v' + escapeHtml(flashState.esphomeVersion) : '') +
+              ') · Single-core safe local ESPHome compile';
+
         stepContentHtml =
-          '<div class="subcard-slate" style="display:flex;flex-direction:column;gap:10px;font-size:12px;">' +
-          '  <div style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px;">' +
-          '    <div>' +
-          '      <span class="field-label">Build Host</span>' +
-          '      <div class="segmented-bar">' +
-          '        <button type="button" data-flash-build-host="local" class="seg-btn' +
+          '<div class="subcard-slate" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;font-size:12px;">' +
+          '  <div>' +
+          '    <div class="font-semibold text-slate-900">Build Host</div>' +
+          '    <div style="font-size:11px;color:#475569;">' +
+          hostSummaryText +
+          '</div>' +
+          '  </div>' +
+          '  <div class="segmented-bar">' +
+          '    <button type="button" data-flash-build-host="local" class="seg-btn' +
           (flashState.buildHost === 'local' ? ' active' : '') +
           '">Pi 4B (Local)</button>' +
-          '        <button type="button" data-flash-build-host="remote" class="seg-btn' +
+          '    <button type="button" data-flash-build-host="remote" class="seg-btn' +
           (flashState.buildHost === 'remote' ? ' active' : '') +
           '">Remote Host (SSH)</button>' +
-          '      </div>' +
-          '    </div>' +
+          '  </div>' +
+          '</div>' +
+          '<div class="subcard-slate" style="display:flex;flex-direction:column;gap:10px;font-size:12px;">' +
+          '  <div style="display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px;">' +
           '    <div>' +
           '      <span class="field-label">Local Upload Method</span>' +
           '      <div class="segmented-bar">' +
@@ -4510,20 +4534,26 @@
           '</div>' +
           '<div class="flash-actions-bar">' +
           '  <div class="flash-actions-group">' +
-          '    <button type="button" id="flash-compile-local-btn"' +
+          '    <div class="flash-action-dropdown">' +
+          '      <button type="button" id="flash-step3-build-dd-btn" data-flash-dd-toggle="step3_build" class="actions-dropdown-btn" aria-haspopup="menu" aria-expanded="false"' +
           (actionDisabled ? ' disabled' : '') +
-          ' class="btn-secondary">Local Compile Only</button>' +
-          '    <button type="button" id="flash-compile-remote-btn"' +
-          (actionDisabled ? ' disabled' : '') +
-          ' class="btn-secondary">Remote Compile Only</button>' +
-          '    <button type="button" id="flash-upload-only-btn"' +
-          (actionDisabled ? ' disabled' : '') +
-          ' class="btn-secondary">' +
-          escapeHtml(getFlashUploadOnlyActionLabel()) +
+          '><span>Build actions</span>' +
+          FLASH_CHEVRON_SVG +
           '</button>' +
-          '    <button type="button" id="flash-cancel-job-btn"' +
-          (!running ? ' disabled' : '') +
-          ' class="btn-rose-soft">Cancel Job</button>' +
+          '      <div class="actions-menu flash-action-menu flash-action-menu-left hidden" role="menu" aria-label="Build actions">' +
+          '        <button type="button" id="flash-compile-local-btn" class="actions-menu-item" role="menuitem"' +
+          (actionDisabled ? ' disabled' : '') +
+          '><span>Local Compile Only</span></button>' +
+          '        <button type="button" id="flash-compile-remote-btn" class="actions-menu-item" role="menuitem"' +
+          (actionDisabled ? ' disabled' : '') +
+          '><span>Remote Compile Only</span></button>' +
+          '        <button type="button" id="flash-upload-only-btn" class="actions-menu-item" role="menuitem"' +
+          (actionDisabled ? ' disabled' : '') +
+          '><span>' +
+          escapeHtml(getFlashUploadOnlyActionLabel()) +
+          '</span></button>' +
+          '      </div>' +
+          '    </div>' +
           '  </div>' +
           '  <div class="flash-actions-group">' +
           '    <button type="button" id="flash-build-flash-btn"' +
@@ -4531,6 +4561,9 @@
           ' class="btn-cyan">' +
           escapeHtml(getFlashPrimaryActionLabel()) +
           '</button>' +
+          '    <button type="button" id="flash-cancel-job-btn"' +
+          (!running ? ' disabled' : '') +
+          ' class="btn-rose-soft">Cancel Job</button>' +
           '  </div>' +
           '</div>' +
           '<div style="display:flex;flex-direction:column;gap:6px;">' +
@@ -4896,18 +4929,21 @@
       var compileLocalBtn = document.getElementById('flash-compile-local-btn');
       if (compileLocalBtn) {
         compileLocalBtn.addEventListener('click', function () {
+          closeAllFlashDropdowns();
           startFlashJob('compile_only', 'local');
         });
       }
       var compileRemoteBtn = document.getElementById('flash-compile-remote-btn');
       if (compileRemoteBtn) {
         compileRemoteBtn.addEventListener('click', function () {
+          closeAllFlashDropdowns();
           startFlashJob('compile_only', 'remote');
         });
       }
       var uploadOnlyBtn = document.getElementById('flash-upload-only-btn');
       if (uploadOnlyBtn) {
         uploadOnlyBtn.addEventListener('click', function () {
+          closeAllFlashDropdowns();
           startFlashJob('upload_only');
         });
       }

@@ -1151,6 +1151,11 @@ code, pre, .font-mono {
   bottom: calc(100% + 6px);
 }
 
+.actions-menu.flash-action-menu.flash-action-menu-left {
+  left: 0;
+  right: auto;
+}
+
 .flash-action-dropdown {
   position: relative;
   display: inline-block;

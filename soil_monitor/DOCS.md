@@ -83,7 +83,7 @@ bash sh/build_and_package.sh [rhel|windows|both]   # default: both
 ```
 
 - Verifies Python imports, plain `ui/` assets, and first-startup `parms.ini` + SQLite WAL DB creation inside an isolated `.build_venv_soil_monitor`.
-- Builds a non-root **RHEL 9.8 (`ubi9/ubi-minimal:9.8`)** Podman image (`yard-soil-monitor:<version>`, UID/GID `1001`, zero Node/npm) with `/opt/esphome-venv` and standalone `entrypoint.sh` supporting exit-code `75` graceful restarts.
+- Builds a non-root **RHEL 9.8 (`ubi9/ubi-minimal:9.8`)** Podman image (`yard-soil-monitor:<version>`, UID/GID `1001`, zero Node/npm) with `/opt/venv` for app dependencies, isolated `/opt/esphome-venv`, and standalone `entrypoint.sh` supporting exit-code `75` graceful restarts.
 - Emits `dist/soil_monitor/run_rhel.sh` (auto-attaching `/dev/ttyACM*` / `/dev/ttyUSB*`) and optionally `dist/soil_monitor/windows_package/yard-soil-monitor-<version>-windows-amd64.tar` + `run_windows.bat`.
 
 ### `ha_addon/soil_monitor/run.sh` — HA Add-on Container Entrypoint
