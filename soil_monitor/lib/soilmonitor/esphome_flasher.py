@@ -1332,7 +1332,16 @@ def analyze_yaml_template_status(
     chip: str = "",
     device_id: str = "",
 ) -> dict[str, Any]:
-    if not preset_id and _is_pure_camera_yaml(device_yaml):
+    stem = Path(str(filename or "").strip()).stem.lower()
+    node = extract_yaml_node_name(device_yaml, filename or "node.yaml").lower()
+    dev_l = str(device_id or "").strip().lower()
+    is_builtin_cam = (
+        preset_id == "esphome_camera"
+        or dev_l in ("esphome-camera", "esphome_camera")
+        or node in ("esphome-camera", "esphome_camera")
+        or stem in ("esphome-camera", "esphome_camera")
+    )
+    if not is_builtin_cam and _is_pure_camera_yaml(device_yaml):
         cam_reasons: list[str] = []
         if _has_esphome_i2c_pins_conflict(device_yaml):
             cam_reasons.append("esp32_camera i2c_pins incompatible with i2c block (switch to i2c_id)")
@@ -1359,10 +1368,11 @@ def analyze_yaml_template_status(
     saved_fw = extract_yaml_firmware_version(device_yaml)
     tpl_fw = extract_yaml_firmware_version(preset["content"]) or f"{_cfg.APP_VERSION}-r1"
     reasons: list[str] = []
-    if not saved_fw:
-        reasons.append("missing firmware_version substitution")
-    elif _is_fw_behind_package(saved_fw):
-        reasons.append(f"firmware_version {saved_fw} < packaged {tpl_fw}")
+    if "firmware_version" in preset["content"]:
+        if not saved_fw:
+            reasons.append("missing firmware_version substitution")
+        elif _is_fw_behind_package(saved_fw):
+            reasons.append(f"firmware_version {saved_fw} < packaged {tpl_fw}")
 
     yaml_l = str(device_yaml or "")
     for feat, marker in (
@@ -1371,6 +1381,7 @@ def analyze_yaml_template_status(
         ("restart button entity", "platform: restart"),
         ("MQTT log_topic stream", "log_topic:"),
         ("per-device Wi-Fi secrets", "_wifi_ssid"),
+        ("live camera controls (Brightness/Contrast/Saturation/Flip/Mirror)", "update_camera_parameters"),
     ):
         if marker in preset["content"] and marker not in yaml_l:
             reasons.append(f"missing {feat}")
@@ -1406,9 +1417,17 @@ def merge_yaml_with_latest_template(
         raise EspHomeValidationError("Saved Device YAML cannot be empty.")
     validate_yaml_text(raw_saved, label=filename or "device.yaml", require_mapping=True)
 
-    # Pure ESP32 camera configs are preserved verbatim while applying non-breaking ESPHome migrations
-    if not preset_id and _is_pure_camera_yaml(raw_saved):
-        inferred_cam = extract_yaml_node_name(raw_saved, filename or "camera-node.yaml")
+    # Pure custom ESP32 camera configs (excluding built-in esphome-camera preset) are preserved verbatim while applying non-breaking ESPHome migrations
+    inferred_cam = extract_yaml_node_name(raw_saved, filename or "camera-node.yaml")
+    stem_l = Path(str(filename or "").strip()).stem.lower()
+    dev_l = str(device_id or "").strip().lower()
+    is_builtin_cam = (
+        preset_id == "esphome_camera"
+        or dev_l in ("esphome-camera", "esphome_camera")
+        or inferred_cam.lower() in ("esphome-camera", "esphome_camera")
+        or stem_l in ("esphome-camera", "esphome_camera")
+    )
+    if not is_builtin_cam and _is_pure_camera_yaml(raw_saved):
         saved_cam_fw = extract_yaml_firmware_version(raw_saved)
         migrated_cam, i2c_notes = migrate_esphome_i2c_pins(raw_saved)
         migrated_cam, fw_notes = migrate_orphan_esp32_platform_version(migrated_cam)
@@ -1640,7 +1659,8 @@ def merge_yaml_with_latest_template(
     merged_yaml, i2c_notes = migrate_esphome_i2c_pins(merged_yaml)
     merged_yaml, fw_notes = migrate_orphan_esp32_platform_version(merged_yaml)
 
-    upgraded_items.append(f"firmware_version: {saved_fw or 'none'} -> {target_fw}")
+    if "firmware_version" in tpl_text:
+        upgraded_items.append(f"firmware_version: {saved_fw or 'none'} -> {target_fw}")
     upgraded_items.append(f"Template synced from {preset['label']}")
     upgraded_items.extend(i2c_notes)
     upgraded_items.extend(fw_notes)
@@ -3376,6 +3396,22 @@ esphome:
     board_build.flash_size: 8MB
   libraries:
     - EloquentEsp32cam
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          if (!std::isnan(id(cam_brightness).state)) {
+            id(xiao_cam).set_brightness((int) id(cam_brightness).state);
+          }
+          if (!std::isnan(id(cam_contrast).state)) {
+            id(xiao_cam).set_contrast((int) id(cam_contrast).state);
+          }
+          if (!std::isnan(id(cam_saturation).state)) {
+            id(xiao_cam).set_saturation((int) id(cam_saturation).state);
+          }
+          id(xiao_cam).set_vertical_flip(id(cam_vflip).state);
+          id(xiao_cam).set_horizontal_mirror(id(cam_hmirror).state);
+          id(xiao_cam).update_camera_parameters();
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -3443,6 +3479,7 @@ esp32_camera_web_server:
 
 # ESP32 Camera configuration (adjust pins for your camera module)
 esp32_camera:
+  id: xiao_cam
   name: "XIAO ESP32S3 Camera"
   external_clock:
     pin: GPIO10
@@ -3454,8 +3491,11 @@ esp32_camera:
   pixel_clock_pin: GPIO13
   resolution: 800x600
   jpeg_quality: 12
-  vertical_flip: true      # Flips the image upside-down
-  horizontal_mirror: true  # Mirrors the image left-right
+  brightness: 0             # -2 to 2 (adjustable live via Web UI :80 & HA)
+  contrast: 0               # -2 to 2 (adjustable live via Web UI :80 & HA)
+  saturation: 0             # -2 to 2 (adjustable live via Web UI :80 & HA)
+  vertical_flip: false      # Flips the image upside-down (toggle live via Web UI :80 & HA)
+  horizontal_mirror: false  # Mirrors the image left-right (toggle live via Web UI :80 & HA)
 
 #spi:
 #  clk_pin: 36
@@ -3562,7 +3602,54 @@ binary_sensor:
     on_release:
       - logger.log: "Simulated motion cleared on ESP32S3 Sense"
 
-# Define the built-in LED as a switch (adjust GPIO as needed)
+# Live camera image sliders exposed on Web UI (:80) and Home Assistant
+number:
+  - platform: template
+    name: "Camera Brightness"
+    id: cam_brightness
+    icon: "mdi:brightness-6"
+    min_value: -2
+    max_value: 2
+    step: 1
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+    set_action:
+      - lambda: |-
+          id(xiao_cam).set_brightness((int) x);
+          id(xiao_cam).update_camera_parameters();
+
+  - platform: template
+    name: "Camera Contrast"
+    id: cam_contrast
+    icon: "mdi:contrast-box"
+    min_value: -2
+    max_value: 2
+    step: 1
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+    set_action:
+      - lambda: |-
+          id(xiao_cam).set_contrast((int) x);
+          id(xiao_cam).update_camera_parameters();
+
+  - platform: template
+    name: "Camera Saturation"
+    id: cam_saturation
+    icon: "mdi:palette"
+    min_value: -2
+    max_value: 2
+    step: 1
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+    set_action:
+      - lambda: |-
+          id(xiao_cam).set_saturation((int) x);
+          id(xiao_cam).update_camera_parameters();
+
+# Define the built-in LED and live camera orientation toggles as switches
 switch:
   - platform: gpio
     pin: 21  # Change to your board's actual LED_BUILTIN GPIO if different
@@ -3570,6 +3657,36 @@ switch:
     name: "LED Builtin"
     restore_mode: ALWAYS_OFF
     inverted: true
+
+  - platform: template
+    name: "Camera Vertical Flip"
+    id: cam_vflip
+    icon: "mdi:flip-vertical"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_on_action:
+      - lambda: |-
+          id(xiao_cam).set_vertical_flip(true);
+          id(xiao_cam).update_camera_parameters();
+    turn_off_action:
+      - lambda: |-
+          id(xiao_cam).set_vertical_flip(false);
+          id(xiao_cam).update_camera_parameters();
+
+  - platform: template
+    name: "Camera Horizontal Mirror"
+    id: cam_hmirror
+    icon: "mdi:flip-horizontal"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_on_action:
+      - lambda: |-
+          id(xiao_cam).set_horizontal_mirror(true);
+          id(xiao_cam).update_camera_parameters();
+    turn_off_action:
+      - lambda: |-
+          id(xiao_cam).set_horizontal_mirror(false);
+          id(xiao_cam).update_camera_parameters();
 
   - platform: template
     name: "Trigger Simulated PIR"
