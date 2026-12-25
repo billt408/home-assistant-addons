@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Version: 0.1.108
+# Version: 0.1.124
 
 _soilnode_getlatest_main() {
 (
   set -uo pipefail
   trap 'echo "ERROR on line $LINENO (command: $BASH_COMMAND)" >&2' ERR
-  SCRIPT_VERSION="0.1.108"
+  SCRIPT_VERSION="0.1.124"
 
   _CALLER_WIN_USER="${WIN_USER:-}"
   _CALLER_WIN_HOST="${WIN_HOST:-}"

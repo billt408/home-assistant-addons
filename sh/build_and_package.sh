@@ -33,7 +33,7 @@ UI_DIR="${SRC_DIR}/ui"
 
 IMAGE_NAME="yard-soil-monitor"
 IMAGE_TAG="$(sed -nE "s/^version:[[:space:]]*[\"']?([^\"'# ]+).*/\1/p" "${CONFIG_YAML}" | head -n 1 || true)"
-IMAGE_TAG="${IMAGE_TAG:-0.1.108}"
+IMAGE_TAG="${IMAGE_TAG:-0.1.124}"
 
 BUILD_VENV="${PROJECT_ROOT}/.build_venv_soil_monitor"
 DIST_DIR="${PROJECT_ROOT}/dist/soil_monitor"
@@ -109,6 +109,8 @@ import pathlib
 import aiohttp
 import aiomqtt
 import paramiko
+import serial
+import yaml
 import lib.soilmonitor.config as cfg
 import lib.soilmonitor.storage as storage_mod
 import lib.soilmonitor.analytics as analytics_mod
@@ -181,7 +183,7 @@ mkdir -p "${DATA_DIR}"
 cd /home/soilmonitor/app
 
 while true; do
-    python3.12 main.py "$@"
+    /opt/venv/bin/python main.py "$@"
     EXIT_CODE=$?
     if [[ "${EXIT_CODE}" -eq 75 ]]; then
         echo "Graceful restart requested (exit 75). Relaunching in 1s..."
@@ -221,7 +223,9 @@ RUN mkdir -p /home/soilmonitor/app /data /data/esphome /data/.platformio && \
     chown -R soilmonitor:soilmonitor /home/soilmonitor /data
 
 COPY --chown=soilmonitor:soilmonitor ctx/requirements.txt ./requirements.txt
-RUN python3.12 -m pip install --no-cache-dir -r ./requirements.txt && \
+RUN python3.12 -m venv /opt/venv && \
+    /opt/venv/bin/pip install --no-cache-dir --upgrade pip wheel setuptools && \
+    /opt/venv/bin/pip install --no-cache-dir -r ./requirements.txt && \
     python3.12 -m venv /opt/esphome-venv && \
     /opt/esphome-venv/bin/pip install --no-cache-dir --upgrade pip wheel setuptools && \
     /opt/esphome-venv/bin/pip install --no-cache-dir "esphome>=2024.12.0" && \
@@ -244,7 +248,7 @@ ENV SOIL_PARMS_PATH=/data/parms.ini
 ENV SOIL_DB_PATH=/data/soil_monitor.db
 ENV PLATFORMIO_CORE_DIR=/data/.platformio
 ENV ESPHOME_DEFAULT_COMPILE_PROCESS_LIMIT=1
-ENV PATH="/opt/esphome-venv/bin:${PATH}"
+ENV PATH="/opt/venv/bin:/opt/esphome-venv/bin:${PATH}"
 
 EXPOSE 7124
 VOLUME ["/data"]
@@ -259,6 +263,7 @@ EOF
 echo "==> [6/7] Building Podman container image '${IMAGE_NAME}:${IMAGE_TAG}' (linux/amd64)..."
 cd "${DIST_DIR}"
 podman build --platform linux/amd64 -t "${IMAGE_NAME}:${IMAGE_TAG}" -t "${IMAGE_NAME}:latest" -f Containerfile "${DIST_DIR}"
+podman run --rm --entrypoint /opt/venv/bin/python "${IMAGE_NAME}:${IMAGE_TAG}" -c "import aiohttp, aiomqtt, paramiko, serial, yaml; from lib.soilmonitor.coordinator import SoilCoordinator; print('Container runtime deps OK')"
 
 cat <<EOF > "${DIST_DIR}/run_rhel.sh"
 #!/usr/bin/env bash
