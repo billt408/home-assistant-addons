@@ -3307,7 +3307,7 @@
         );
       }
       var st = deps.getState ? deps.getState() : null;
-      var baseVer = (st && st.app_version ? String(st.app_version) : '0.1.112') + '-r1';
+      var baseVer = (st && st.app_version ? String(st.app_version) : '0.1.113') + '-r1';
       if (/^substitutions:[ \t]*$/m.test(text)) {
         return text.replace(/^substitutions:[ \t]*$/m, 'substitutions:\n  firmware_version: "' + baseVer + '"');
       }
@@ -3409,6 +3409,7 @@
     }
 
     function buildFlashEnvBannerHtml() {
+      if (flashState.buildHost === 'remote') return '';
       if (!flashState.esphomeAvailable) {
         return '<div class="alert-box-rose">esphome CLI not found in runtime. Rebuild add-on image with Debian Bookworm + esphome package.</div>';
       }
@@ -3432,6 +3433,7 @@
             ')'
           : '';
       var disableAll = running || flashState.busy || flashState.cleanBusy;
+      var nothingToClean = buildBytes === 0 && pioBytes === 0;
       var confirmScope = flashState.confirmCleanScope;
       var confirmHtml = '';
       if (confirmScope) {
@@ -3441,12 +3443,12 @@
             : confirmScope === 'toolchains'
             ? 'Purge downloaded ESP32 compilers &amp; SDKs in <code>/data/.platformio</code> (' +
               escapeHtml(pioHuman) +
-              ')? Your node <code>*.yaml</code> and <code>secrets.yaml</code> stay untouched (Remote Host builds do not use local toolchains).'
+              ')? Your node <code>*.yaml</code> and <code>secrets.yaml</code> stay untouched.'
             : 'Clean local compiled build objects &amp; cached binaries in <code>/data/build</code> &amp; <code>/data/esphome/bins</code> (' +
               escapeHtml(buildHuman) +
               ')? Toolchains, node <code>*.yaml</code>, and <code>secrets.yaml</code> stay untouched.';
         confirmHtml =
-          '<div class="alert-box-amber" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;">' +
+          '<div class="alert-box-amber" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">' +
           '<span style="font-family:var(--font-sans);font-size:11px;">' +
           scopeDesc +
           '</span>' +
@@ -3463,36 +3465,50 @@
           '</div>';
       }
       return (
-        '<div class="subcard-slate" style="font-size:11px;">' +
-        '  <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">' +
-        '    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;">' +
-        '      <span>ESPHome CLI: <strong class="font-mono text-emerald-700">' +
+        '<div class="subcard-slate" style="display:flex;flex-direction:column;gap:10px;font-size:12px;border-color:#bae6fd;background:rgba(240,249,255,0.65);">' +
+        '  <div style="display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:8px;">' +
+        '    <div style="flex:1;min-width:240px;">' +
+        '      <div class="font-semibold text-slate-900">Local Build Host (Pi 4B · Home Assistant)</div>' +
+        '      <div style="font-size:11px;color:#475569;">Compiles directly on this Home Assistant host using <span class="font-mono">MAKEFLAGS=-j1</span> to prevent out-of-memory errors. Switch to <strong>Remote Host (SSH)</strong> above to compile on a faster PC or Linux host.</div>' +
+        '    </div>' +
+        '    <div class="flash-action-dropdown" style="flex-shrink:0;">' +
+        '      <button type="button" id="flash-local-actions-dd-btn" data-flash-dd-toggle="local_build" class="actions-dropdown-btn" aria-haspopup="menu" aria-expanded="false"' +
+        (disableAll || nothingToClean ? ' disabled' : '') +
+        '><span>' +
+        (flashState.cleanBusy ? 'Cleaning...' : 'Local build actions') +
+        '</span>' +
+        FLASH_CHEVRON_SVG +
+        '</button>' +
+        '      <div class="actions-menu flash-action-menu hidden" role="menu" aria-label="Local build actions">' +
+        '        <button type="button" data-flash-clean="build" class="actions-menu-item" role="menuitem"' +
+        (disableAll || buildBytes === 0 ? ' disabled' : '') +
+        '><span>Clean Build Cache (' + escapeHtml(buildHuman) + ')</span></button>' +
+        '        <button type="button" data-flash-clean="toolchains" class="actions-menu-item" role="menuitem"' +
+        (disableAll || pioBytes === 0 ? ' disabled' : '') +
+        '><span>Purge Toolchains (' + escapeHtml(pioHuman) + ')</span></button>' +
+        (buildBytes > 0 && pioBytes > 0
+          ? '        <div class="actions-menu-sep"></div>' +
+            '        <button type="button" data-flash-clean="all" class="actions-menu-item is-danger" role="menuitem"' +
+            (disableAll ? ' disabled' : '') +
+            '><span>Clean All</span></button>'
+          : '') +
+        '      </div>' +
+        '    </div>' +
+        '  </div>' +
+        '  <div style="padding:8px 10px;border-radius:4px;border:1px solid #cbd5e1;background:#ffffff;font-size:11px;display:flex;flex-wrap:wrap;align-items:center;gap:12px;">' +
+        '    <span>ESPHome CLI: <strong class="font-mono text-emerald-700">' +
         escapeHtml(flashState.esphomeVersion ? 'v' + flashState.esphomeVersion : 'Available') +
         '</strong></span>' +
-        '      <span class="text-slate-600">Build Cache: <strong class="font-mono text-slate-900">' +
+        '    <span class="text-slate-600">Build Cache: <strong class="font-mono text-slate-900">' +
         escapeHtml(buildHuman) +
         '</strong>' +
         nodeSummary +
         '</span>' +
-        '      <span class="text-slate-600">Toolchains (<span class="font-mono">' +
+        '    <span class="text-slate-600">Toolchains (<span class="font-mono">' +
         escapeHtml(flashState.platformioDir) +
         '</span>): <strong class="font-mono text-slate-900">' +
         escapeHtml(pioHuman) +
         '</strong></span>' +
-        '    </div>' +
-        '    <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">' +
-        '      <button type="button" data-flash-clean="build"' +
-        (disableAll || buildBytes === 0 ? ' disabled' : '') +
-        ' class="btn-secondary" style="padding:3px 9px;font-size:11px;">Clean Build Cache</button>' +
-        '      <button type="button" data-flash-clean="toolchains"' +
-        (disableAll || pioBytes === 0 ? ' disabled' : '') +
-        ' class="btn-secondary" style="padding:3px 9px;font-size:11px;">Purge Toolchains</button>' +
-        (buildBytes > 0 && pioBytes > 0
-          ? '      <button type="button" data-flash-clean="all"' +
-            (disableAll ? ' disabled' : '') +
-            ' class="btn-rose-soft" style="padding:3px 9px;font-size:11px;">Clean All</button>'
-          : '') +
-        '    </div>' +
         '  </div>' +
         confirmHtml +
         '</div>'
@@ -3502,8 +3518,10 @@
     function bindFlashCacheButtons() {
       var envWrap = document.getElementById('flash-env-banner-wrap');
       if (!envWrap) return;
+      bindFlashDropdownToggles(envWrap);
       envWrap.querySelectorAll('button[data-flash-clean]').forEach(function (btn) {
         btn.addEventListener('click', function () {
+          closeAllFlashDropdowns();
           flashState.confirmCleanScope = btn.getAttribute('data-flash-clean') || 'build';
           envWrap.innerHTML = buildFlashEnvBannerHtml();
           bindFlashCacheButtons();
@@ -3667,7 +3685,7 @@
       return (
         '<div class="subcard-slate" style="display:flex;flex-direction:column;gap:10px;font-size:12px;border-color:#bae6fd;background:rgba(240,249,255,0.65);">' +
         '  <div>' +
-        '    <div class="font-semibold text-slate-900">Remote Build Machine (SSH &amp; SFTP · TCP/22)</div>' +
+        '    <div class="font-semibold text-slate-900">Remote Build Host (SSH &amp; SFTP · TCP/22)</div>' +
         '    <div style="font-size:11px;color:#475569;">Bootstraps an isolated Python venv matched to ESPHome v' +
         escapeHtml(flashState.esphomeVersion || 'latest') +
         ', compiles multi-core using persistent remote PlatformIO/build caches, pulls back the compiled <code>.bin</code> over SFTP, and flashes locally via Pi 4B USB or Wi-Fi OTA.</div>' +
@@ -4132,14 +4150,9 @@
           '">Remote Host (SSH)</button>' +
           '  </div>' +
           '</div>' +
-          '<div id="flash-env-banner-wrap">' +
-          buildFlashEnvBannerHtml() +
-          '</div>' +
           (flashState.buildHost === 'remote'
             ? '<div id="flash-remote-card-wrap">' + buildRemoteConfigCardHtml(running) + '</div>'
-            : '<div class="subcard-slate" style="font-size:12px;color:#334155;">' +
-              '  <strong>Pi 4B Local Build Active.</strong> Firmware compiles directly on this Home Assistant host using <span class="font-mono">MAKEFLAGS=-j1</span> to prevent out-of-memory errors. Switch to <strong>Remote Host (SSH)</strong> above to configure credentials for a faster PC or Linux build host.' +
-              '</div>');
+            : '<div id="flash-env-banner-wrap">' + buildFlashEnvBannerHtml() + '</div>');
       } else {
         var otaCreds = extractOtaCredSummary(flashState.deviceYaml, flashState.secretsYaml);
         var otaCredDesc =
