@@ -796,6 +796,77 @@ class SoilStorage:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def _resolve_registered_sensor_locked(
+        self,
+        clean_id: str,
+        *,
+        node_name: Optional[str] = None,
+        ip_address: Optional[str] = None,
+    ) -> tuple[str, Optional[sqlite3.Row]]:
+        cid = str(clean_id or "").strip()
+        nn = str(node_name or "").strip()
+        ip = str(ip_address or "").strip()
+        if cid:
+            row = self._conn.execute(
+                "SELECT * FROM sensors WHERE device_id = ? LIMIT 1;",
+                (cid,),
+            ).fetchone()
+            if row is not None:
+                return str(row["device_id"]), row
+            row = self._conn.execute(
+                "SELECT * FROM sensors WHERE LOWER(device_id) = LOWER(?) ORDER BY active DESC, updated_ts DESC LIMIT 1;",
+                (cid,),
+            ).fetchone()
+            if row is not None:
+                return str(row["device_id"]), row
+
+        name_candidates: list[str] = []
+        for raw in (cid, nn):
+            val = str(raw or "").strip().lower()
+            if not val:
+                continue
+            for v in (val, val.replace("_", "-"), val.replace("-", "_")):
+                if v and v not in name_candidates:
+                    name_candidates.append(v)
+
+        for cand in name_candidates:
+            row = self._conn.execute(
+                """
+                SELECT * FROM sensors
+                WHERE LOWER(TRIM(COALESCE(node_name, ''))) = ?
+                ORDER BY active DESC, updated_ts DESC
+                LIMIT 1;
+                """,
+                (cand,),
+            ).fetchone()
+            if row is not None:
+                return str(row["device_id"]), row
+
+        if ip:
+            ip_rows = self._conn.execute(
+                "SELECT * FROM sensors WHERE TRIM(COALESCE(ip_address, '')) = ? AND active = 1;",
+                (ip,),
+            ).fetchall()
+            if len(ip_rows) == 1:
+                return str(ip_rows[0]["device_id"]), ip_rows[0]
+
+        return cid, None
+
+    def resolve_registered_device_id(
+        self,
+        candidate: str,
+        *,
+        node_name: Optional[str] = None,
+        ip_address: Optional[str] = None,
+    ) -> Optional[str]:
+        with self._lock:
+            resolved_id, row = self._resolve_registered_sensor_locked(
+                candidate,
+                node_name=node_name,
+                ip_address=ip_address,
+            )
+            return resolved_id if row is not None else None
+
     def ingest_reading(
         self,
         *,
@@ -818,7 +889,8 @@ class SoilStorage:
         topic: str = "",
         raw_payload: str = "",
     ) -> dict[str, Any]:
-        clean_id = str(device_id or "").strip()
+        orig_id = str(device_id or "").strip()
+        clean_id = orig_id
         eff_ts = int(ts) if ts and int(ts) > 1_600_000_000 else int(time.time())
         eff_bat_pct = clamp_battery_pct(battery_pct, battery_v)
         eff_temp_f, eff_temp_c = normalize_temperature_pair(temp_f, temp_c)
@@ -828,9 +900,14 @@ class SoilStorage:
         lvl_low = str(level or "").strip().lower()
         explicit_absent = (sensor_present is False) or (lvl_low in ("no_sensor", "no moisture sensor", "no_moisture_sensor", "missing", "unconnected"))
         with self._lock:
-            sensor = self._conn.execute(
-                "SELECT * FROM sensors WHERE device_id = ?", (clean_id,)
-            ).fetchone()
+            clean_id, sensor = self._resolve_registered_sensor_locked(
+                orig_id, node_name=eff_nn, ip_address=eff_ip
+            )
+            if sensor is not None and orig_id and orig_id.lower() != clean_id.lower():
+                self._conn.execute(
+                    "DELETE FROM discovered_unregistered WHERE LOWER(device_id) = LOWER(?);",
+                    (orig_id,),
+                )
             if sensor is None:
                 unreg_level = "no_sensor" if (explicit_absent or voltage is None or float(voltage) < 0.40) else level
                 self._conn.execute(
@@ -1017,7 +1094,8 @@ class SoilStorage:
         topic: str = "",
         raw_payload: str = "",
     ) -> dict[str, Any]:
-        clean_id = str(device_id or "").strip()
+        orig_id = str(device_id or "").strip()
+        clean_id = orig_id
         eff_ts = int(ts) if ts and int(ts) > 1_600_000_000 else int(time.time())
         eff_bat_pct = clamp_battery_pct(battery_pct, battery_v)
         eff_ip = str(ip_address).strip()[:64] if ip_address and str(ip_address).strip() else None
@@ -1026,9 +1104,14 @@ class SoilStorage:
         if eff_bat_pct is None and battery_v is None and eff_ip is None and eff_nn is None and eff_fw is None:
             return {"registered": False, "device_id": clean_id, "ts": eff_ts, "recorded": False}
         with self._lock:
-            sensor = self._conn.execute(
-                "SELECT * FROM sensors WHERE device_id = ?", (clean_id,)
-            ).fetchone()
+            clean_id, sensor = self._resolve_registered_sensor_locked(
+                orig_id, node_name=eff_nn, ip_address=eff_ip
+            )
+            if sensor is not None and orig_id and orig_id.lower() != clean_id.lower():
+                self._conn.execute(
+                    "DELETE FROM discovered_unregistered WHERE LOWER(device_id) = LOWER(?);",
+                    (orig_id,),
+                )
             if sensor is None:
                 self._conn.execute(
                     """
@@ -1123,7 +1206,8 @@ class SoilStorage:
         topic: str = "",
         raw_payload: str = "",
     ) -> dict[str, Any]:
-        clean_id = str(device_id or "").strip()
+        orig_id = str(device_id or "").strip()
+        clean_id = orig_id
         eff_ts = int(ts) if ts and int(ts) > 1_600_000_000 else int(time.time())
         eff_ip = str(ip_address).strip()[:64] if ip_address and str(ip_address).strip() else None
         eff_nn = str(node_name).strip()[:120] if node_name and str(node_name).strip() else None
@@ -1132,9 +1216,14 @@ class SoilStorage:
             return {"registered": False, "device_id": clean_id, "ts": eff_ts, "recorded": False}
         eff_rssi = int(rssi_dbm) if rssi_dbm is not None else None
         with self._lock:
-            sensor = self._conn.execute(
-                "SELECT * FROM sensors WHERE device_id = ?", (clean_id,)
-            ).fetchone()
+            clean_id, sensor = self._resolve_registered_sensor_locked(
+                orig_id, node_name=eff_nn, ip_address=eff_ip
+            )
+            if sensor is not None and orig_id and orig_id.lower() != clean_id.lower():
+                self._conn.execute(
+                    "DELETE FROM discovered_unregistered WHERE LOWER(device_id) = LOWER(?);",
+                    (orig_id,),
+                )
             if sensor is None:
                 self._conn.execute(
                     """
@@ -1220,7 +1309,8 @@ class SoilStorage:
         topic: str = "",
         raw_payload: str = "",
     ) -> dict[str, Any]:
-        clean_id = str(device_id or "").strip()
+        orig_id = str(device_id or "").strip()
+        clean_id = orig_id
         eff_ts = int(ts) if ts and int(ts) > 1_600_000_000 else int(time.time())
         eff_temp_f, eff_temp_c = normalize_temperature_pair(temp_f, temp_c)
         eff_ip = str(ip_address).strip()[:64] if ip_address and str(ip_address).strip() else None
@@ -1230,9 +1320,14 @@ class SoilStorage:
             return {"registered": False, "device_id": clean_id, "ts": eff_ts, "recorded": False}
         eff_rssi = int(rssi_dbm) if rssi_dbm is not None else None
         with self._lock:
-            sensor = self._conn.execute(
-                "SELECT * FROM sensors WHERE device_id = ?", (clean_id,)
-            ).fetchone()
+            clean_id, sensor = self._resolve_registered_sensor_locked(
+                orig_id, node_name=eff_nn, ip_address=eff_ip
+            )
+            if sensor is not None and orig_id and orig_id.lower() != clean_id.lower():
+                self._conn.execute(
+                    "DELETE FROM discovered_unregistered WHERE LOWER(device_id) = LOWER(?);",
+                    (orig_id,),
+                )
             if sensor is None:
                 self._conn.execute(
                     """

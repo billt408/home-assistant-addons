@@ -2071,6 +2071,10 @@
         preEl.scrollTop = preEl.scrollHeight;
       }
       if (cancelBtn) cancelBtn.disabled = !running;
+      var closeModalBtn = document.getElementById('flash-close-btn');
+      if (closeModalBtn) {
+        closeModalBtn.textContent = job && job.status === 'ok' ? 'Close' : 'Cancel';
+      }
       var actionDisabled = running || flashState.busy || flashState.saveBusy || flashState.mergeBusy || flashState.cleanBusy || flashState.probeBusy || !flashState.esphomeAvailable;
       if (buildBtn) buildBtn.disabled = actionDisabled;
       if (step3BuildDdBtn) step3BuildDdBtn.disabled = actionDisabled;
@@ -4608,7 +4612,9 @@
         '      <button type="button" id="flash-next-btn"' +
         (step >= 3 ? ' disabled' : '') +
         ' class="btn-cyan">Next</button>' +
-        '      <button type="button" id="flash-close-btn" class="btn-secondary">Cancel</button>' +
+        '      <button type="button" id="flash-close-btn" class="btn-secondary">' +
+        (flashState.activeJob && flashState.activeJob.status === 'ok' ? 'Close' : 'Cancel') +
+        '</button>' +
         '    </div>' +
         '  </div>' +
         '</div>';

@@ -392,12 +392,14 @@ class MqttIngestorWorker:
                                 payload_str = message.payload.decode("utf-8", errors="replace")
                                 if topic_kind == "debug":
                                     if topic_dev:
-                                        self.coordinator.record_device_debug_log(topic_dev, payload_str)
+                                        target_dev = await self.coordinator.resolve_mqtt_device_id(topic_dev)
+                                        self.coordinator.record_device_debug_log(target_dev, payload_str)
                                     continue
                                 if topic_kind == "status":
                                     if topic_dev:
+                                        target_dev = await self.coordinator.resolve_mqtt_device_id(topic_dev)
                                         self.coordinator.notify_device_activity(
-                                            topic_dev,
+                                            target_dev,
                                             kind="status",
                                             meta={"status": payload_str[:120]},
                                         )

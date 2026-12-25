@@ -1382,6 +1382,8 @@ def analyze_yaml_template_status(
         ("MQTT log_topic stream", "log_topic:"),
         ("per-device Wi-Fi secrets", "_wifi_ssid"),
         ("live camera controls (Brightness/Contrast/Saturation/Flip/Mirror)", "update_camera_parameters"),
+        ("Wi-Fi signal & telemetry heartbeat", "wifi_rssi_dbm"),
+        ("on-demand RSSI Check handler", "/rssi_request"),
     ):
         if marker in preset["content"] and marker not in yaml_l:
             reasons.append(f"missing {feat}")
@@ -3716,26 +3718,80 @@ text:
             format: "New message: %s"
             args: ["x.c_str()"]
 
-# MQTT client to talk to your broker
+button:
+  - platform: restart
+    name: "esphome-camera Restart"
+    id: node_restart_btn
+    icon: "mdi:restart"
+
+  - platform: template
+    name: "esphome-camera Refresh WiFi Signal"
+    id: refresh_wifi_signal_btn
+    icon: "mdi:wifi-sync"
+    on_press:
+      - component.update: wifi_rssi_dbm
+      - delay: 50ms
+      - if:
+          condition:
+            and:
+              - mqtt.connected:
+              - lambda: 'return !isnan(id(wifi_rssi_dbm).state);'
+          then:
+            - mqtt.publish_json:
+                topic: "__MQTT_PREFIX__/esphome-camera/signal"
+                payload: |-
+                  root["device_id"] = App.get_name().c_str();
+                  root["node_name"] = App.get_name().c_str();
+                  root["chip"] = "XIAO ESP32-S3";
+                  root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
+                  if (id(wifi_ip_addr).has_state()) {
+                    root["ip_address"] = id(wifi_ip_addr).state;
+                  }
+                  root["source"] = "button";
+
+# MQTT client to talk to your broker and report heartbeat/RSSI telemetry
 mqtt:
   broker: !secret mqtt_broker
   port: !secret mqtt_port
   username: !secret mqtt_username
   password: !secret mqtt_password
+  log_topic: "__MQTT_PREFIX__/esphome-camera/debug"
   discovery: false   # optional, keep HA API as your main integration
-#  on_message:
-#    - topic: __MQTT_PREFIX__/#
-#      then:
-#        - logger.log:
-#            format: "MQTT __MQTT_PREFIX__/# : %s"
-#            args: ["x.c_str()"]
-#    - topic: __MQTT_PREFIX__/esphome-camera/sleep_control
-#      payload: 'DISABLE_SLEEP'
-#      then:
-#        - deep_sleep.prevent: deep_sleep_cam
-#        - logger.log: "Deep sleep prevented based on MQTT control message"
+  on_message:
+    - topic: "__MQTT_PREFIX__/esphome-camera/read_now"
+      then:
+        - component.update: wifi_rssi_dbm
+    - topic: "__MQTT_PREFIX__/esphome-camera/restart"
+      then:
+        - logger.log: "MQTT: restart command received on esphome-camera"
+        - delay: 250ms
+        - button.press: node_restart_btn
+    - topic: "__MQTT_PREFIX__/esphome-camera/rssi_request"
+      then:
+        - component.update: wifi_rssi_dbm
+        - delay: 50ms
+        - if:
+            condition:
+              lambda: 'return !isnan(id(wifi_rssi_dbm).state);'
+            then:
+              - mqtt.publish_json:
+                  topic: "__MQTT_PREFIX__/esphome-camera/signal"
+                  payload: |-
+                    root["device_id"] = App.get_name().c_str();
+                    root["node_name"] = App.get_name().c_str();
+                    root["chip"] = "XIAO ESP32-S3";
+                    root["rssi_dbm"] = (int) round(id(wifi_rssi_dbm).state);
+                    if (id(wifi_ip_addr).has_state()) {
+                      root["ip_address"] = id(wifi_ip_addr).state;
+                    }
+                    root["source"] = "on_demand";
 
 text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "esphome-camera IP Address"
+      id: wifi_ip_addr
+
   - platform: mqtt_subscribe
     name: "Device1 Motion Message"
     id: device1_motion_msg
@@ -3752,6 +3808,33 @@ text_sensor:
         - delay: 10s
         - lambda: |-
             id(display_message).clear();
+
+sensor:
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    id: wifi_rssi_dbm
+    update_interval: 30s
+    on_value:
+      - if:
+          condition:
+            and:
+              - mqtt.connected:
+              - lambda: 'return !isnan(x);'
+          then:
+            - mqtt.publish_json:
+                topic: "__MQTT_PREFIX__/esphome-camera/moisture"
+                payload: |-
+                  root["device_id"] = App.get_name().c_str();
+                  root["node_name"] = App.get_name().c_str();
+                  root["chip"] = "XIAO ESP32-S3";
+                  root["sensor_present"] = false;
+                  root["diag_reason"] = "camera_node";
+                  root["level"] = "no_sensor";
+                  root["source"] = "esphome";
+                  root["rssi_dbm"] = (int) round(x);
+                  if (id(wifi_ip_addr).has_state()) {
+                    root["ip_address"] = id(wifi_ip_addr).state;
+                  }
 """.replace("__MQTT_PREFIX__", prefix)
 
     return [

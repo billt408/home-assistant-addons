@@ -494,6 +494,21 @@ class SoilCoordinator:
             "unregistered": unregistered,
         }
 
+    @staticmethod
+    def _mqtt_target_ids(sensor: dict[str, Any], clean_id: str) -> list[str]:
+        targets = [clean_id]
+        nn = str(sensor.get("node_name") or "").strip()
+        if nn and nn.lower() != clean_id.lower() and nn not in targets:
+            targets.append(nn)
+        return targets
+
+    async def resolve_mqtt_device_id(self, candidate: str) -> str:
+        clean = str(candidate or "").strip()
+        if not clean:
+            return ""
+        resolved = await asyncio.to_thread(self.storage.resolve_registered_device_id, clean)
+        return resolved or clean
+
     async def request_sensor_rssi(self, device_id: str, timeout_s: float = 4.5) -> dict[str, Any]:
         clean_id = str(device_id or "").strip()
         sensor = await asyncio.to_thread(self.storage.get_sensor, clean_id)
@@ -511,13 +526,18 @@ class SoilCoordinator:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._rssi_waiters.setdefault(clean_id, []).append(fut)
+        targets = self._mqtt_target_ids(sensor, clean_id)
         req_topic = f"{_cfg.MQTT_TOPIC_PREFIX}/{clean_id}/rssi_request"
-        req_payload = json.dumps(
-            {"device_id": clean_id, "command": "rssi_request", "ts": int(time.time())}
-        )
         try:
-            published = await self.mqtt_worker.publish_message(req_topic, req_payload, retain=False)
-            if not published:
+            any_published = False
+            for t_id in targets:
+                t_topic = f"{_cfg.MQTT_TOPIC_PREFIX}/{t_id}/rssi_request"
+                t_payload = json.dumps(
+                    {"device_id": t_id, "command": "rssi_request", "ts": int(time.time())}
+                )
+                if await self.mqtt_worker.publish_message(t_topic, t_payload, retain=False):
+                    any_published = True
+            if not any_published:
                 return {
                     "status": "error",
                     "immediate": False,
@@ -922,11 +942,16 @@ class SoilCoordinator:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
         self._reading_waiters.setdefault(clean_id, []).append(fut)
+        targets = self._mqtt_target_ids(sensor, clean_id)
         req_topic = f"{_cfg.MQTT_TOPIC_PREFIX}/{clean_id}/read_now"
-        req_payload = json.dumps({"device_id": clean_id, "command": "read_now", "ts": int(time.time())})
         try:
-            published = await self.mqtt_worker.publish_message(req_topic, req_payload, retain=False)
-            if not published:
+            any_published = False
+            for t_id in targets:
+                t_topic = f"{_cfg.MQTT_TOPIC_PREFIX}/{t_id}/read_now"
+                t_payload = json.dumps({"device_id": t_id, "command": "read_now", "ts": int(time.time())})
+                if await self.mqtt_worker.publish_message(t_topic, t_payload, retain=False):
+                    any_published = True
+            if not any_published:
                 return {
                     "status": "error",
                     "device_id": clean_id,
@@ -995,15 +1020,18 @@ class SoilCoordinator:
         # Fallback: non-retained MQTT restart only if the node is actively awake right now
         probe = await self.probe_sensor_online(clean_id)
         if probe["online"] and self.mqtt_worker is not None and self.connected.get("MQTT_INGESTOR"):
-            topic = f"{_cfg.MQTT_TOPIC_PREFIX}/{clean_id}/restart"
-            ok = await self.mqtt_worker.publish_message(topic, "ON", retain=False)
-            if ok:
-                logging.info("DEVICE_RESTART_MQTT device=%s topic=%s", clean_id, topic)
+            sent_topics: list[str] = []
+            for t_id in self._mqtt_target_ids(sensor, clean_id):
+                topic = f"{_cfg.MQTT_TOPIC_PREFIX}/{t_id}/restart"
+                if await self.mqtt_worker.publish_message(topic, "ON", retain=False):
+                    sent_topics.append(topic)
+            if sent_topics:
+                logging.info("DEVICE_RESTART_MQTT device=%s topics=%s", clean_id, ",".join(sent_topics))
                 return {
                     "status": "ok",
                     "via": "mqtt",
                     "device_id": clean_id,
-                    "message": f"Restart command sent to {clean_id} via MQTT ({topic}).",
+                    "message": f"Restart command sent to {clean_id} via MQTT ({', '.join(sent_topics)}).",
                 }
 
         return {
