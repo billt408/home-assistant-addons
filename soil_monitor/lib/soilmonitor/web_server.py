@@ -116,6 +116,7 @@ class SoilWebServer:
         app.router.add_get("/api/esphome/jobs/{job_id}", self.handle_esphome_get_job)
         app.router.add_post("/api/esphome/jobs/{job_id}/cancel", self.handle_esphome_cancel_job)
         app.router.add_post("/api/esphome/probe-target", self.handle_esphome_probe_target)
+        app.router.add_post("/api/esphome/verify-ota", self.handle_esphome_verify_ota)
         app.router.add_post("/api/esphome/cache/clean", self.handle_esphome_clean_cache)
         app.router.add_get("/api/docs", self.handle_docs)
         app.router.add_post("/api/restart", self.handle_restart)
@@ -1050,6 +1051,37 @@ class SoilWebServer:
             return web.json_response(res)
         except Exception as exc:
             logging.warning("ESPHOME_PROBE_TARGET_WARN target=%s detail=%s", target_device, exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
+
+    async def handle_esphome_verify_ota(self, request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Expected JSON object.")
+        except Exception as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        raw_pw = payload.get("password")
+        candidate_pw = str(raw_pw) if raw_pw is not None else None
+        try:
+            res = await asyncio.to_thread(
+                self.flasher.verify_ota_credentials,
+                target_device=str(payload.get("target_device") or ""),
+                device_yaml=str(payload.get("device_yaml") or ""),
+                filename=str(payload.get("filename") or ""),
+                candidate_password=candidate_pw,
+            )
+            logging.info(
+                "ESPHOME_OTA_VERIFY target=%s key=%s status=%s saved=%s",
+                res.get("target_device"),
+                res.get("secret_key"),
+                res.get("status"),
+                bool(res.get("saved_to_secrets")),
+            )
+            return web.json_response(res)
+        except EspHomeValidationError as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        except Exception as exc:
+            logging.warning("ESPHOME_OTA_VERIFY_WARN detail=%s", exc)
             return web.json_response({"status": "error", "message": str(exc)}, status=500)
 
     async def handle_esphome_clean_cache(self, request: web.Request) -> web.Response:

@@ -7,6 +7,7 @@ import base64
 from collections import deque
 from dataclasses import dataclass, field
 import difflib
+import hashlib
 import io
 import json
 import logging
@@ -446,7 +447,8 @@ def _default_secrets_template() -> str:
     mqtt_pw = (_cfg.MQTT_PASSWORD or "").replace('"', '\\"')
     return (
         "# Persistent ESPHome secrets.yaml stored at /data/esphome/secrets.yaml\n"
-        "# Sensitive values are masked with <REDACTED> in the UI editor and preserved automatically.\n\n"
+        "# Sensitive values are masked with <REDACTED> in the UI editor and preserved automatically.\n"
+        "# Each node uses <device>_wifi_ssid, <device>_wifi_password, <device>_api_key, and <device>_ota_password.\n\n"
         'wifi_ssid: "YOUR_WIFI_SSID"\n'
         'wifi_password: ""\n\n'
         f'mqtt_broker: "{broker}"\n'
@@ -612,6 +614,12 @@ def auto_seed_missing_secrets(secrets_text: str, device_yaml_text: str) -> tuple
             gen_val = base64.b64encode(os.urandom(32)).decode("ascii")
         elif kl.endswith("_ota_password") or kl == "ota_password":
             gen_val = secrets.token_hex(12)
+        elif kl.endswith("_wifi_ssid"):
+            fallback_ssid = (present.get("wifi_ssid") or "").strip()
+            gen_val = fallback_ssid if (fallback_ssid and fallback_ssid != "YOUR_WIFI_SSID") else "YOUR_WIFI_SSID"
+        elif kl.endswith("_wifi_password"):
+            fallback_wpw = present.get("wifi_password") or ""
+            gen_val = fallback_wpw.replace('"', '\\"')
         elif kl.endswith("_ap_password") or kl == "ap_password":
             gen_val = secrets.token_urlsafe(12)
         elif kl == "webserver_username" and key not in present:
@@ -681,7 +689,11 @@ def read_redacted_secrets() -> dict[str, Any]:
         raw_text = path.read_text(encoding="utf-8-sig")
     redacted, count = redact_secrets_yaml_text(raw_text)
     keys = _parse_secret_keys_present(raw_text)
-    missing_wifi = [k for k in ("wifi_ssid", "wifi_password") if not keys.get(k) or keys.get(k) == "YOUR_WIFI_SSID"]
+    per_dev_wifi = sorted(k for k in keys if k.endswith("_wifi_ssid") or k.endswith("_wifi_password"))
+    if per_dev_wifi:
+        missing_wifi = [k for k in per_dev_wifi if not keys.get(k) or keys.get(k) == "YOUR_WIFI_SSID"]
+    else:
+        missing_wifi = [k for k in ("wifi_ssid", "wifi_password") if not keys.get(k) or keys.get(k) == "YOUR_WIFI_SSID"]
     return {
         "path": str(path),
         "content": redacted,
@@ -695,6 +707,67 @@ def save_secrets_yaml(edited_text: str) -> dict[str, Any]:
     with _SECRETS_LOCK:
         existing = path.read_text(encoding="utf-8-sig") if path.exists() else ""
         merged = merge_redacted_secrets_yaml_text(edited_text, existing)
+        validate_yaml_text(merged, label="secrets.yaml", require_mapping=True)
+        _atomic_write(path, merged, mode=0o600)
+    return read_redacted_secrets()
+
+
+def extract_yaml_ota_secret_info(device_yaml: str, filename: str = "") -> dict[str, str]:
+    """Return {mode: 'secret'|'inline'|'none', secret_key: str, inline_password: str}."""
+    node_name = extract_yaml_node_name(device_yaml, filename or "node.yaml") or "node"
+    sec_key = re.sub(r"[^a-zA-Z0-9_]", "_", node_name).strip("_") or "node"
+    default_key = f"{sec_key}_ota_password"
+    m = re.search(
+        r"^ota:\s*(?:\n[ \t]+[^\n]*)*?\n[ \t]+password:\s*([^\n#]+)",
+        str(device_yaml or "").replace("\r\n", "\n"),
+        re.MULTILINE,
+    )
+    if not m:
+        return {"mode": "none", "secret_key": default_key, "inline_password": ""}
+    raw_ref = m.group(1).strip()
+    sec_m = re.match(r"^!secret\s+([A-Za-z0-9_.-]+)", raw_ref)
+    if sec_m:
+        return {"mode": "secret", "secret_key": sec_m.group(1).strip(), "inline_password": ""}
+    return {"mode": "inline", "secret_key": default_key, "inline_password": _unquote_yaml_scalar(raw_ref)}
+
+
+def read_raw_secret_value(secret_key: str) -> str:
+    """Server-side only: return unmasked value for secret_key from secrets.yaml."""
+    clean_key = str(secret_key or "").strip()
+    if not clean_key:
+        return ""
+    path = ensure_secrets_file()
+    with _SECRETS_LOCK:
+        raw_text = path.read_text(encoding="utf-8-sig") if path.exists() else ""
+    keys = _parse_secret_keys_present(raw_text)
+    return str(keys.get(clean_key, "") or "")
+
+
+def update_single_secret_in_file(secret_key: str, new_value: str) -> dict[str, Any]:
+    """Server-side only: atomically update or append one key in /data/esphome/secrets.yaml."""
+    clean_key = str(secret_key or "").strip()
+    if not clean_key or not re.fullmatch(r"[A-Za-z0-9_.-]+", clean_key):
+        raise EspHomeValidationError("Invalid secrets.yaml key name.")
+    escaped_val = str(new_value or "").replace("\\", "\\\\").replace('"', '\\"')
+    path = ensure_secrets_file()
+    with _SECRETS_LOCK:
+        existing = path.read_text(encoding="utf-8-sig") if path.exists() else ""
+        lines = existing.splitlines(keepends=True)
+        out_lines: list[str] = []
+        replaced = False
+        for line in lines:
+            m = _YAML_KV_RE.match(line.rstrip("\r\n"))
+            if not replaced and m and not m.group(1) and m.group(2) == clean_key:
+                nl = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "\n")
+                out_lines.append(f'{clean_key}: "{escaped_val}"{nl}')
+                replaced = True
+            else:
+                out_lines.append(line)
+        if not replaced:
+            if out_lines and not out_lines[-1].endswith("\n"):
+                out_lines[-1] += "\n"
+            out_lines.append(f'{clean_key}: "{escaped_val}"\n')
+        merged = "".join(out_lines)
         validate_yaml_text(merged, label="secrets.yaml", require_mapping=True)
         _atomic_write(path, merged, mode=0o600)
     return read_redacted_secrets()
@@ -1208,6 +1281,7 @@ def analyze_yaml_template_status(
         ("MQTT restart handler", "/restart"),
         ("restart button entity", "platform: restart"),
         ("MQTT log_topic stream", "log_topic:"),
+        ("per-device Wi-Fi secrets", "_wifi_ssid"),
     ):
         if marker in preset["content"] and marker not in yaml_l:
             reasons.append(f"missing {feat}")
@@ -1348,7 +1422,8 @@ def merge_yaml_with_latest_template(
     if kept_sub_summary:
         preserved_items.append("substitutions (" + ", ".join(kept_sub_summary) + ")")
 
-    # 2) Extract saved !secret references for api & ota + optional wifi overrides
+    # 2) Extract saved !secret references for api, ota & per-device wifi overrides
+    node_sec_key = re.sub(r"[^a-zA-Z0-9_]", "_", (inferred_node or "moisture4")).strip("_") or "moisture4"
     api_secret_m = re.search(
         r"^api:\s*(?:\n[ \t]+[^\n]*)*?\n[ \t]+key:\s*(!secret\s+[A-Za-z0-9_.-]+)",
         raw_saved,
@@ -1359,14 +1434,17 @@ def merge_yaml_with_latest_template(
         raw_saved,
         re.MULTILINE,
     )
+    saved_wifi_blk = saved_map.get("wifi", "")
+    saved_wifi_ssid_m = re.search(r"^  ssid:\s*(!secret\s+[A-Za-z0-9_.-]+)", saved_wifi_blk, re.MULTILINE)
+    saved_wifi_pw_m = re.search(r"^  password:\s*(!secret\s+[A-Za-z0-9_.-]+)", saved_wifi_blk, re.MULTILINE)
     saved_ap_pw_m = re.search(
         r"^  ap:\s*\n(?:    [^\n]*\n)*?    password:\s*(\"[^\"]+\"|'[^']+'|[^#\n]+)",
-        saved_map.get("wifi", ""),
+        saved_wifi_blk,
         re.MULTILINE,
     )
-    saved_manual_ip = _extract_subblock_text(saved_map.get("wifi", ""), "manual_ip")
-    saved_use_addr_m = re.search(r"^  use_address:\s*([^\n#]+)", saved_map.get("wifi", ""), re.MULTILINE)
-    saved_domain_m = re.search(r"^  domain:\s*([^\n#]+)", saved_map.get("wifi", ""), re.MULTILINE)
+    saved_manual_ip = _extract_subblock_text(saved_wifi_blk, "manual_ip")
+    saved_use_addr_m = re.search(r"^  use_address:\s*([^\n#]+)", saved_wifi_blk, re.MULTILINE)
+    saved_domain_m = re.search(r"^  domain:\s*([^\n#]+)", saved_wifi_blk, re.MULTILINE)
 
     # Preserve leading header comment from template (first comment line)
     header_comments: list[str] = []
@@ -1383,18 +1461,47 @@ def merge_yaml_with_latest_template(
     for k, blk in tpl_blocks:
         if k == "substitutions":
             out_blocks.append("".join(merged_subs_lines) + "\n")
-        elif k == "api" and api_secret_m:
-            saved_api_ref = api_secret_m.group(1).strip()
+        elif k == "api":
+            saved_api_ref = api_secret_m.group(1).strip() if api_secret_m else f"!secret {node_sec_key}_api_key"
             new_blk = re.sub(r"!secret\s+[A-Za-z0-9_.-]+", saved_api_ref, blk, count=1)
             out_blocks.append(new_blk)
-            preserved_items.append(f"api key ({saved_api_ref})")
-        elif k == "ota" and ota_secret_m:
-            saved_ota_ref = ota_secret_m.group(1).strip()
+            if api_secret_m:
+                preserved_items.append(f"api key ({saved_api_ref})")
+        elif k == "ota":
+            saved_ota_ref = ota_secret_m.group(1).strip() if ota_secret_m else f"!secret {node_sec_key}_ota_password"
             new_blk = re.sub(r"!secret\s+[A-Za-z0-9_.-]+", saved_ota_ref, blk, count=1)
             out_blocks.append(new_blk)
-            preserved_items.append(f"ota password ({saved_ota_ref})")
+            if ota_secret_m:
+                preserved_items.append(f"ota password ({saved_ota_ref})")
         elif k == "wifi":
             new_blk = blk
+            target_ssid_ref = f"!secret {node_sec_key}_wifi_ssid"
+            if saved_wifi_ssid_m:
+                s_ref = saved_wifi_ssid_m.group(1).strip()
+                s_key = s_ref.split(None, 1)[-1]
+                if s_key != "wifi_ssid":
+                    target_ssid_ref = s_ref
+                    preserved_items.append(f"wifi ssid ({s_ref})")
+            new_blk = re.sub(
+                r"(^  ssid:\s*)([^\n]+)",
+                lambda m: m.group(1) + target_ssid_ref,
+                new_blk,
+                count=1,
+                flags=re.MULTILINE,
+            )
+            target_wpw_ref = f"!secret {node_sec_key}_wifi_password"
+            if saved_wifi_pw_m:
+                p_ref = saved_wifi_pw_m.group(1).strip()
+                p_key = p_ref.split(None, 1)[-1]
+                if p_key != "wifi_password":
+                    target_wpw_ref = p_ref
+            new_blk = re.sub(
+                r"(^  password:\s*)([^\n]+)",
+                lambda m: m.group(1) + target_wpw_ref,
+                new_blk,
+                count=1,
+                flags=re.MULTILINE,
+            )
             if saved_ap_pw_m:
                 ap_pw_raw = saved_ap_pw_m.group(1).strip()
                 if ap_pw_raw and "<FALLBACK" not in ap_pw_raw:
@@ -1748,6 +1855,183 @@ def _probe_esphome_http_title(host: str, timeout_s: float = 1.8) -> tuple[str, s
     return "", ""
 
 
+_OTA_PROBE_HELPER_SCRIPT = r"""
+import io, json, socket, sys
+import esphome.espota2 as e2
+
+cfg = json.loads(sys.stdin.read())
+host = str(cfg["host"])
+port = int(cfg.get("port") or 3232)
+pw = str(cfg.get("password") or "")
+to = float(cfg.get("timeout_s") or 3.5)
+
+REQ_MD5 = getattr(e2, "RESPONSE_REQUEST_AUTH", 0x01)
+REQ_SHA = getattr(e2, "RESPONSE_REQUEST_SHA256_AUTH", 0x02)
+AUTH_OK = getattr(e2, "RESPONSE_AUTH_OK", 0x41)
+HDR_OK = getattr(e2, "RESPONSE_HEADER_OK", 0x40)
+
+
+class _AuthDone(Exception):
+    pass
+
+
+class _ProbeSock:
+    def __init__(self, raw):
+        self._s = raw
+        self.rx_count = 0
+        self.saw_challenge = False
+        self.nonce_remaining = 0
+        self.auth_ok = False
+
+    def __getattr__(self, name):
+        return getattr(self._s, name)
+
+    def sendall(self, data):
+        if self.auth_ok:
+            raise _AuthDone()
+        return self._s.sendall(data)
+
+    def send(self, data, *args):
+        if self.auth_ok:
+            raise _AuthDone()
+        return self._s.send(data, *args)
+
+    def recv(self, n, *args):
+        chunk = self._s.recv(n, *args)
+        if not chunk:
+            return chunk
+        for b in chunk:
+            self.rx_count += 1
+            if self.rx_count <= 2:
+                continue
+            if self.nonce_remaining > 0:
+                self.nonce_remaining -= 1
+                continue
+            if not self.saw_challenge and b == HDR_OK:
+                continue
+            if not self.saw_challenge and b == REQ_MD5:
+                self.saw_challenge = True
+                self.nonce_remaining = 32
+                continue
+            if not self.saw_challenge and b == REQ_SHA:
+                self.saw_challenge = True
+                self.nonce_remaining = 64
+                continue
+            if b == AUTH_OK:
+                self.auth_ok = True
+        return chunk
+
+
+try:
+    raw = socket.create_connection((host, port), timeout=to)
+except Exception as exc:
+    print(json.dumps({"reachable": False, "ok": False, "auth_required": True, "reason": str(exc)}))
+    sys.exit(0)
+
+raw.settimeout(to)
+ps = _ProbeSock(raw)
+try:
+    e2.perform_ota(ps, pw, io.BytesIO(b"\x00" * 16), "probe.bin")
+    print(json.dumps({"reachable": True, "ok": bool(ps.auth_ok), "auth_required": bool(ps.saw_challenge)}))
+except _AuthDone:
+    print(json.dumps({"reachable": True, "ok": True, "auth_required": bool(ps.saw_challenge)}))
+except Exception as exc:
+    msg = str(exc)
+    low = msg.lower()
+    is_auth_err = ("auth" in low or "password" in low or "invalid" in low)
+    print(json.dumps({
+        "reachable": True,
+        "ok": False,
+        "auth_required": True,
+        "reason": "Authentication invalid" if is_auth_err else msg,
+    }))
+finally:
+    try:
+        raw.close()
+    except Exception:
+        pass
+"""
+
+
+def _probe_esphome_ota_auth(
+    host: str,
+    password: str,
+    *,
+    port: int = 3232,
+    esphome_bin: Optional[str] = None,
+    timeout_s: float = 3.5,
+) -> dict[str, Any]:
+    """Perform safe TCP/3232 ESPHome OTA auth handshake without transmitting firmware."""
+    venv_py: Optional[Path] = None
+    if esphome_bin:
+        cand = Path(esphome_bin).parent / "python"
+        if cand.is_file() and os.access(cand, os.X_OK):
+            venv_py = cand
+    if venv_py is None:
+        fixed_py = Path("/opt/esphome-venv/bin/python")
+        if fixed_py.is_file() and os.access(fixed_py, os.X_OK):
+            venv_py = fixed_py
+
+    if venv_py is not None:
+        try:
+            proc = subprocess.run(
+                [str(venv_py), "-c", _OTA_PROBE_HELPER_SCRIPT],
+                input=json.dumps({"host": host, "port": port, "password": password, "timeout_s": timeout_s}),
+                capture_output=True,
+                text=True,
+                timeout=max(5.0, timeout_s + 3.0),
+            )
+            out_lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+            if out_lines:
+                parsed = json.loads(out_lines[-1])
+                if isinstance(parsed, dict) and "reachable" in parsed:
+                    return parsed
+        except Exception as exc:
+            logging.debug("OTA_VENV_PROBE_FALLBACK detail=%s", exc)
+
+    # Pure-Python ESPHome OTA v2 auth handshake fallback
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s) as sock:
+            sock.settimeout(timeout_s)
+            sock.sendall(b"\x6c\x26\xf7\x5c\x45\x03")
+
+            def _recv_exact(n: int) -> bytes:
+                buf = b""
+                while len(buf) < n:
+                    chunk = sock.recv(n - len(buf))
+                    if not chunk:
+                        raise EOFError("Connection closed during OTA handshake")
+                    buf += chunk
+                return buf
+
+            hdr = _recv_exact(2)
+            if hdr[0] != 0x00:
+                return {"reachable": True, "ok": False, "auth_required": True, "reason": f"Unexpected OTA header byte 0x{hdr[0]:02x}"}
+            nxt = _recv_exact(1)[0]
+            if nxt == 0x40:  # RESPONSE_HEADER_OK
+                nxt = _recv_exact(1)[0]
+            if nxt == 0x41:  # RESPONSE_AUTH_OK (no password on device)
+                return {"reachable": True, "ok": True, "auth_required": False}
+            if nxt in (0x01, 0x02):
+                is_sha = nxt == 0x02
+                nonce_len = 64 if is_sha else 32
+                nonce = _recv_exact(nonce_len).decode("ascii", errors="ignore")
+                cnonce = secrets.token_hex(32 if is_sha else 16)
+                sock.sendall(cnonce.encode("ascii"))
+                h = hashlib.sha256() if is_sha else hashlib.md5()
+                h.update(password.encode("utf-8"))
+                h.update(nonce.encode("utf-8"))
+                h.update(cnonce.encode("utf-8"))
+                sock.sendall(h.hexdigest().encode("ascii"))
+                resp = _recv_exact(1)[0]
+                if resp == 0x41:
+                    return {"reachable": True, "ok": True, "auth_required": True}
+                return {"reachable": True, "ok": False, "auth_required": True, "reason": "Authentication invalid"}
+            return {"reachable": True, "ok": False, "auth_required": True, "reason": f"Unexpected OTA auth byte 0x{nxt:02x}"}
+    except Exception as exc:
+        return {"reachable": False, "ok": False, "auth_required": True, "reason": str(exc)}
+
+
 def probe_ota_target_identity(
     target_host: str,
     known_sensors: Optional[list[dict[str, Any]]] = None,
@@ -2089,6 +2373,8 @@ def get_device_yaml_for_node(device_id: str, chip: str = "") -> dict[str, Any]:
             .replace("device_name: c3-moisture4", f"device_name: {clean_id.replace('_', '-')}")
             .replace("!secret c3_moisture4_api_key", f"!secret {sec_key}_api_key")
             .replace("!secret c3_moisture4_ota_password", f"!secret {sec_key}_ota_password")
+            .replace("!secret c3_moisture4_wifi_ssid", f"!secret {sec_key}_wifi_ssid")
+            .replace("!secret c3_moisture4_wifi_password", f"!secret {sec_key}_wifi_password")
         )
     else:
         preset = presets["moisture_s3"]
@@ -2098,6 +2384,8 @@ def get_device_yaml_for_node(device_id: str, chip: str = "") -> dict[str, Any]:
             .replace("device_name: moisture4", f"device_name: {clean_id.replace('_', '-')}")
             .replace("!secret moisture4_api_key", f"!secret {sec_key}_api_key")
             .replace("!secret moisture4_ota_password", f"!secret {sec_key}_ota_password")
+            .replace("!secret moisture4_wifi_ssid", f"!secret {sec_key}_wifi_ssid")
+            .replace("!secret moisture4_wifi_password", f"!secret {sec_key}_wifi_password")
         )
 
     safe_fname = f"{clean_id.replace(' ', '_')}.yaml"
@@ -2210,8 +2498,8 @@ ota:
     password: !secret moisture4_ota_password
 
 wifi:
-  ssid: !secret wifi_ssid
-  password: !secret wifi_password
+  ssid: !secret moisture4_wifi_ssid
+  password: !secret moisture4_wifi_password
   ap:
     ssid: "${{device_name}} Fallback Hotspot"
     password: "CRzHPuZroO4P"
@@ -2507,8 +2795,8 @@ ota:
     password: !secret c3_moisture4_ota_password
 
 wifi:
-  ssid: !secret wifi_ssid
-  password: !secret wifi_password
+  ssid: !secret c3_moisture4_wifi_ssid
+  password: !secret c3_moisture4_wifi_password
   ap:
     ssid: "${{device_name}} Fallback Hotspot"
     password: "CRzHPuZroO4P"
@@ -2755,8 +3043,8 @@ ota:
     password: !secret device1_ota_password
 
 wifi:
-  ssid: !secret wifi_ssid
-  password: !secret wifi_password
+  ssid: !secret device1_wifi_ssid
+  password: !secret device1_wifi_password
   ap:
     ssid: "${{device_name}} Fallback Hotspot"
     password: "CRzHPuZroO4P"
@@ -3025,8 +3313,8 @@ ota:
     password: !secret esph-camera_ota_password
 
 wifi:
-  ssid: !secret wifi_ssid
-  password: !secret wifi_password
+  ssid: !secret esph-camera_wifi_ssid
+  password: !secret esph-camera_wifi_password
 
   # Enable fallback hotspot (captive portal) in case wifi connection fails
   ap:
@@ -3725,6 +4013,152 @@ class EspHomeFlasherManager:
             except Exception:
                 pass
         return True
+
+    def verify_ota_credentials(
+        self,
+        *,
+        target_device: str,
+        device_yaml: str,
+        filename: str = "",
+        candidate_password: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Verify OTA password on target TCP/3232 without modifying flash or saving secrets until contact succeeds."""
+        host = str(target_device or "").strip()
+        if not host or host.startswith("/dev/") or not _TARGET_RE.match(host) or any(c in host for c in ("/", ":", " ")):
+            raise EspHomeValidationError("Enter a valid OTA hostname or IP address (e.g. device1.local or 192.168.0.231).")
+
+        ota_info = extract_yaml_ota_secret_info(device_yaml, filename)
+        secret_key = ota_info["secret_key"]
+        mode = ota_info["mode"]
+        using_candidate = candidate_password is not None
+
+        if using_candidate:
+            test_pw = str(candidate_password or "")
+            if not test_pw:
+                raise EspHomeValidationError("Enter an OTA password to test before updating secrets.yaml.")
+        else:
+            if mode == "inline":
+                test_pw = ota_info["inline_password"]
+            else:
+                test_pw = read_raw_secret_value(secret_key)
+                if not test_pw:
+                    # Probe whether the device demands auth at all; never guess/save anything.
+                    probe_open = _probe_esphome_ota_auth(
+                        host, "", esphome_bin=self.find_esphome_bin(), timeout_s=3.2
+                    )
+                    if probe_open.get("reachable") and not probe_open.get("auth_required"):
+                        return {
+                            "target_device": host,
+                            "secret_key": secret_key,
+                            "mode": mode,
+                            "ok": True,
+                            "auth_required": False,
+                            "status": "verified",
+                            "show_input": False,
+                            "saved_to_secrets": False,
+                            "message": f"Connected to {host}:3232 (open OTA — no password required on device; {secret_key} not set yet).",
+                        }
+                    if not probe_open.get("reachable"):
+                        return {
+                            "target_device": host,
+                            "secret_key": secret_key,
+                            "mode": mode,
+                            "ok": False,
+                            "auth_required": True,
+                            "status": "unreachable",
+                            "show_input": False,
+                            "saved_to_secrets": False,
+                            "message": f"Could not reach {host}:3232 ({probe_open.get('reason') or 'device may be asleep or offline'}). {secret_key} is not set in secrets.yaml yet.",
+                        }
+                    return {
+                        "target_device": host,
+                        "secret_key": secret_key,
+                        "mode": mode,
+                        "ok": False,
+                        "auth_required": True,
+                        "status": "missing",
+                        "show_input": True,
+                        "saved_to_secrets": False,
+                        "message": f"{secret_key} is not set in secrets.yaml yet. Enter the device's current OTA password to verify contact before saving.",
+                    }
+
+        result = _probe_esphome_ota_auth(
+            host, test_pw, esphome_bin=self.find_esphome_bin(), timeout_s=3.5
+        )
+        if not result.get("reachable"):
+            return {
+                "target_device": host,
+                "secret_key": secret_key,
+                "mode": mode,
+                "ok": False,
+                "auth_required": bool(result.get("auth_required", True)),
+                "status": "unreachable",
+                "show_input": using_candidate,
+                "saved_to_secrets": False,
+                "message": f"Could not connect to {host}:3232 ({result.get('reason') or 'offline or sleeping'}). secrets.yaml was not modified.",
+            }
+
+        if result.get("ok"):
+            auth_req = bool(result.get("auth_required", True))
+            if using_candidate:
+                if not auth_req:
+                    return {
+                        "target_device": host,
+                        "secret_key": secret_key,
+                        "mode": mode,
+                        "ok": True,
+                        "auth_required": False,
+                        "status": "verified",
+                        "show_input": False,
+                        "saved_to_secrets": False,
+                        "message": f"Device {host}:3232 responded with open OTA (no password enforced on device), so secrets.yaml was left unchanged.",
+                    }
+                updated_secrets = update_single_secret_in_file(secret_key, test_pw)
+                return {
+                    "target_device": host,
+                    "secret_key": secret_key,
+                    "mode": mode,
+                    "ok": True,
+                    "auth_required": True,
+                    "status": "verified",
+                    "show_input": False,
+                    "saved_to_secrets": True,
+                    "secrets": updated_secrets,
+                    "message": f"Validated OTA password against {host} and updated {secret_key} in secrets.yaml.",
+                }
+            src_label = "inline YAML password" if mode == "inline" else f"existing {secret_key} in secrets.yaml"
+            msg = (
+                f"Verified: {src_label} matched {host}."
+                if auth_req
+                else f"Connected to {host}:3232 (device currently accepts OTA without password; {src_label} configured)."
+            )
+            return {
+                "target_device": host,
+                "secret_key": secret_key,
+                "mode": mode,
+                "ok": True,
+                "auth_required": auth_req,
+                "status": "verified",
+                "show_input": False,
+                "saved_to_secrets": False,
+                "message": msg,
+            }
+
+        return {
+            "target_device": host,
+            "secret_key": secret_key,
+            "mode": mode,
+            "ok": False,
+            "auth_required": True,
+            "status": "invalid",
+            "show_input": True,
+            "saved_to_secrets": False,
+            "message": (
+                f"Provided OTA password was rejected by {host} — secrets.yaml was NOT changed."
+                if using_candidate
+                else f"Existing OTA password ({secret_key}) in secrets.yaml was rejected by {host}. Enter the device's current OTA password below to validate before updating secrets.yaml."
+            ),
+        }
 
     def save_device_yaml(
         self,

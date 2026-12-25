@@ -172,6 +172,19 @@
       probeBusy: false,
       targetProbe: null,
       pendingRenameConfirm: null,
+      otaAuth: {
+        busy: false,
+        target: '',
+        status: '',
+        ok: false,
+        authRequired: true,
+        showInput: false,
+        savedToSecrets: false,
+        secretKey: '',
+        message: '',
+        candidatePassword: '',
+        showPassText: false,
+      },
       errorMsg: '',
       activeJob: null,
       pollTimer: null,
@@ -2566,6 +2579,7 @@
         if (preset.content.indexOf('/restart') !== -1 && curYaml.indexOf('/restart') === -1) missingHandlers.push('restart');
         if (preset.content.indexOf('platform: restart') !== -1 && curYaml.indexOf('platform: restart') === -1) missingHandlers.push('restart button');
         if (preset.content.indexOf('sleep_checker') !== -1 && curYaml.indexOf('sleep_checker') === -1) missingHandlers.push('sleep_checker');
+        if (preset.content.indexOf('_wifi_ssid') !== -1 && /^[ \t]+ssid:\s*!secret\s+wifi_ssid\b/m.test(curYaml)) missingHandlers.push('per-device wifi secrets');
       }
       if (hasI2cConflict) {
         missingHandlers.push('i2c_id compatibility');
@@ -2642,20 +2656,29 @@
           '</pre>';
       }
 
+      var mergeBtnHtml = meta.updateAvailable
+        ? '<button type="button" id="flash-merge-template-btn" class="btn-amber" style="padding:3px 9px;font-size:11px;"' +
+          disabledAttr +
+          '>' +
+          (flashState.mergeBusy ? 'Merging...' : 'Merge Latest Template') +
+          '</button>'
+        : '';
+      var diffBtnHtml =
+        flashState.mergeReport && flashState.mergeReport.changed
+          ? '<button type="button" id="flash-toggle-diff-btn" class="btn-secondary" style="padding:3px 9px;font-size:11px;">' +
+            (flashState.showMergeDiff ? 'Hide Diff' : 'View Diff') +
+            '</button>'
+          : '';
+      var actionsHtml =
+        mergeBtnHtml || diffBtnHtml
+          ? '    <div class="merge-banner-actions">' + mergeBtnHtml + diffBtnHtml + '</div>'
+          : '';
+
       return (
         '<div class="' + boxClass + '">' +
         '  <div class="merge-banner-row">' +
         '    <div class="merge-banner-text">' + statusText + '</div>' +
-        '    <div class="merge-banner-actions">' +
-        '      <button type="button" id="flash-merge-template-btn" class="' + (meta.updateAvailable ? 'btn-amber' : 'btn-secondary') + '" style="padding:3px 9px;font-size:11px;"' + disabledAttr + '>' +
-        (flashState.mergeBusy ? 'Merging...' : 'Merge Latest Template') +
-        '</button>' +
-        (flashState.mergeReport && flashState.mergeReport.changed
-          ? '<button type="button" id="flash-toggle-diff-btn" class="btn-secondary" style="padding:3px 9px;font-size:11px;">' +
-            (flashState.showMergeDiff ? 'Hide Diff' : 'View Diff') +
-            '</button>'
-          : '') +
-        '    </div>' +
+        actionsHtml +
         '  </div>' +
         diffHtml +
         '</div>'
@@ -2705,6 +2728,7 @@
           flashState.missingWifi = Array.isArray(json.secrets.missing_wifi) ? json.secrets.missing_wifi : [];
         }
         flashState.selectedTemplateKey = 'saved:' + flashState.filename;
+        flashState.showMergeDiff = false;
         deps.notify('ok', 'Saved /data/esphome/' + flashState.filename + (json.firmware_version ? ' (' + json.firmware_version + ')' : ''));
       } catch (err) {
         flashState.errorMsg = err && err.message ? err.message : 'Save Device YAML failed';
@@ -2775,6 +2799,9 @@
             ? json.secrets.missing_wifi
             : [];
         }
+        flashState.otaAuth.target = '';
+        flashState.otaAuth.status = '';
+        flashState.otaAuth.message = '';
         deps.notify('ok', 'Saved /data/esphome/secrets.yaml');
       } catch (err) {
         flashState.errorMsg = err && err.message ? err.message : 'Save secrets.yaml failed';
@@ -3277,11 +3304,11 @@
           '$1' + clean + '$3'
         );
         updated = updated.replace(
-          new RegExp('(!secret\\s+)' + oldSafe.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(_api_key|_ota_password)', 'g'),
+          new RegExp('(!secret\\s+)' + oldSafe.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(_api_key|_ota_password|_wifi_ssid|_wifi_password)', 'g'),
           '$1' + newSafe + '$2'
         );
         updated = updated.replace(
-          new RegExp('(!secret\\s+)' + oldNode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(_api_key|_ota_password)', 'g'),
+          new RegExp('(!secret\\s+)' + oldNode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(_api_key|_ota_password|_wifi_ssid|_wifi_password)', 'g'),
           '$1' + newSafe + '$2'
         );
       }
@@ -3307,7 +3334,7 @@
         );
       }
       var st = deps.getState ? deps.getState() : null;
-      var baseVer = (st && st.app_version ? String(st.app_version) : '0.1.113') + '-r1';
+      var baseVer = (st && st.app_version ? String(st.app_version) : '0.1.115') + '-r1';
       if (/^substitutions:[ \t]*$/m.test(text)) {
         return text.replace(/^substitutions:[ \t]*$/m, 'substitutions:\n  firmware_version: "' + baseVer + '"');
       }
@@ -3907,6 +3934,238 @@
       };
     }
 
+    function buildFlashOtaAuthSectionHtml(running) {
+      var otaCreds = extractOtaCredSummary(flashState.deviceYaml, flashState.secretsYaml);
+      var target = String(flashState.otaTarget || '').trim();
+      var oa = flashState.otaAuth || {};
+      var activeCheckMatches = !!(oa.status && oa.target && oa.target === target);
+
+      var otaCredDesc =
+        otaCreds.mode === 'secret'
+          ? 'Key <strong class="font-mono">' +
+            escapeHtml(otaCreds.key) +
+            '</strong> · ' +
+            (otaCreds.configured
+              ? '<span class="text-emerald-700 font-semibold">Configured in secrets.yaml' +
+                (otaCreds.masked ? ' (&lt;REDACTED&gt;)' : '') +
+                '</span>'
+              : '<span class="text-amber-700 font-semibold">Not yet in secrets.yaml (' +
+                (flashState.autoFillSecrets ? 'will auto-seed on save' : 'add below or in Step 1') +
+                ')</span>')
+          : '<span class="font-mono">' + escapeHtml(otaCreds.key) + '</span>';
+
+      var checkBtnDisabled = running || oa.busy || !target ? ' disabled' : '';
+      var headerBtns =
+        '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
+        '  <button type="button" id="flash-check-ota-btn" class="btn-secondary" style="padding:3px 9px;font-size:11px;"' +
+        checkBtnDisabled +
+        '>' +
+        (oa.busy ? 'Checking OTA...' : 'Check OTA Password') +
+        '</button>' +
+        (oa.status === 'verified' || oa.status === 'unreachable' || oa.showInput
+          ? '  <button type="button" id="flash-toggle-ota-input-btn" class="btn-secondary" style="padding:3px 9px;font-size:11px;"' +
+            (running || oa.busy ? ' disabled' : '') +
+            '>' +
+            (oa.showInput ? 'Hide Input' : 'Enter OTA Password') +
+            '</button>'
+          : '') +
+        '</div>';
+
+      var statusBannerHtml = '';
+      if (oa.busy) {
+        statusBannerHtml =
+          '<div style="padding:6px 10px;border-radius:6px;border:1px solid #cbd5e1;background:#ffffff;color:#334155;font-size:11px;">' +
+          'Checking existing OTA password for <span class="font-mono font-semibold">' +
+          escapeHtml((oa.secretKey || otaCreds.key || 'device')) +
+          '</span> against <span class="font-mono">' +
+          escapeHtml(target) +
+          ':3232</span>...' +
+          '</div>';
+      } else if (activeCheckMatches) {
+        if (oa.status === 'verified' && oa.ok) {
+          statusBannerHtml =
+            '<div style="padding:6px 10px;border-radius:6px;border:1px solid #6ee7b7;background:#ecfdf5;color:#065f46;font-size:11.5px;">' +
+            '<strong>OTA Auth Verified:</strong> ' +
+            escapeHtml(oa.message) +
+            '</div>';
+        } else if (oa.status === 'invalid' || oa.status === 'missing') {
+          statusBannerHtml =
+            '<div style="padding:7px 10px;border-radius:6px;border:1px solid #fcd34d;background:#fffbeb;color:#92400e;font-size:11.5px;">' +
+            '<strong>OTA Password Required:</strong> ' +
+            escapeHtml(oa.message) +
+            '</div>';
+        } else if (oa.status === 'unreachable') {
+          statusBannerHtml =
+            '<div style="padding:6px 10px;border-radius:6px;border:1px solid #cbd5e1;background:#f8fafc;color:#475569;font-size:11px;">' +
+            escapeHtml(oa.message) +
+            '</div>';
+        }
+      }
+
+      var inputFormHtml = '';
+      if (oa.showInput) {
+        var pwType = oa.showPassText ? 'text' : 'password';
+        var keyHint = otaCreds.mode === 'secret' ? otaCreds.key : (oa.secretKey || 'ota_password');
+        inputFormHtml =
+          '<div style="display:flex;flex-direction:column;gap:6px;padding:8px 10px;border-radius:6px;border:1px solid #bae6fd;background:#f0f9ff;">' +
+          '  <div style="font-size:11px;color:#0c4a6e;">' +
+          '    <strong>Enter OTA Password</strong> (target key: <span class="font-mono">' +
+          escapeHtml(keyHint) +
+          '</span>) — <span style="opacity:0.9;">secrets.yaml is NOT updated until contact with ' +
+          escapeHtml(target || 'the device') +
+          ' succeeds.</span>' +
+          '  </div>' +
+          '  <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">' +
+          '    <input id="flash-ota-candidate-pw" type="' +
+          pwType +
+          '" autocomplete="off" spellcheck="false" value="' +
+          escapeHtml(oa.candidatePassword || '') +
+          '" placeholder="Current OTA password running on device" class="field-input font-mono" style="flex:1;min-width:200px;" />' +
+          '    <button type="button" id="flash-ota-pw-eye-btn" class="btn-secondary" style="padding:5px 9px;font-size:11px;">' +
+          (oa.showPassText ? 'Hide' : 'Show') +
+          '</button>' +
+          '    <button type="button" id="flash-ota-validate-save-btn" class="btn-cyan" style="padding:5px 12px;font-size:11px;"' +
+          (running || oa.busy || !target || !String(oa.candidatePassword || '') ? ' disabled' : '') +
+          '>' +
+          (oa.busy ? 'Validating...' : 'Validate &amp; Save to secrets.yaml') +
+          '</button>' +
+          '  </div>' +
+          '</div>';
+      }
+
+      return (
+        '<div style="width:100%;display:flex;flex-direction:column;gap:8px;padding-top:8px;border-top:1px dashed #cbd5e1;font-size:11px;color:#334155;">' +
+        '  <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">' +
+        '    <div>Local Wi-Fi OTA Credentials: ' +
+        otaCredDesc +
+        '</div>' +
+        headerBtns +
+        '  </div>' +
+        statusBannerHtml +
+        inputFormHtml +
+        '</div>'
+      );
+    }
+
+    function updateFlashOtaAuthOnly() {
+      var wrap = document.getElementById('flash-ota-auth-wrap');
+      if (!wrap) return;
+      var running = !!(flashState.activeJob && flashState.activeJob.status === 'running');
+      wrap.innerHTML = buildFlashOtaAuthSectionHtml(running);
+      bindFlashOtaAuthEvents();
+    }
+
+    function bindFlashOtaAuthEvents() {
+      var checkBtn = document.getElementById('flash-check-ota-btn');
+      if (checkBtn) {
+        checkBtn.addEventListener('click', function () {
+          verifyOtaCredentials(false, null);
+        });
+      }
+      var toggleBtn = document.getElementById('flash-toggle-ota-input-btn');
+      if (toggleBtn) {
+        toggleBtn.addEventListener('click', function () {
+          flashState.otaAuth.showInput = !flashState.otaAuth.showInput;
+          updateFlashOtaAuthOnly();
+        });
+      }
+      var pwIn = document.getElementById('flash-ota-candidate-pw');
+      if (pwIn) {
+        pwIn.addEventListener('input', function () {
+          flashState.otaAuth.candidatePassword = pwIn.value;
+          var saveBtn = document.getElementById('flash-ota-validate-save-btn');
+          if (saveBtn) {
+            var running = !!(flashState.activeJob && flashState.activeJob.status === 'running');
+            saveBtn.disabled = running || flashState.otaAuth.busy || !String(flashState.otaTarget || '').trim() || !pwIn.value;
+          }
+        });
+      }
+      var eyeBtn = document.getElementById('flash-ota-pw-eye-btn');
+      if (eyeBtn) {
+        eyeBtn.addEventListener('click', function () {
+          flashState.otaAuth.showPassText = !flashState.otaAuth.showPassText;
+          updateFlashOtaAuthOnly();
+        });
+      }
+      var valSaveBtn = document.getElementById('flash-ota-validate-save-btn');
+      if (valSaveBtn) {
+        valSaveBtn.addEventListener('click', function () {
+          var cand = String(flashState.otaAuth.candidatePassword || '');
+          verifyOtaCredentials(false, cand);
+        });
+      }
+    }
+
+    async function verifyOtaCredentials(silent, candidatePassword) {
+      syncFlashInputsToState();
+      var target = String(flashState.otaTarget || '').trim();
+      if (!target) {
+        if (!silent) deps.notify('err', 'Enter an OTA hostname or IP address first.');
+        return null;
+      }
+      if (candidatePassword !== null && candidatePassword !== undefined && !String(candidatePassword)) {
+        if (!silent) deps.notify('err', 'Enter an OTA password to test before saving to secrets.yaml.');
+        return null;
+      }
+      flashState.otaAuth.busy = true;
+      flashState.otaAuth.target = target;
+      updateFlashOtaAuthOnly();
+      try {
+        var bodyObj = {
+          target_device: target,
+          device_yaml: flashState.deviceYaml,
+          filename: flashState.filename,
+        };
+        if (candidatePassword !== null && candidatePassword !== undefined) {
+          bodyObj.password = String(candidatePassword);
+        }
+        var res = await fetch('api/esphome/verify-ota', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(bodyObj),
+        });
+        var json = await res.json();
+        if (!res.ok) throw new Error(json.message || 'OTA credential check failed');
+
+        flashState.otaAuth.target = json.target_device || target;
+        flashState.otaAuth.status = json.status || (json.ok ? 'verified' : 'invalid');
+        flashState.otaAuth.ok = !!json.ok;
+        flashState.otaAuth.authRequired = json.auth_required !== false;
+        flashState.otaAuth.showInput = !!json.show_input;
+        flashState.otaAuth.savedToSecrets = !!json.saved_to_secrets;
+        flashState.otaAuth.secretKey = json.secret_key || '';
+        flashState.otaAuth.message = json.message || '';
+
+        if (json.saved_to_secrets && json.secrets) {
+          flashState.secretsYaml = String(json.secrets.content || '');
+          flashState.secretsRedactedCount = Number(json.secrets.redacted_count || 0);
+          flashState.missingWifi = Array.isArray(json.secrets.missing_wifi) ? json.secrets.missing_wifi : [];
+          flashState.otaAuth.candidatePassword = '';
+          flashState.otaAuth.showPassText = false;
+        }
+
+        if (!silent) {
+          deps.notify(json.ok ? 'ok' : 'err', json.message || (json.ok ? 'OTA password verified' : 'OTA verification failed'));
+        }
+        return json;
+      } catch (err) {
+        flashState.otaAuth.status = 'invalid';
+        flashState.otaAuth.ok = false;
+        flashState.otaAuth.showInput = true;
+        flashState.otaAuth.savedToSecrets = false;
+        flashState.otaAuth.message = err && err.message ? err.message : 'OTA verification failed';
+        if (!silent) {
+          deps.notify('err', flashState.otaAuth.message);
+        }
+        return null;
+      } finally {
+        flashState.otaAuth.busy = false;
+        if (flashState.open && flashState.step === 3 && flashState.targetMode === 'ota') {
+          updateFlashOtaAuthOnly();
+        }
+      }
+    }
+
     function buildFlashContextBarHtml() {
       var nodeName = extractYamlNodeName(flashState.deviceYaml) || filenameStem(flashState.filename) || 'moisture4';
       var fname = String(flashState.filename || '').trim() || nodeName + '.yaml';
@@ -4154,27 +4413,10 @@
             ? '<div id="flash-remote-card-wrap">' + buildRemoteConfigCardHtml(running) + '</div>'
             : '<div id="flash-env-banner-wrap">' + buildFlashEnvBannerHtml() + '</div>');
       } else {
-        var otaCreds = extractOtaCredSummary(flashState.deviceYaml, flashState.secretsYaml);
-        var otaCredDesc =
-          otaCreds.mode === 'secret'
-            ? 'Key <strong class="font-mono">' +
-              escapeHtml(otaCreds.key) +
-              '</strong> · ' +
-              (otaCreds.configured
-                ? '<span class="text-emerald-700 font-semibold">Configured in secrets.yaml' +
-                  (otaCreds.masked ? ' (&lt;REDACTED&gt;)' : '') +
-                  '</span>'
-                : '<span class="text-amber-700 font-semibold">Not yet in secrets.yaml (' +
-                  (flashState.autoFillSecrets ? 'will auto-seed' : 'add in Step 1') +
-                  ')</span>')
-            : '<span class="font-mono">' + escapeHtml(otaCreds.key) + '</span>';
-
         var otaSleepBarHtml =
           flashState.targetMode === 'ota'
-            ? '<div style="width:100%;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding-top:8px;border-top:1px dashed #cbd5e1;font-size:11px;color:#334155;">' +
-              '  <div>Local Wi-Fi OTA Credentials: ' +
-              otaCredDesc +
-              '  </div>' +
+            ? '<div id="flash-ota-auth-wrap" style="width:100%;">' +
+              buildFlashOtaAuthSectionHtml(running) +
               '</div>' +
               '<div style="width:100%;display:flex;flex-wrap:wrap;align-items:center;gap:14px;font-size:11px;color:#334155;">' +
               '  <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">' +
@@ -4367,6 +4609,14 @@
             renderFlashModal();
             if (flashState.step === 2 && flashState.buildHost === 'remote' && !flashState.remoteProbe) {
               probeRemoteHostSilently();
+            } else if (
+              flashState.step === 3 &&
+              flashState.targetMode === 'ota' &&
+              String(flashState.otaTarget || '').trim() &&
+              !flashState.otaAuth.busy &&
+              flashState.otaAuth.target !== String(flashState.otaTarget || '').trim()
+            ) {
+              verifyOtaCredentials(true, null);
             }
           }
         });
@@ -4399,6 +4649,14 @@
             renderFlashModal();
             if (flashState.step === 2 && flashState.buildHost === 'remote' && !flashState.remoteProbe) {
               probeRemoteHostSilently();
+            } else if (
+              flashState.step === 3 &&
+              flashState.targetMode === 'ota' &&
+              String(flashState.otaTarget || '').trim() &&
+              !flashState.otaAuth.busy &&
+              flashState.otaAuth.target !== String(flashState.otaTarget || '').trim()
+            ) {
+              verifyOtaCredentials(true, null);
             }
           }
         });
@@ -4435,8 +4693,15 @@
           flashState.otaTarget = otaInput.value;
           flashState.targetProbe = null;
           flashState.pendingRenameConfirm = null;
+          if (flashState.otaAuth.target !== String(otaInput.value || '').trim()) {
+            flashState.otaAuth.status = '';
+            flashState.otaAuth.ok = false;
+            flashState.otaAuth.showInput = false;
+            flashState.otaAuth.message = '';
+          }
           updateFlashContextBarOnly();
           updateFlashProbeStatusOnly();
+          updateFlashOtaAuthOnly();
           var pb = document.getElementById('flash-probe-target-btn');
           if (pb && !flashState.probeBusy) {
             pb.disabled = !String(flashState.otaTarget || '').trim();
@@ -4485,6 +4750,7 @@
       bindRemoteCardEvents();
       bindFlashCacheButtons();
       bindFlashProbeActionButtons();
+      bindFlashOtaAuthEvents();
 
       var probeBtn = document.getElementById('flash-probe-target-btn');
       if (probeBtn) {
@@ -4500,6 +4766,15 @@
           flashState.targetProbe = null;
           flashState.pendingRenameConfirm = null;
           renderFlashModal();
+          if (
+            flashState.step === 3 &&
+            flashState.targetMode === 'ota' &&
+            String(flashState.otaTarget || '').trim() &&
+            !flashState.otaAuth.busy &&
+            flashState.otaAuth.target !== String(flashState.otaTarget || '').trim()
+          ) {
+            verifyOtaCredentials(true, null);
+          }
         });
       });
 
@@ -4659,6 +4934,19 @@
       flashState.targetProbe = null;
       flashState.pendingRenameConfirm = null;
       flashState.probeBusy = false;
+      flashState.otaAuth = {
+        busy: false,
+        target: '',
+        status: '',
+        ok: false,
+        authRequired: true,
+        showInput: false,
+        savedToSecrets: false,
+        secretKey: '',
+        message: '',
+        candidatePassword: '',
+        showPassText: false,
+      };
       flashState.step = 1;
       if (!opts || !opts.sensor) {
         flashState.targetSensorId = '';
