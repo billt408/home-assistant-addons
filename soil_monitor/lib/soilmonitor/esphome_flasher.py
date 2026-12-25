@@ -4802,7 +4802,7 @@ class EspHomeFlasherManager:
                 job.status = "ok"
                 job.phase = "done"
                 if job.mode != "compile_only":
-                    log_blob = "\n".join(job.logs[-80:])
+                    log_blob = "\n".join(list(job.logs)[-80:])
                     chip_found, mac_found = _parse_esptool_chip_mac(log_blob)
                     if mac_found:
                         node_n = extract_yaml_node_name(job.device_yaml, job.filename)

@@ -694,10 +694,10 @@
         '<text x="844" y="374" font-size="9.5" fill="#0369a1" font-family="monospace">MQTT /moisture &amp; /motion · API :6053</text>' +
         '<rect x="830" y="428" width="304" height="114" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"></rect>' +
         '<rect x="830" y="428" width="304" height="34" rx="10" fill="#475569"></rect><rect x="830" y="448" width="304" height="14" fill="#475569"></rect>' +
-        '<text x="844" y="448" font-size="11.5" font-weight="700" fill="#ffffff">Camera / Aux Node (S3 Sense / OLED)</text>' +
-        '<text x="844" y="477" font-size="9.5" fill="#475569" font-family="monospace">&lt;camera-node&gt;.local · 8MB PSRAM</text>' +
-        '<text x="844" y="494" font-size="10" fill="#0f172a">Camera (:8080/:8081) or SSD1306 OLED (0x3C)</text>' +
-        '<text x="844" y="512" font-size="9.5" fill="#334155" font-family="monospace">USB /dev/ttyACM0 · API :6053 · Web :80</text>' +
+        '<text x="844" y="448" font-size="11.5" font-weight="700" fill="#ffffff">esphome-camera (XIAO S3 Sense)</text>' +
+        '<text x="844" y="477" font-size="9.5" fill="#475569" font-family="monospace">esphome-camera.local · 8MB Octal PSRAM</text>' +
+        '<text x="844" y="494" font-size="10" fill="#0f172a">OV2640 (G40/39) + OLED 0x3C (G5/6) + PIR (G9)</text>' +
+        '<text x="844" y="512" font-size="9.5" fill="#334155" font-family="monospace">:8080/:8081 · API :6053 · OTA :3232 · Web :80</text>' +
         /* Legend */
         '<rect x="26" y="534" width="730" height="54" rx="8" fill="#ffffff" stroke="#cbd5e1"></rect>' +
         '<line x1="42" y1="561" x2="72" y2="561" stroke="#047857" stroke-width="2.5"></line>' +
