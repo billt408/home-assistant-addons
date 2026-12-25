@@ -25,6 +25,7 @@ from lib.soilmonitor.esphome_flasher import (
     get_webserver_credentials,
     list_usb_ports,
     merge_yaml_with_latest_template,
+    probe_target_device_identity,
     save_secrets_yaml,
 )
 from lib.soilmonitor.parms_watcher import (
@@ -114,6 +115,7 @@ class SoilWebServer:
         app.router.add_post("/api/esphome/jobs", self.handle_esphome_start_job)
         app.router.add_get("/api/esphome/jobs/{job_id}", self.handle_esphome_get_job)
         app.router.add_post("/api/esphome/jobs/{job_id}/cancel", self.handle_esphome_cancel_job)
+        app.router.add_post("/api/esphome/probe-target", self.handle_esphome_probe_target)
         app.router.add_post("/api/esphome/cache/clean", self.handle_esphome_clean_cache)
         app.router.add_get("/api/docs", self.handle_docs)
         app.router.add_post("/api/restart", self.handle_restart)
@@ -1016,6 +1018,39 @@ class SoilWebServer:
         if not cancelled:
             return web.json_response({"status": "error", "message": "No running job with that ID."}, status=404)
         return web.json_response({"status": "ok", "job": self.flasher.get_job(job_id)})
+
+    async def handle_esphome_probe_target(self, request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+            if not isinstance(payload, dict):
+                raise ValueError("Expected JSON object.")
+        except Exception as exc:
+            return web.json_response({"status": "error", "message": str(exc)}, status=400)
+        target_device = str(payload.get("target_device") or "").strip()
+        expected_name = str(payload.get("expected_name") or "").strip()
+        if not target_device:
+            return web.json_response(
+                {"status": "error", "message": "Select a USB serial port or enter an OTA hostname/IP first."},
+                status=400,
+            )
+        active_job = self.flasher.get_job(self.flasher._active_job_id or "")
+        if active_job and active_job.get("status") == "running" and target_device.startswith("/dev/"):
+            return web.json_response(
+                {"status": "error", "message": "Cannot probe USB port while a build/flash job is running."},
+                status=409,
+            )
+        try:
+            sensors = await asyncio.to_thread(self.coordinator.storage.list_sensors, True)
+            res = await asyncio.to_thread(
+                probe_target_device_identity,
+                target_device,
+                expected_name=expected_name,
+                known_sensors=sensors,
+            )
+            return web.json_response(res)
+        except Exception as exc:
+            logging.warning("ESPHOME_PROBE_TARGET_WARN target=%s detail=%s", target_device, exc)
+            return web.json_response({"status": "error", "message": str(exc)}, status=500)
 
     async def handle_esphome_clean_cache(self, request: web.Request) -> web.Response:
         scope = "build"

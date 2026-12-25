@@ -1134,15 +1134,21 @@ code, pre, .font-mono {
   gap: 2px;
 }
 
-.actions-menu.top-action-menu {
+.actions-menu.top-action-menu,
+.actions-menu.flash-action-menu {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
   left: auto;
-  min-width: 210px;
+  min-width: 215px;
   max-height: calc(100vh - 130px);
   overflow-y: auto;
   z-index: 80;
+}
+
+.flash-action-dropdown {
+  position: relative;
+  display: inline-block;
 }
 
 .actions-menu-item {

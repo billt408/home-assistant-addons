@@ -8,6 +8,7 @@ from collections import deque
 from dataclasses import dataclass, field
 import difflib
 import io
+import json
 import logging
 import os
 from pathlib import Path
@@ -15,12 +16,16 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from typing import Any, Optional
+import urllib.error
+import urllib.request
 from uuid import uuid4
 
 try:
@@ -29,8 +34,10 @@ except ImportError:  # pragma: no cover
     yaml = None  # type: ignore[assignment]
 
 try:
+    import serial as pyserial  # type: ignore
     from serial.tools import list_ports as serial_list_ports
 except ImportError:  # pragma: no cover
+    pyserial = None  # type: ignore[assignment]
     serial_list_ports = None  # type: ignore[assignment]
 
 try:
@@ -97,6 +104,68 @@ def _local_bins_dir() -> Path:
 
 def _known_hosts_path() -> Path:
     return _esphome_dir() / "known_hosts"
+
+
+def _known_macs_path() -> Path:
+    return _esphome_dir() / "device_macs.json"
+
+
+_MAC_REGISTRY_LOCK = threading.Lock()
+
+
+def _normalize_mac(mac: str) -> str:
+    hex_chars = re.sub(r"[^0-9a-fA-F]", "", str(mac or "")).lower()
+    if len(hex_chars) != 12:
+        return ""
+    return ":".join(hex_chars[i : i + 2] for i in range(0, 12, 2))
+
+
+def _load_known_macs() -> dict[str, dict[str, Any]]:
+    path = _known_macs_path()
+    with _MAC_REGISTRY_LOCK:
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+
+def _record_known_mac(
+    mac: str,
+    node_name: str,
+    *,
+    chip: str = "",
+    firmware_version: str = "",
+    via: str = "flash",
+) -> None:
+    norm = _normalize_mac(mac)
+    clean_name = str(node_name or "").strip()
+    if not norm or not clean_name:
+        return
+    path = _known_macs_path()
+    with _MAC_REGISTRY_LOCK:
+        cur: dict[str, Any] = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(loaded, dict):
+                    cur = loaded
+            except Exception:
+                cur = {}
+        cur[norm] = {
+            "node_name": clean_name,
+            "chip": str(chip or "").strip(),
+            "firmware_version": str(firmware_version or "").strip(),
+            "via": str(via or "flash"),
+            "updated_ts": int(time.time()),
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+        except OSError as exc:
+            logging.debug("SAVE_KNOWN_MAC_WARN detail=%s", exc)
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -1495,6 +1564,493 @@ def get_webserver_credentials() -> tuple[str, str]:
     username = str(keys.get("webserver_username") or "admin").strip() or "admin"
     password = str(keys.get("webserver_password") or "")
     return username, password
+
+
+def _find_esptool_cmd() -> Optional[list[str]]:
+    for py_cand in ("/opt/esphome-venv/bin/python", "/opt/esphome-venv/bin/python3", sys.executable):
+        p = Path(py_cand)
+        if p.is_file() and os.access(p, os.X_OK):
+            try:
+                rc = subprocess.run(
+                    [str(p), "-c", "import esptool"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                ).returncode
+                if rc == 0:
+                    return [str(p), "-m", "esptool"]
+            except Exception:
+                pass
+    for bin_cand in ("/opt/esphome-venv/bin/esptool.py", "/opt/esphome-venv/bin/esptool"):
+        p = Path(bin_cand)
+        if p.is_file() and os.access(p, os.X_OK):
+            return [str(p)]
+    which_py = shutil.which("esptool.py") or shutil.which("esptool")
+    return [which_py] if which_py else None
+
+
+def _parse_esptool_chip_mac(output: str) -> tuple[str, str]:
+    chip = ""
+    mac = ""
+    m_chip = re.search(r"Chip is\s+([^\r\n(]+)", output or "", re.IGNORECASE)
+    if m_chip:
+        chip = m_chip.group(1).strip()
+    m_mac = re.search(r"MAC:\s*([0-9a-fA-F:]{11,17})", output or "", re.IGNORECASE)
+    if m_mac:
+        mac = _normalize_mac(m_mac.group(1))
+    return chip, mac
+
+
+def _parse_esp_partition_table(raw: bytes) -> list[dict[str, Any]]:
+    parts: list[dict[str, Any]] = []
+    for idx in range(0, len(raw) - 31, 32):
+        entry = raw[idx : idx + 32]
+        if entry[0:2] != b"\xaa\x50":
+            continue
+        p_type = entry[2]
+        p_sub = entry[3]
+        offset, size = struct.unpack("<II", entry[4:12])
+        name = entry[12:28].split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+        parts.append({"type": p_type, "subtype": p_sub, "offset": offset, "size": size, "name": name})
+    return parts
+
+
+def _parse_esp_app_desc(raw: bytes) -> tuple[str, str]:
+    """Return (project_name, fw_version) if esp_app_desc_t magic 0xABCD5432 is present."""
+    magic_pos = raw.find(b"\x32\x54\xcd\xab")
+    if magic_pos == -1 or magic_pos + 80 > len(raw):
+        return "", ""
+    block = raw[magic_pos:]
+    ver = block[16:48].split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+    proj = block[48:80].split(b"\x00", 1)[0].decode("utf-8", errors="ignore").strip()
+    return proj, ver
+
+
+def _extract_name_from_serial_text(text: str) -> str:
+    clean = _ANSI_ESCAPE_RE.sub("", text or "")
+    for pat in (
+        r"Hostname:\s*['\"]?([A-Za-z0-9._-]{2,64})['\"]?",
+        r"Running through setup\.\.\.\s*[\r\n]+.*?node\s*[:=]\s*['\"]?([A-Za-z0-9._-]{2,64})",
+        r"\btumi/([A-Za-z0-9._-]{2,64})/(?:moisture|battery|rssi|temperature|status|config)",
+        r"\[C\]\[app:\d+\]:\s*Project\s+([A-Za-z0-9._-]{2,64})",
+    ):
+        m = re.search(pat, clean, re.IGNORECASE)
+        if m and m.group(1):
+            cand = m.group(1).strip()
+            if cand and cand not in ("+", "#"):
+                return cand
+    return ""
+
+
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    while pos < len(buf):
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, pos
+        shift += 7
+    return val, pos
+
+
+def _probe_esphome_native_api(host: str, port: int = 6053, timeout_s: float = 1.8) -> tuple[str, str, str]:
+    """Query ESPHome Native API TCP/6053 for exact node name without requiring encryption key."""
+    # 1. Try Noise Hello (0x01 + len=0) -> Server responds cleanly with plaintext node_name\0mac\0!
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s) as sock:
+            sock.settimeout(timeout_s)
+            sock.sendall(b"\x01\x00\x00")
+            hdr = b""
+            while len(hdr) < 3:
+                chunk = sock.recv(3 - len(hdr))
+                if not chunk:
+                    break
+                hdr += chunk
+            if len(hdr) == 3 and hdr[0] == 0x01:
+                plen = int.from_bytes(hdr[1:3], "big")
+                if 1 <= plen <= 512:
+                    payload = b""
+                    while len(payload) < plen:
+                        chunk = sock.recv(plen - len(payload))
+                        if not chunk:
+                            break
+                        payload += chunk
+                    if len(payload) >= 2 and payload[0] == 0x01:
+                        segs = [s.decode("utf-8", errors="ignore").strip() for s in payload[1:].split(b"\x00") if s]
+                        name = segs[0] if segs else ""
+                        mac = _normalize_mac(segs[1]) if len(segs) > 1 else ""
+                        if name:
+                            return name, mac, "ESPHome Native API (TCP/6053)"
+    except Exception:
+        pass
+
+    # 2. Fallback: Plaintext API HelloRequest (0x00 + varint len + msg_type=1 + client_info="soilmonitor")
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s) as sock:
+            sock.settimeout(timeout_s)
+            pb_req = b"\x0a\x0bsoilmonitor"
+            sock.sendall(b"\x00" + bytes([len(pb_req), 1]) + pb_req)
+            buf = sock.recv(512)
+            if len(buf) >= 4 and buf[0] == 0x00:
+                msg_len, pos = _read_varint(buf, 1)
+                msg_type, pos = _read_varint(buf, pos)
+                if msg_type == 2 and pos + msg_len <= len(buf):
+                    msg_bytes = buf[pos : pos + msg_len]
+                    p = 0
+                    fields: dict[int, str] = {}
+                    while p < len(msg_bytes):
+                        tag, p = _read_varint(msg_bytes, p)
+                        fnum = tag >> 3
+                        wtype = tag & 0x07
+                        if wtype == 0:
+                            _, p = _read_varint(msg_bytes, p)
+                        elif wtype == 2:
+                            slen, p = _read_varint(msg_bytes, p)
+                            val = msg_bytes[p : p + slen].decode("utf-8", errors="ignore").strip()
+                            p += slen
+                            fields[fnum] = val
+                        else:
+                            break
+                    name = fields.get(4) or ""
+                    if name:
+                        return name, "", "ESPHome Plaintext API (TCP/6053)"
+    except Exception:
+        pass
+    return "", "", ""
+
+
+def _probe_esphome_http_title(host: str, timeout_s: float = 1.8) -> tuple[str, str]:
+    """Fallback probe via HTTP /events ping or HTML <title> on ESPHome web_server port 80."""
+    user, pw = get_webserver_credentials()
+    headers: dict[str, str] = {"Accept": "text/event-stream,text/html"}
+    if user or pw:
+        tok = base64.b64encode(f"{user}:{pw}".encode("utf-8")).decode("ascii")
+        headers["Authorization"] = f"Basic {tok}"
+    for path in ("/events", "/"):
+        req = urllib.request.Request(f"http://{host}{path}", headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                raw = resp.read(1600).decode("utf-8", errors="ignore")
+                if path == "/events":
+                    m_ping = re.search(r'"title"\s*:\s*"([^"]+)"', raw)
+                    if m_ping and m_ping.group(1).strip():
+                        return m_ping.group(1).strip(), "Live Device HTTP (/events)"
+                else:
+                    m_title = re.search(r"<title>\s*([^<]+?)\s*</title>", raw, re.IGNORECASE)
+                    if m_title and m_title.group(1).strip():
+                        t = re.sub(r"\s+ESPHome$", "", m_title.group(1).strip(), flags=re.IGNORECASE)
+                        if t:
+                            return t, "Live Device HTTP (/)"
+        except Exception:
+            continue
+    return "", ""
+
+
+def probe_ota_target_identity(
+    target_host: str,
+    known_sensors: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    host = str(target_host or "").strip()
+    if not host:
+        return {
+            "target_device": "",
+            "target_type": "ota",
+            "readable": False,
+            "detected_name": "",
+            "mac": "",
+            "chip": "",
+            "firmware_version": "",
+            "via": "",
+            "reason": "Enter an OTA hostname or IP address first.",
+        }
+
+    detected_name, mac, via = _probe_esphome_native_api(host)
+    chip = ""
+    fw_ver = ""
+
+    if not detected_name:
+        http_name, http_via = _probe_esphome_http_title(host)
+        if http_name:
+            detected_name = http_name
+            via = http_via
+
+    norm_host = host.lower()
+    norm_stem = norm_host[:-6] if norm_host.endswith(".local") else norm_host
+    matched_sensor = None
+    for s in known_sensors or []:
+        ip_s = str(s.get("ip_address") or "").strip().lower()
+        id_s = str(s.get("device_id") or "").strip().lower()
+        nn_s = str(s.get("node_name") or "").strip().lower()
+        if (ip_s and ip_s == norm_host) or (nn_s and nn_s == norm_stem) or (id_s and id_s == norm_stem):
+            matched_sensor = s
+            break
+
+    if matched_sensor:
+        chip = str(matched_sensor.get("chip") or "")
+        fw_ver = str(matched_sensor.get("firmware_version") or "")
+        if not detected_name:
+            cand = str(matched_sensor.get("node_name") or matched_sensor.get("device_id") or "").strip()
+            if cand:
+                detected_name = cand
+                via = "Sensor Fleet Registry (node IP/hostname match)"
+
+    if mac and detected_name:
+        _record_known_mac(mac, detected_name, chip=chip, firmware_version=fw_ver, via=via or "ota_probe")
+
+    return {
+        "target_device": host,
+        "target_type": "ota",
+        "readable": bool(detected_name),
+        "detected_name": detected_name,
+        "mac": mac,
+        "chip": chip,
+        "firmware_version": fw_ver,
+        "via": via,
+        "reason": "" if detected_name else f"No response from {host} on port 6053/80 (device may be offline or in deep sleep).",
+    }
+
+
+def probe_usb_target_identity(
+    usb_port: str,
+    known_sensors: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    port = str(usb_port or "").strip()
+    if not port or not port.startswith("/dev/") or not Path(port).exists():
+        return {
+            "target_device": port,
+            "target_type": "usb",
+            "readable": False,
+            "detected_name": "",
+            "mac": "",
+            "chip": "",
+            "firmware_version": "",
+            "via": "",
+            "reason": f"USB serial port {port or '(none)'} was not found.",
+        }
+
+    detected_name = ""
+    via = ""
+    chip = ""
+    mac = ""
+    fw_ver = ""
+
+    # 1. Non-intrusive brief serial log read (catches active ESPHome Hostname/MQTT logs)
+    if pyserial is not None:
+        try:
+            ser = pyserial.Serial()
+            ser.port = port
+            ser.baudrate = 115200
+            ser.timeout = 0.08
+            ser.dtr = False
+            ser.rts = False
+            ser.open()
+            try:
+                buf = b""
+                deadline = time.monotonic() + 0.45
+                while time.monotonic() < deadline:
+                    chunk = ser.read(512)
+                    if chunk:
+                        buf += chunk
+                        if len(buf) >= 4096:
+                            break
+                if buf:
+                    text = buf.decode("utf-8", errors="ignore")
+                    serial_name = _extract_name_from_serial_text(text)
+                    if serial_name:
+                        detected_name = serial_name
+                        via = "USB Serial Log"
+            finally:
+                ser.close()
+        except Exception:
+            pass
+
+    # 2. Fast esptool probe: MAC + Chip + Partition Table + active esp_app_desc_t (~4KB total)
+    esptool_cmd = _find_esptool_cmd()
+    generic_proj_names = {"", "arduino", "arduino-lib-builder", "esp32", "esp-idf", "app-template"}
+    if esptool_cmd is not None:
+        with tempfile.TemporaryDirectory(prefix="soilprobe_") as tmpdir:
+            pt_file = Path(tmpdir) / "pt.bin"
+            ota_file = Path(tmpdir) / "otadata.bin"
+            app_file = Path(tmpdir) / "appdesc.bin"
+            try:
+                proc_pt = subprocess.run(
+                    [
+                        *esptool_cmd,
+                        "--chip",
+                        "auto",
+                        "--port",
+                        port,
+                        "--baud",
+                        "460800",
+                        "--before",
+                        "default_reset",
+                        "--after",
+                        "no_reset",
+                        "read_flash",
+                        "0x8000",
+                        "0x400",
+                        str(pt_file),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=10,
+                )
+                c1, m1 = _parse_esptool_chip_mac(proc_pt.stdout or "")
+                chip = chip or c1
+                mac = mac or m1
+
+                app_offsets: list[int] = []
+                otadata_offset: Optional[int] = None
+                if proc_pt.returncode == 0 and pt_file.is_file():
+                    parts = _parse_esp_partition_table(pt_file.read_bytes())
+                    for p in parts:
+                        if p["type"] == 0x01 and p["subtype"] == 0x00:
+                            otadata_offset = int(p["offset"])
+                        elif p["type"] == 0x00 and p["subtype"] in (0x00, 0x10, 0x11):
+                            app_offsets.append(int(p["offset"]))
+                if not app_offsets:
+                    app_offsets = [0x10000]
+
+                # Determine active OTA slot if otadata + multiple app partitions are present
+                target_app_offset = app_offsets[0]
+                if otadata_offset is not None and len(app_offsets) >= 2:
+                    try:
+                        proc_ota = subprocess.run(
+                            [
+                                *esptool_cmd,
+                                "--chip",
+                                "auto",
+                                "--port",
+                                port,
+                                "--baud",
+                                "460800",
+                                "--before",
+                                "no_reset",
+                                "--after",
+                                "no_reset",
+                                "read_flash",
+                                hex(otadata_offset),
+                                "0x1020",
+                                str(ota_file),
+                            ],
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            timeout=8,
+                        )
+                        if proc_ota.returncode == 0 and ota_file.is_file():
+                            od = ota_file.read_bytes()
+                            seqs: list[int] = []
+                            for slot_off in (0, 0x1000):
+                                if slot_off + 4 <= len(od):
+                                    s_val = struct.unpack("<I", od[slot_off : slot_off + 4])[0]
+                                    if 0 < s_val < 0xFFFFFFFF:
+                                        seqs.append(s_val)
+                            if seqs:
+                                idx = (max(seqs) - 1) % len(app_offsets)
+                                target_app_offset = app_offsets[idx]
+                    except Exception:
+                        pass
+
+                proc_app = subprocess.run(
+                    [
+                        *esptool_cmd,
+                        "--chip",
+                        "auto",
+                        "--port",
+                        port,
+                        "--baud",
+                        "460800",
+                        "--before",
+                        "no_reset",
+                        "--after",
+                        "hard_reset",
+                        "read_flash",
+                        hex(target_app_offset + 0x20),
+                        "0x100",
+                        str(app_file),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=8,
+                )
+                c2, m2 = _parse_esptool_chip_mac(proc_app.stdout or "")
+                chip = chip or c2
+                mac = mac or m2
+                if proc_app.returncode == 0 and app_file.is_file():
+                    proj, ver = _parse_esp_app_desc(app_file.read_bytes())
+                    if ver:
+                        fw_ver = ver
+                    if not detected_name and proj and proj.lower() not in generic_proj_names:
+                        detected_name = proj
+                        via = "USB Flash App Descriptor"
+            except Exception as exc:
+                logging.debug("ESPTOOL_USB_PROBE_WARN port=%s detail=%s", port, exc)
+
+    # 3. Consult known MAC registry (populated on prior probes & flashes)
+    if mac:
+        if detected_name:
+            _record_known_mac(mac, detected_name, chip=chip, firmware_version=fw_ver, via=via or "usb_probe")
+        else:
+            known = _load_known_macs().get(mac)
+            if known and known.get("node_name"):
+                detected_name = str(known["node_name"])
+                chip = chip or str(known.get("chip") or "")
+                fw_ver = fw_ver or str(known.get("firmware_version") or "")
+                via = "USB Chip MAC Registry"
+
+    if not detected_name and mac and known_sensors:
+        for s in known_sensors:
+            s_mac = _normalize_mac(str(s.get("mac_address") or s.get("mac") or ""))
+            if s_mac and s_mac == mac:
+                detected_name = str(s.get("node_name") or s.get("device_id") or "")
+                via = "Sensor Fleet MAC Match"
+                break
+
+    reason = ""
+    if not detected_name:
+        if mac:
+            reason = f"Read hardware MAC {mac}" + (f" ({chip})" if chip else "") + ", but current Arduino/blank firmware does not embed an ESPHome node name."
+        else:
+            reason = f"Could not read an ESPHome node name from {port} (device may be blank or held in reset)."
+
+    return {
+        "target_device": port,
+        "target_type": "usb",
+        "readable": bool(detected_name),
+        "detected_name": detected_name,
+        "mac": mac,
+        "chip": chip,
+        "firmware_version": fw_ver,
+        "via": via,
+        "reason": reason,
+    }
+
+
+def probe_target_device_identity(
+    target_device: str,
+    *,
+    expected_name: str = "",
+    known_sensors: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    target = str(target_device or "").strip()
+    expected = str(expected_name or "").strip()
+    if target.startswith("/dev/"):
+        res = probe_usb_target_identity(target, known_sensors=known_sensors)
+    else:
+        res = probe_ota_target_identity(target, known_sensors=known_sensors)
+    detected = str(res.get("detected_name") or "").strip()
+    mismatch = bool(detected and expected and detected.lower() != expected.lower())
+    return {
+        "status": "ok",
+        **res,
+        "expected_name": expected,
+        "name_mismatch": mismatch,
+    }
 
 
 def get_device_yaml_for_node(device_id: str, chip: str = "") -> dict[str, Any]:
@@ -3711,6 +4267,18 @@ class EspHomeFlasherManager:
             elif rc == 0:
                 job.status = "ok"
                 job.phase = "done"
+                if job.mode != "compile_only":
+                    log_blob = "\n".join(job.logs[-80:])
+                    chip_found, mac_found = _parse_esptool_chip_mac(log_blob)
+                    if mac_found:
+                        node_n = extract_yaml_node_name(job.device_yaml, job.filename)
+                        _record_known_mac(
+                            mac_found,
+                            node_n,
+                            chip=chip_found,
+                            firmware_version=str(job.firmware_version or ""),
+                            via=f"flash:{job.mode}",
+                        )
                 job.logs.append(f"[soilmonitor] Finished successfully in {job.to_dict()['elapsed_s']}s.")
             else:
                 job.status = "error"
