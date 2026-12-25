@@ -1154,6 +1154,7 @@ code, pre, .font-mono {
 .actions-menu.flash-action-menu.flash-action-menu-left {
   left: 0;
   right: auto;
+  min-width: 245px;
 }
 
 .flash-action-dropdown {

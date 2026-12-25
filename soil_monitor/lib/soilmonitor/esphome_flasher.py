@@ -1205,6 +1205,93 @@ def migrate_esphome_i2c_pins(yaml_text: str) -> tuple[str, list[str]]:
     return migrated, notes
 
 
+def _has_orphan_esp32_platform_version(yaml_text: str) -> bool:
+    text = str(yaml_text or "").replace("\r\n", "\n")
+    if not text.strip():
+        return False
+    if yaml is not None:
+        try:
+            parsed = validate_yaml_text(text, label="yaml", require_mapping=True)
+            if isinstance(parsed, dict):
+                esp32 = parsed.get("esp32")
+                if isinstance(esp32, dict):
+                    fw = esp32.get("framework")
+                    if isinstance(fw, dict) and "platform_version" in fw and not fw.get("version"):
+                        return True
+            return False
+        except Exception:
+            pass
+    blk_map = dict(_extract_top_level_blocks(text))
+    esp_blk = blk_map.get("esp32", "")
+    if not esp_blk:
+        return False
+    fw_sub = _extract_subblock_text(esp_blk, "framework")
+    if not fw_sub:
+        return False
+    has_pv = bool(re.search(r"^[ \t]+platform_version\s*:", fw_sub, re.MULTILINE))
+    has_ver = bool(re.search(r"^[ \t]+version\s*:", fw_sub, re.MULTILINE))
+    return has_pv and not has_ver
+
+
+def migrate_orphan_esp32_platform_version(yaml_text: str) -> tuple[str, list[str]]:
+    """Remove esp32.framework.platform_version when explicit version is omitted (rejected by ESPHome 2025/2026)."""
+    norm = str(yaml_text or "").replace("\r\n", "\n")
+    if norm and not norm.endswith("\n"):
+        norm += "\n"
+    if not _has_orphan_esp32_platform_version(norm):
+        return norm, []
+
+    validate_yaml_text(norm, label="yaml", require_mapping=True)
+    first_blk_m = re.search(r"^[A-Za-z0-9_.-]+\s*:(?:\s|$)", norm, re.MULTILINE)
+    preamble = norm[: first_blk_m.start()] if first_blk_m else ""
+    blocks = _extract_top_level_blocks(norm)
+    out_blocks: list[str] = []
+    removed_val = ""
+
+    for k, blk in blocks:
+        if k == "esp32":
+            lines = blk.splitlines(keepends=True)
+            new_lines: list[str] = []
+            in_fw = False
+            fw_ind_len = 0
+            for ln in lines:
+                stripped = ln.strip()
+                if not in_fw:
+                    m_fw = re.match(r"^([ \t]+)framework\s*:(?:\s*(?:#.*)?)?$", ln.rstrip("\r\n"))
+                    if m_fw:
+                        in_fw = True
+                        fw_ind_len = len(m_fw.group(1))
+                    new_lines.append(ln)
+                    continue
+                if stripped and not stripped.startswith("#"):
+                    m_ind = re.match(r"^([ \t]+)\S", ln)
+                    if not m_ind or len(m_ind.group(1)) <= fw_ind_len:
+                        in_fw = False
+                        new_lines.append(ln)
+                        continue
+                    m_pv = re.match(r"^[ \t]+platform_version\s*:\s*(.*)$", ln.rstrip("\r\n"))
+                    if m_pv:
+                        val_raw, _ = _split_yaml_value_and_comment(m_pv.group(1))
+                        removed_val = _unquote_yaml_scalar(val_raw)
+                        continue
+                new_lines.append(ln)
+            out_blocks.append("".join(new_lines))
+        else:
+            out_blocks.append(blk)
+
+    migrated = preamble + "".join(out_blocks)
+    migrated = re.sub(r"\n{3,}", "\n\n", migrated).rstrip() + "\n"
+    validate_yaml_text(migrated, label="migrated yaml", require_mapping=True)
+    if migrated.strip() == norm.strip():
+        return norm, []
+    note = (
+        f"Removed orphan esp32.framework.platform_version ({removed_val}) without explicit version so ESPHome uses managed framework defaults"
+        if removed_val
+        else "Removed orphan esp32.framework.platform_version without explicit version so ESPHome uses managed framework defaults"
+    )
+    return migrated, [note]
+
+
 def match_builtin_preset(
     *,
     preset_id: str = "",
@@ -1249,6 +1336,8 @@ def analyze_yaml_template_status(
         cam_reasons: list[str] = []
         if _has_esphome_i2c_pins_conflict(device_yaml):
             cam_reasons.append("esp32_camera i2c_pins incompatible with i2c block (switch to i2c_id)")
+        if _has_orphan_esp32_platform_version(device_yaml):
+            cam_reasons.append("esp32.framework.platform_version without explicit version is rejected by ESPHome 2025/2026")
         saved_fw = extract_yaml_firmware_version(device_yaml)
         return {
             "matched_preset_id": "camera_node",
@@ -1289,6 +1378,8 @@ def analyze_yaml_template_status(
         reasons.append("missing sleep_checker keep-awake script")
     if _has_esphome_i2c_pins_conflict(device_yaml):
         reasons.append("esp32_camera i2c_pins incompatible with i2c block (switch to i2c_id)")
+    if _has_orphan_esp32_platform_version(device_yaml):
+        reasons.append("esp32.framework.platform_version without explicit version is rejected by ESPHome 2025/2026")
 
     return {
         "matched_preset_id": preset["id"],
@@ -1320,6 +1411,8 @@ def merge_yaml_with_latest_template(
         inferred_cam = extract_yaml_node_name(raw_saved, filename or "camera-node.yaml")
         saved_cam_fw = extract_yaml_firmware_version(raw_saved)
         migrated_cam, i2c_notes = migrate_esphome_i2c_pins(raw_saved)
+        migrated_cam, fw_notes = migrate_orphan_esp32_platform_version(migrated_cam)
+        cam_notes = i2c_notes + fw_notes
         changed_cam = raw_saved.strip() != migrated_cam.strip()
         diff_cam = list(
             difflib.unified_diff(
@@ -1340,7 +1433,7 @@ def merge_yaml_with_latest_template(
             "merged_yaml": migrated_cam,
             "changed": changed_cam,
             "preserved_items": ["All esp32_camera, pinout, web_server, and Wi-Fi settings"],
-            "upgraded_items": i2c_notes or ["Camera YAML already uses valid ESPHome i2c_id/i2c_pins schema"],
+            "upgraded_items": cam_notes or ["Camera YAML already uses valid ESPHome framework & i2c_id schema"],
             "diff_lines": diff_cam[:350],
         }
 
@@ -1545,10 +1638,12 @@ def merge_yaml_with_latest_template(
     merged_yaml = "".join(header_comments) + "".join(out_blocks)
     merged_yaml = re.sub(r"\n{3,}", "\n\n", merged_yaml).rstrip() + "\n"
     merged_yaml, i2c_notes = migrate_esphome_i2c_pins(merged_yaml)
+    merged_yaml, fw_notes = migrate_orphan_esp32_platform_version(merged_yaml)
 
     upgraded_items.append(f"firmware_version: {saved_fw or 'none'} -> {target_fw}")
     upgraded_items.append(f"Template synced from {preset['label']}")
     upgraded_items.extend(i2c_notes)
+    upgraded_items.extend(fw_notes)
     if raw_saved.strip() == merged_yaml.strip():
         upgraded_items = [f"Already up to date with {preset['label']} ({target_fw})"]
 
@@ -3287,7 +3382,6 @@ esp32:
   variant: ESP32S3
   framework:
     type: arduino
-    platform_version: 5.4.0
 
 psram:
   mode: octal
@@ -4282,6 +4376,10 @@ class EspHomeFlasherManager:
         normalized_dev_yaml = device_yaml.replace("\r\n", "\n")
         if not normalized_dev_yaml.endswith("\n"):
             normalized_dev_yaml += "\n"
+        auto_migrated_notes: list[str] = []
+        if clean_mode in ("compile_and_flash", "compile_only"):
+            normalized_dev_yaml, fw_mig_notes = migrate_orphan_esp32_platform_version(normalized_dev_yaml)
+            auto_migrated_notes.extend(fw_mig_notes)
         fw_bumped = False
         if clean_mode in ("compile_and_flash", "compile_only") or not dev_path.is_file():
             normalized_dev_yaml, fw_version, fw_bumped = bump_yaml_firmware_version(
@@ -4304,6 +4402,8 @@ class EspHomeFlasherManager:
         )
         if seeded_keys:
             job.logs.append(f"[soilmonitor] Auto-generated secrets in {sec_path}: {', '.join(seeded_keys)}")
+        for note in auto_migrated_notes:
+            job.logs.append(f"[soilmonitor] Auto-migrated YAML before compile: {note}")
         if fw_bumped and fw_version:
             job.logs.append(f"[soilmonitor] Auto-updated YAML firmware_version -> {fw_version}")
         elif fw_version:

@@ -2067,7 +2067,7 @@
         var lines = job && Array.isArray(job.logs) ? job.logs : [];
         preEl.textContent = lines.length
           ? lines.join('\n')
-          : 'Ready. Review your target settings above, then choose Build actions (Local/Remote Compile Only, Upload Only) or Build & Flash.';
+          : 'Ready. Review your target settings above, then choose an action from Build actions.';
         preEl.scrollTop = preEl.scrollHeight;
       }
       if (cancelBtn) cancelBtn.disabled = !running;
@@ -4541,6 +4541,12 @@
           FLASH_CHEVRON_SVG +
           '</button>' +
           '      <div class="actions-menu flash-action-menu flash-action-menu-left hidden" role="menu" aria-label="Build actions">' +
+          '        <button type="button" id="flash-build-flash-btn" class="actions-menu-item is-flash" role="menuitem" style="font-weight:600;"' +
+          (actionDisabled ? ' disabled' : '') +
+          '><span>' +
+          escapeHtml(getFlashPrimaryActionLabel()) +
+          '</span></button>' +
+          '        <div class="actions-menu-sep"></div>' +
           '        <button type="button" id="flash-compile-local-btn" class="actions-menu-item" role="menuitem"' +
           (actionDisabled ? ' disabled' : '') +
           '><span>Local Compile Only</span></button>' +
@@ -4556,11 +4562,6 @@
           '    </div>' +
           '  </div>' +
           '  <div class="flash-actions-group">' +
-          '    <button type="button" id="flash-build-flash-btn"' +
-          (actionDisabled ? ' disabled' : '') +
-          ' class="btn-cyan">' +
-          escapeHtml(getFlashPrimaryActionLabel()) +
-          '</button>' +
           '    <button type="button" id="flash-cancel-job-btn"' +
           (!running ? ' disabled' : '') +
           ' class="btn-rose-soft">Cancel Job</button>' +
@@ -4950,6 +4951,7 @@
       var buildFlashBtn = document.getElementById('flash-build-flash-btn');
       if (buildFlashBtn) {
         buildFlashBtn.addEventListener('click', function () {
+          closeAllFlashDropdowns();
           startFlashJob('compile_and_flash');
         });
       }
