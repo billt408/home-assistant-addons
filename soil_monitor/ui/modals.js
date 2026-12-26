@@ -2548,6 +2548,18 @@
       ];
       if (soilMarkers.some(function (m) { return yl.indexOf(m) !== -1; })) return false;
       if (/^[ \t]*(?:device_name|name)\s*:\s*["']?device1["']?\s*(?:#.*)?$/m.test(yl)) return false;
+      var stem = filenameStem(flashState.filename).toLowerCase();
+      var node = extractYamlNodeName(yamlText).toLowerCase();
+      var sel = String(flashState.selectedTemplateKey || '');
+      if (
+        sel === 'preset:esphome_camera' ||
+        stem === 'esphome-camera' ||
+        stem === 'esphome_camera' ||
+        node === 'esphome-camera' ||
+        node === 'esphome_camera'
+      ) {
+        return false;
+      }
       return true;
     }
 
@@ -2586,6 +2598,9 @@
         if (preset.content.indexOf('platform: restart') !== -1 && curYaml.indexOf('platform: restart') === -1) missingHandlers.push('restart button');
         if (preset.content.indexOf('sleep_checker') !== -1 && curYaml.indexOf('sleep_checker') === -1) missingHandlers.push('sleep_checker');
         if (preset.content.indexOf('_wifi_ssid') !== -1 && /^[ \t]+ssid:\s*!secret\s+wifi_ssid\b/m.test(curYaml)) missingHandlers.push('per-device wifi secrets');
+        if (preset.content.indexOf('update_camera_parameters') !== -1 && curYaml.indexOf('update_camera_parameters') === -1) missingHandlers.push('live camera controls');
+        if (preset.content.indexOf('wifi_rssi_dbm') !== -1 && curYaml.indexOf('wifi_rssi_dbm') === -1) missingHandlers.push('Wi-Fi signal telemetry');
+        if (preset.content.indexOf('/rssi_request') !== -1 && curYaml.indexOf('/rssi_request') === -1) missingHandlers.push('RSSI Check handler');
       }
       if (hasI2cConflict) {
         missingHandlers.push('i2c_id compatibility');
